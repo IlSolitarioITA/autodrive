@@ -7,6 +7,9 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val otaPhoneVersionCode: Int = (findProperty("phoneVersionCode") as? String)?.toIntOrNull() ?: 1
+val otaPhoneVersionName: String = (findProperty("phoneVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+
 android {
     namespace = "com.autodrive.phone"
     compileSdk = 35
@@ -15,13 +18,31 @@ android {
         applicationId = "com.autodrive.phone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = otaPhoneVersionCode
+        versionName = otaPhoneVersionName
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("KEYSTORE_FILE")
+            if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            val releaseConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseConfig.storeFile != null) {
+                releaseConfig
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -32,6 +53,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

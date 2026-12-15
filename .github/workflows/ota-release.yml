@@ -1,4 +1,4 @@
-name: Headunit OTA Release
+name: AutoDrive OTA Release
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release-headunit:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
@@ -58,7 +58,7 @@ jobs:
             echo "keystore_file=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build :headunit release APK
+      - name: Build :headunit and :phone release APKs
         env:
           KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -66,30 +66,50 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew :headunit:assembleRelease \
+          ./gradlew :headunit:assembleRelease :phone:assembleRelease \
             -PheadunitVersionCode="${{ steps.version.outputs.version_code }}" \
             -PheadunitVersionName="${{ steps.version.outputs.version_name }}" \
+            -PphoneVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PphoneVersionName="${{ steps.version.outputs.version_name }}" \
             --no-daemon
 
-      - name: Package APK, compute SHA-256, and generate version.json
+      - name: Package APKs, compute SHA-256, and generate version.json
         shell: bash
         run: |
           mkdir -p dist
-          APK_PATH="$(find headunit/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          if [ -z "${APK_PATH}" ]; then
-            echo "Release APK not found!" >&2
+
+          HEADUNIT_APK="$(find headunit/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          PHONE_APK="$(find phone/build/outputs/apk/release -name '*.apk' | head -n 1)"
+
+          if [ -z "${HEADUNIT_APK}" ] || [ -z "${PHONE_APK}" ]; then
+            echo "One or more release APKs not found! headunit=${HEADUNIT_APK}, phone=${PHONE_APK}" >&2
             exit 1
           fi
-          cp "${APK_PATH}" dist/headunit-release.apk
-          SHA256="$(sha256sum dist/headunit-release.apk | awk '{print $1}')"
-          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.version.outputs.tag }}/headunit-release.apk"
+
+          cp "${HEADUNIT_APK}" dist/headunit-release.apk
+          cp "${PHONE_APK}" dist/phone-release.apk
+
+          HEADUNIT_SHA256="$(sha256sum dist/headunit-release.apk | awk '{print $1}')"
+          PHONE_SHA256="$(sha256sum dist/phone-release.apk | awk '{print $1}')"
+
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.version.outputs.tag }}"
+          HEADUNIT_URL="${BASE_URL}/headunit-release.apk"
+          PHONE_URL="${BASE_URL}/phone-release.apk"
 
           cat > dist/version.json <<EOF
           {
-            "versionCode": ${{ steps.version.outputs.version_code }},
-            "versionName": "${{ steps.version.outputs.version_name }}",
-            "sha256": "${SHA256}",
-            "apkUrl": "${APK_URL}"
+            "headunit": {
+              "versionCode": ${{ steps.version.outputs.version_code }},
+              "versionName": "${{ steps.version.outputs.version_name }}",
+              "sha256": "${HEADUNIT_SHA256}",
+              "apkUrl": "${HEADUNIT_URL}"
+            },
+            "phone": {
+              "versionCode": ${{ steps.version.outputs.version_code }},
+              "versionName": "${{ steps.version.outputs.version_name }}",
+              "sha256": "${PHONE_SHA256}",
+              "apkUrl": "${PHONE_URL}"
+            }
           }
           EOF
           cat dist/version.json
@@ -100,6 +120,7 @@ jobs:
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
             dist/headunit-release.apk \
+            dist/phone-release.apk \
             dist/version.json \
-            --title "AutoDrive Headunit ${{ steps.version.outputs.tag }}" \
-            --notes "Automated OTA release for AutoDrive Headunit v${{ steps.version.outputs.version_name }} (versionCode ${{ steps.version.outputs.version_code }})."
+            --title "AutoDrive ${{ steps.version.outputs.tag }}" \
+            --notes "Automated OTA release for AutoDrive Headunit & Phone v${{ steps.version.outputs.version_name }} (versionCode ${{ steps.version.outputs.version_code }})."

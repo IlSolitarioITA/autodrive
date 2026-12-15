@@ -89,6 +89,9 @@ class MainActivity : ComponentActivity() {
                     onCheckOtaUpdates = { repo ->
                         runtime.otaManager.checkForUpdates(repo)
                     },
+                    onInstallPhoneUpdate = {
+                        runtime.otaManager.downloadAndInstallPhoneUpdate()
+                    },
                     onRequestPermissions = { requestPhase1Permissions() },
                     onRequestCameraPermission = {
                         permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))

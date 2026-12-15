@@ -92,6 +92,7 @@ fun PhonePhase1Screen(
     onSaveWork: (String) -> Unit,
     onSaveOtaRepo: (String) -> Unit,
     onCheckOtaUpdates: (String) -> Unit,
+    onInstallPhoneUpdate: () -> Unit,
     onRequestPermissions: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
@@ -588,6 +589,12 @@ fun PhonePhase1Screen(
                         color = PhoneAutomotivePalette.TextMuted,
                     )
                 }
+                Text(
+                    text = "Telefono locale: v${otaState.phoneLocalVersionName} (${otaState.phoneLocalVersionCode})",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = PhoneAutomotivePalette.TextMuted,
+                )
                 if (otaState.status == PhoneOtaStatus.DOWNLOADING) {
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
@@ -610,6 +617,54 @@ fun PhonePhase1Screen(
                             .fillMaxWidth()
                             .height(5.dp)
                             .clip(PhoneAutomotivePalette.PillShape),
+                    )
+                }
+
+                val phoneUpdate = otaState.phoneUpdateAvailable
+                if (phoneUpdate != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onInstallPhoneUpdate,
+                        enabled = !otaState.phoneUpdateDownloading,
+                        shape = PhoneAutomotivePalette.ButtonShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PhoneAutomotivePalette.AccentCyan,
+                            contentColor = PhoneAutomotivePalette.CarbonBackground,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                    ) {
+                        Text(
+                            text = if (otaState.phoneUpdateDownloading) {
+                                "Download App Telefono..."
+                            } else {
+                                "Aggiorna App Telefono (v${phoneUpdate.versionName})"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                if (otaState.phoneUpdateDownloading) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { otaState.phoneUpdateProgress },
+                        color = PhoneAutomotivePalette.AccentCyan,
+                        trackColor = Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(PhoneAutomotivePalette.PillShape),
+                    )
+                }
+                otaState.phoneUpdateMessage?.let { msg ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PhoneAutomotivePalette.AccentCyan,
                     )
                 }
             }
