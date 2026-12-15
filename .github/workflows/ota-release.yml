@@ -71,7 +71,7 @@ jobs:
             -PheadunitVersionName="${{ steps.version.outputs.version_name }}" \
             -PphoneVersionCode="${{ steps.version.outputs.version_code }}" \
             -PphoneVersionName="${{ steps.version.outputs.version_name }}" \
-            --no-daemon
+            --no-daemon --stacktrace
 
       - name: Package APKs, compute SHA-256, and generate version.json
         shell: bash
