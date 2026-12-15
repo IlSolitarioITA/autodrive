@@ -2,17 +2,21 @@ package com.autodrive.phone
 
 import android.Manifest
 import android.content.Intent
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.lifecycle.lifecycleScope
 import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.service.CompanionForegroundService
+import com.autodrive.phone.ui.PhoneAutomotiveColorScheme
 import com.autodrive.phone.ui.PhonePhase1Screen
 import kotlinx.coroutines.launch
 
@@ -26,11 +30,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+        )
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = PhoneAutomotiveColorScheme) {
                 PhonePhase1Screen(
                     settingsFlow = runtime.preferences.settings,
                     connectionStateFlow = runtime.connector.state,
@@ -38,17 +46,23 @@ class MainActivity : ComponentActivity() {
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
                     placesFlow = runtime.favoritesRepository.places,
                     otaStateFlow = runtime.otaManager.state,
-                    onSaveConfig = { ssid, passphrase, hostOverride ->
+                    onSaveConfig = { ssid, passphrase, hostOverride, useExistingWifi ->
                         lifecycleScope.launch {
-                            runtime.preferences.saveWifiConfig(ssid, passphrase, hostOverride)
+                            runtime.preferences.saveWifiConfig(
+                                ssid = ssid,
+                                passphrase = passphrase,
+                                hostIpOverride = hostOverride,
+                                useExistingWifi = useExistingWifi,
+                            )
                         }
                     },
-                    onStartService = { ssid, passphrase, hostOverride ->
+                    onStartService = { ssid, passphrase, hostOverride, useExistingWifi ->
                         CompanionForegroundService.start(
                             context = this@MainActivity,
                             ssid = ssid,
                             passphrase = passphrase,
                             hostOverride = hostOverride,
+                            useExistingWifi = useExistingWifi,
                         )
                     },
                     onStopService = {
@@ -76,6 +90,9 @@ class MainActivity : ComponentActivity() {
                         runtime.otaManager.checkForUpdates(repo)
                     },
                     onRequestPermissions = { requestPhase1Permissions() },
+                    onRequestCameraPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                    },
                     onOpenNotificationAccess = {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     },

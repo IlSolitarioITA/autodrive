@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.navigation.QuickReturnOverlayService
+import com.autodrive.headunit.ui.AutomotiveDarkColorScheme
 import com.autodrive.headunit.ui.CoolwalkDashboardScreen
 
 class MainActivity : ComponentActivity() {
@@ -60,7 +61,7 @@ class MainActivity : ComponentActivity() {
                 runtime.tabletProxyManager.refreshSystemState()
             }
 
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = AutomotiveDarkColorScheme) {
                 CoolwalkDashboardScreen(
                     wifiStateFlow = runtime.wifiHostManager.state,
                     serverStateFlow = runtime.server.connectionState,
@@ -78,6 +79,12 @@ class MainActivity : ComponentActivity() {
                     onStartServer = { runtime.server.start() },
                     onStopServer = { runtime.server.stop() },
                     onSelectBtPackage = { pkg -> runtime.btAudioManager.setBtMusicPackage(pkg) },
+                    onTestLaunchBtPackage = { pkg ->
+                        runtime.btAudioManager.testLaunchPackage(
+                            packageName = pkg,
+                            returnToActivity = MainActivity::class.java,
+                        )
+                    },
                     onUnlockMcuAudio = {
                         runtime.btAudioManager.unlockMcuAudioChannel(
                             returnToActivity = MainActivity::class.java,

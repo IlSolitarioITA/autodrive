@@ -135,9 +135,10 @@ fun CoolwalkMediaPlayerCard(
     }
 
     Surface(
-        modifier = modifier.clip(RoundedCornerShape(28.dp)),
-        shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF121620),
+        modifier = modifier.clip(CoolwalkPalette.CardShape),
+        shape = CoolwalkPalette.CardShape,
+        color = CoolwalkPalette.ElevatedSurface,
+        border = CoolwalkPalette.GlassBorder,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // Adaptive blurred album artwork atmospheric backdrop.
@@ -268,7 +269,7 @@ private fun CompactMediaContent(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = mediaState.title.ifBlank { "No Media Playing" },
+                    text = mediaState.title.ifBlank { "Nessun brano in riproduzione" },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -276,7 +277,7 @@ private fun CompactMediaContent(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = mediaState.artist.ifBlank { "Connect phone & start playback" },
+                    text = mediaState.artist.ifBlank { "Collega il telefono e avvia la musica" },
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.78f),
                     maxLines = 1,

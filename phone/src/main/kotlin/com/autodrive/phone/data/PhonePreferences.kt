@@ -3,6 +3,7 @@ package com.autodrive.phone.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -18,6 +19,7 @@ data class PhoneSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
     val hostIpOverride: String = "",
+    val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
     val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
 ) {
@@ -43,6 +45,7 @@ class PhonePreferences(private val context: Context) {
         val WIFI_SSID = stringPreferencesKey("wifi_ssid")
         val WIFI_PASSPHRASE = stringPreferencesKey("wifi_passphrase")
         val HOST_IP_OVERRIDE = stringPreferencesKey("host_ip_override")
+        val USE_EXISTING_WIFI = booleanPreferencesKey("use_existing_wifi")
         val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
         val ALLOWED_NOTIFICATION_PACKAGES = stringSetPreferencesKey("allowed_notification_packages")
     }
@@ -52,6 +55,7 @@ class PhonePreferences(private val context: Context) {
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
             hostIpOverride = prefs[Keys.HOST_IP_OVERRIDE].orEmpty(),
+            useExistingWifi = prefs[Keys.USE_EXISTING_WIFI] ?: false,
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
             allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
                 ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,
@@ -62,11 +66,13 @@ class PhonePreferences(private val context: Context) {
         ssid: String,
         passphrase: String,
         hostIpOverride: String,
+        useExistingWifi: Boolean = false,
     ) {
         context.phoneDataStore.edit { prefs ->
             prefs[Keys.WIFI_SSID] = ssid.trim()
             prefs[Keys.WIFI_PASSPHRASE] = passphrase.trim()
             prefs[Keys.HOST_IP_OVERRIDE] = hostIpOverride.trim()
+            prefs[Keys.USE_EXISTING_WIFI] = useExistingWifi
         }
     }
 

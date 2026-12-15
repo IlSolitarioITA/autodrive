@@ -1,7 +1,10 @@
 package com.autodrive.headunit.ui
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,8 +13,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -30,8 +36,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
@@ -56,6 +68,7 @@ fun HeadunitPhase1Screen(
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onSelectBtPackage: (String) -> Unit,
+    onTestLaunchBtPackage: (String) -> Unit,
     onUnlockMcuAudio: () -> Unit,
     onApplyProxy: (String) -> Unit,
     onClearProxy: () -> Unit,
@@ -150,6 +163,7 @@ fun HeadunitPhase1Screen(
                 onSelectBtPackage(pkg)
                 showAppPicker = false
             },
+            onTestLaunch = onTestLaunchBtPackage,
             onDismiss = { showAppPicker = false },
         )
     }
@@ -162,36 +176,96 @@ private fun WifiHostCard(
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val qrBitmap = remember(state.ssid, state.passphrase, state.hostAddress) {
+        val ssid = state.ssid
+        val pass = state.passphrase
+        if (!ssid.isNullOrBlank() && !pass.isNullOrBlank()) {
+            val payload = QrCodeGenerator.encodeWifiPairingJson(
+                ssid = ssid,
+                passphrase = pass,
+                ip = state.hostAddress,
+            )
+            QrCodeGenerator.generateBitmap(payload, sizePx = 280)
+        } else {
+            null
+        }
+    }
+
     Card(modifier = modifier) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("Local Wi-Fi Host", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("Status: ${state.status.name}")
-            Text("Mode: ${state.mode.name}")
-            Text("Host IP: ${state.hostAddress}")
+            Text(
+                text = "Local Wi-Fi Host",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Stato: ${state.status.name} • ${if (state.mode == WifiHostMode.LOCAL_ONLY_HOTSPOT) "Hotspot 2.4GHz" else "Wi-Fi Direct"}",
+                style = MaterialTheme.typography.bodySmall,
+            )
             HorizontalDivider()
-            Text("SSID: ${state.ssid ?: "—"}", fontWeight = FontWeight.Medium)
-            Text("Passphrase: ${state.passphrase ?: "—"}", fontWeight = FontWeight.Medium)
+            Text(
+                text = "SSID: ${state.ssid ?: "—"}",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                text = "PASS: ${state.passphrase ?: "—"}",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                text = "IP:   ${state.hostAddress}",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            if (qrBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "QR abbinamento Wi-Fi",
+                        modifier = Modifier
+                            .size(132.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White)
+                            .padding(4.dp),
+                    )
+                }
+            }
+
             state.errorMessage?.let { err ->
-                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = err,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Spacer(modifier = Modifier.weight(1f))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
-                    onClick = { onStart(WifiHostMode.WIFI_DIRECT) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Wi-Fi Direct")
-                }
-                OutlinedButton(
                     onClick = { onStart(WifiHostMode.LOCAL_ONLY_HOTSPOT) },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Hotspot")
+                    Text("Hotspot", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onStart(WifiHostMode.WIFI_DIRECT) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Wi-Fi Direct", maxLines = 1)
                 }
             }
             if (state.status == WifiHostStatus.ACTIVE || state.status == WifiHostStatus.STARTING) {
@@ -301,9 +375,12 @@ private fun BtAppPickerDialog(
     apps: List<InstalledApp>,
     selectedPackage: String,
     onSelect: (String) -> Unit,
+    onTestLaunch: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
+    var manualPackage by remember(selectedPackage) { mutableStateOf(selectedPackage) }
+
     val filtered = remember(apps, query) {
         if (query.isBlank()) apps
         else apps.filter {
@@ -314,34 +391,100 @@ private fun BtAppPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Select Native BT Music App") },
+        title = { Text("Seleziona App Musica Bluetooth (${filtered.size})") },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("Filter apps") },
+                    label = { Text("Cerca per nome app o package name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                LazyColumn(modifier = Modifier.height(260.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = manualPackage,
+                        onValueChange = { manualPackage = it },
+                        label = { Text("Package name manuale (opzionale)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { onTestLaunch(manualPackage) },
+                        enabled = manualPackage.isNotBlank(),
+                    ) {
+                        Text("Testa avvio")
+                    }
+                    Button(
+                        onClick = { onSelect(manualPackage.trim()) },
+                        enabled = manualPackage.isNotBlank(),
+                    ) {
+                        Text("Salva")
+                    }
+                }
+                LazyColumn(modifier = Modifier.height(230.dp)) {
                     items(filtered, key = { it.packageName }) { app ->
                         val isSelected = app.packageName == selectedPackage
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onSelect(app.packageName) }
+                                .clickable {
+                                    manualPackage = app.packageName
+                                    onSelect(app.packageName)
+                                }
                                 .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text(
-                                text = if (isSelected) "${app.label} (Selected)" else app.label,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            )
-                            Text(
-                                text = app.packageName,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            val bmp = app.iconBitmap
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = app.label,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF28354B)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = app.label.take(1).uppercase(),
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isSelected) "${app.label} (Selezionata)" else app.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = app.packageName,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(onClick = { onTestLaunch(app.packageName) }) {
+                                Text("Testa")
+                            }
                         }
                         HorizontalDivider()
                     }
@@ -350,7 +493,7 @@ private fun BtAppPickerDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("Close")
+                Text("Chiudi")
             }
         },
     )

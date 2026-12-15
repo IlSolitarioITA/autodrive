@@ -52,6 +52,9 @@ class HeadunitRuntime private constructor(context: Context) {
 
         btAudioManager.startMonitoring(returnActivityClass)
         server.start()
+        if (wifiHostManager.hasRequiredPermissions()) {
+            wifiHostManager.start()
+        }
 
         // Unlock MCU A2DP audio channel on headunit startup if a BT Music app is configured.
         btAudioManager.unlockMcuAudioChannel(returnToActivity = returnActivityClass, force = false)

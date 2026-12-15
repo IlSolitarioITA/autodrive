@@ -89,6 +89,8 @@ dependencies {
 
     implementation(libs.vosk.android)
     implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation(libs.zxing.core)
+    implementation(libs.maplibre.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)

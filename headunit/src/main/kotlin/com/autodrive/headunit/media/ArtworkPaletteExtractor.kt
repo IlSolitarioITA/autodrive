@@ -6,9 +6,9 @@ import androidx.compose.ui.graphics.Color
 import kotlin.math.max
 
 data class AdaptivePalette(
-    val backgroundStart: Color = Color(0xFF1A2233),
-    val backgroundEnd: Color = Color(0xFF0E131D),
-    val accent: Color = Color(0xFF5B9CFF),
+    val backgroundStart: Color = Color(0xFF181E2B),
+    val backgroundEnd: Color = Color(0xFF0D1118),
+    val accent: Color = Color(0xFF00D2FF),
 )
 
 object ArtworkPaletteExtractor {

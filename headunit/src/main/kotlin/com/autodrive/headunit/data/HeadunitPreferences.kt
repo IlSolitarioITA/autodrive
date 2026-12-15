@@ -23,7 +23,7 @@ data class HeadunitSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
     val btMusicPackage: String = "",
-    val hostMode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
+    val hostMode: WifiHostMode = WifiHostMode.LOCAL_ONLY_HOTSPOT,
     val wakeWordEnabled: Boolean = false,
 )
 
@@ -40,7 +40,7 @@ class HeadunitPreferences(private val context: Context) {
     val settings: Flow<HeadunitSettings> = context.headunitDataStore.data.map { prefs ->
         val modeName = prefs[Keys.HOST_MODE]
         val hostMode = WifiHostMode.entries.firstOrNull { it.name == modeName }
-            ?: WifiHostMode.WIFI_DIRECT
+            ?: WifiHostMode.LOCAL_ONLY_HOTSPOT
         HeadunitSettings(
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),

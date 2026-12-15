@@ -37,7 +37,7 @@ enum class WifiHostStatus {
 
 data class WifiHostState(
     val status: WifiHostStatus = WifiHostStatus.STOPPED,
-    val mode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
+    val mode: WifiHostMode = WifiHostMode.LOCAL_ONLY_HOTSPOT,
     val ssid: String? = null,
     val passphrase: String? = null,
     val hostAddress: String = DEFAULT_P2P_HOST_IP,

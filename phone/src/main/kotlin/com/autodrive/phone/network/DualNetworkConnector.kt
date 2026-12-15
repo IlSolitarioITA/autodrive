@@ -6,6 +6,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import com.autodrive.protocol.AutoMessage
@@ -98,9 +100,13 @@ class DualNetworkConnector(
     @Volatile
     private var hostIpOverride: String = ""
 
+    private val wifiManager =
+        appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
     private var wsLoopJob: Job? = null
+    private var wifiConnectTimeoutJob: Job? = null
 
     private val _state = MutableStateFlow(PhoneConnectionState())
     val state: StateFlow<PhoneConnectionState> = _state.asStateFlow()
@@ -116,15 +122,18 @@ class DualNetworkConnector(
         ssid: String,
         passphrase: String,
         hostOverride: String = "",
+        useExistingWifi: Boolean = false,
     ) {
         disconnect()
         hostIpOverride = hostOverride.trim()
+        val cleanSsid = ssid.trim()
+        val cleanPass = passphrase.trim()
 
-        if (ssid.isBlank()) {
+        if (!useExistingWifi && cleanSsid.isBlank()) {
             _state.update {
                 it.copy(
                     wifiStatus = WifiLinkStatus.UNAVAILABLE,
-                    errorMessage = "Tablet Wi-Fi SSID is required.",
+                    errorMessage = "Inserisci l'SSID del tablet oppure abilita 'Usa Wi-Fi già connesso'.",
                 )
             }
             return
@@ -141,10 +150,31 @@ class DualNetworkConnector(
         }
 
         registerCellularMonitor()
-        requestLocalWifiNetwork(ssid = ssid.trim(), passphrase = passphrase.trim())
+
+        // 1. Check if the phone is already connected to a matching Wi-Fi network (or user opted to reuse active Wi-Fi).
+        val existingWifi = findExistingWifiNetwork(targetSsid = cleanSsid, acceptAnyWifi = useExistingWifi)
+        if (existingWifi != null) {
+            attachToWifiNetwork(existingWifi)
+            return
+        }
+
+        if (useExistingWifi && cleanSsid.isBlank()) {
+            _state.update {
+                it.copy(
+                    wifiStatus = WifiLinkStatus.UNAVAILABLE,
+                    errorMessage = "Nessuna rete Wi-Fi attiva rilevata. Connettiti al Wi-Fi del tablet nelle impostazioni o inserisci SSID/passphrase.",
+                )
+            }
+            return
+        }
+
+        // 2. Otherwise request the tablet's local Wi-Fi via WifiNetworkSpecifier with explicit 15s timeout.
+        requestLocalWifiNetwork(ssid = cleanSsid, passphrase = cleanPass)
     }
 
     fun disconnect() {
+        wifiConnectTimeoutJob?.cancel()
+        wifiConnectTimeoutJob = null
         wsLoopJob?.cancel()
         wsLoopJob = null
         activeSession = null
@@ -204,6 +234,62 @@ class DualNetworkConnector(
         runCatching { connectivityManager.registerNetworkCallback(request, callback) }
     }
 
+    @Suppress("DEPRECATION")
+    private fun findExistingWifiNetwork(
+        targetSsid: String,
+        acceptAnyWifi: Boolean,
+    ): Network? {
+        val wifiNetworks = connectivityManager.allNetworks.filter { network ->
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        }
+        if (wifiNetworks.isEmpty()) return null
+        if (acceptAnyWifi) return wifiNetworks.first()
+
+        if (targetSsid.isBlank()) return null
+
+        for (network in wifiNetworks) {
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            val infoFromCaps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                caps?.transportInfo as? WifiInfo
+            } else {
+                null
+            }
+            val currentSsid = (infoFromCaps?.ssid ?: runCatching { wifiManager?.connectionInfo?.ssid }.getOrNull())
+                ?.removeSurrounding("\"")
+                ?.trim()
+                .orEmpty()
+
+            if (currentSsid.isNotBlank() &&
+                currentSsid != "<unknown ssid>" &&
+                currentSsid.equals(targetSsid, ignoreCase = false)
+            ) {
+                return network
+            }
+        }
+        return null
+    }
+
+    private fun attachToWifiNetwork(network: Network) {
+        // CRITICAL: NEVER call connectivityManager.bindProcessToNetwork(network).
+        // Only our OkHttp WebSocket client binds to network.socketFactory,
+        // keeping cellular 4G/5G active for the phone and outbound traffic.
+        wifiConnectTimeoutJob?.cancel()
+        wifiConnectTimeoutJob = null
+        localWifiNetwork = network
+        val linkProperties = connectivityManager.getLinkProperties(network)
+        val gatewayIp = resolveGatewayIp(linkProperties)
+
+        _state.update {
+            it.copy(
+                wifiStatus = WifiLinkStatus.CONNECTED,
+                wifiGatewayIp = gatewayIp,
+                errorMessage = null,
+            )
+        }
+        startWebSocketLoop(network, gatewayIp)
+    }
+
     private fun requestLocalWifiNetwork(ssid: String, passphrase: String) {
         val requestBuilder = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -219,21 +305,7 @@ class DualNetworkConnector(
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // CRITICAL: NEVER call connectivityManager.bindProcessToNetwork(network).
-                // Only our OkHttp WebSocket client binds to network.socketFactory,
-                // keeping cellular 4G/5G active for the phone and outbound traffic.
-                localWifiNetwork = network
-                val linkProperties = connectivityManager.getLinkProperties(network)
-                val gatewayIp = resolveGatewayIp(linkProperties)
-
-                _state.update {
-                    it.copy(
-                        wifiStatus = WifiLinkStatus.CONNECTED,
-                        wifiGatewayIp = gatewayIp,
-                        errorMessage = null,
-                    )
-                }
-                startWebSocketLoop(network, gatewayIp)
+                attachToWifiNetwork(network)
             }
 
             override fun onLinkPropertiesChanged(
@@ -249,13 +321,15 @@ class DualNetworkConnector(
             }
 
             override fun onUnavailable() {
+                wifiConnectTimeoutJob?.cancel()
+                wifiConnectTimeoutJob = null
                 localWifiNetwork = null
                 wsLoopJob?.cancel()
                 _state.update {
                     it.copy(
                         wifiStatus = WifiLinkStatus.UNAVAILABLE,
                         wsStatus = WsClientStatus.DISCONNECTED,
-                        errorMessage = "Could not connect to tablet Wi-Fi ($ssid).",
+                        errorMessage = "Rete '$ssid' non trovata nelle vicinanze o connessione rifiutata.",
                     )
                 }
             }
@@ -272,7 +346,7 @@ class DualNetworkConnector(
                             peerName = null,
                             peerAppVersion = null,
                             lastPingRttMs = null,
-                            errorMessage = "Lost local Wi-Fi link to tablet.",
+                            errorMessage = "Connessione Wi-Fi locale al tablet interrotta.",
                         )
                     }
                 }
@@ -280,13 +354,36 @@ class DualNetworkConnector(
         }
 
         wifiCallback = callback
+        wifiConnectTimeoutJob?.cancel()
+        wifiConnectTimeoutJob = scope.launch {
+            delay(WIFI_CONNECT_TIMEOUT_MS)
+            if (localWifiNetwork == null && _state.value.wifiStatus == WifiLinkStatus.CONNECTING) {
+                wifiCallback?.let { cb ->
+                    runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+                }
+                wifiCallback = null
+                _state.update {
+                    it.copy(
+                        wifiStatus = WifiLinkStatus.UNAVAILABLE,
+                        wsStatus = WsClientStatus.DISCONNECTED,
+                        errorMessage = "Rete '$ssid' non trovata nelle vicinanze (timeout 15s). Verifica l'hotspot sul tablet o abilita 'Usa Wi-Fi già connesso'.",
+                    )
+                }
+            }
+        }
+
         try {
-            connectivityManager.requestNetwork(requestBuilder.build(), callback)
+            connectivityManager.requestNetwork(
+                requestBuilder.build(),
+                callback,
+                WIFI_CONNECT_TIMEOUT_MS.toInt(),
+            )
         } catch (t: Throwable) {
+            wifiConnectTimeoutJob?.cancel()
             _state.update {
                 it.copy(
                     wifiStatus = WifiLinkStatus.UNAVAILABLE,
-                    errorMessage = "Wi-Fi request failed: ${t.message}",
+                    errorMessage = "Richiesta Wi-Fi fallita: ${t.message}",
                 )
             }
         }
@@ -479,6 +576,7 @@ class DualNetworkConnector(
     companion object {
         const val DEFAULT_GATEWAY_IP: String = "192.168.49.1"
         const val WS_PATH: String = "/ws"
+        private const val WIFI_CONNECT_TIMEOUT_MS: Long = 15_000L
         private const val INITIAL_BACKOFF_MS: Long = 1_000L
         private const val MAX_BACKOFF_MS: Long = 30_000L
     }

@@ -1,14 +1,12 @@
 package com.autodrive.headunit.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -92,6 +89,7 @@ fun CoolwalkDashboardScreen(
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onSelectBtPackage: (String) -> Unit,
+    onTestLaunchBtPackage: (String) -> Unit,
     onUnlockMcuAudio: () -> Unit,
     onApplyProxy: (String) -> Unit,
     onClearProxy: () -> Unit,
@@ -134,17 +132,11 @@ fun CoolwalkDashboardScreen(
 
     var destination by remember { mutableStateOf(CoolwalkDestination.HOME_SPLIT) }
     var lastQuickApp by remember { mutableStateOf(CoolwalkDestination.MAPS_FULL) }
-    var splitEmphasizeMedia by remember { mutableStateOf(false) }
-
-    val primaryWeight by animateFloatAsState(
-        targetValue = if (splitEmphasizeMedia) 0.42f else 0.56f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "splitWeight",
-    )
+    var audioPillExpanded by remember { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = Color(0xFF070A0F),
+        color = CoolwalkPalette.CarbonBackground,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Row(
@@ -153,77 +145,137 @@ fun CoolwalkDashboardScreen(
                     .padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-            CoolwalkLeftDock(
-                activeDestination = destination,
-                lastQuickApp = lastQuickApp,
-                wifiConnected = wifiState.status == WifiHostStatus.ACTIVE,
-                wsConnected = serverState.status == ServerStatus.CONNECTED,
-                btConnected = btState.a2dpConnected,
-                onSelectDestination = { target ->
-                    if (target == CoolwalkDestination.MAPS_FULL || target == CoolwalkDestination.MUSIC_FULL) {
-                        lastQuickApp = target
-                    }
-                    if (target == CoolwalkDestination.VOICE_FULL) {
-                        onStartVoiceListening()
-                    }
-                    destination = target
-                },
-                onToggleSplitExpand = {
-                    destination = if (destination == CoolwalkDestination.HOME_SPLIT) {
-                        CoolwalkDestination.MUSIC_FULL
-                    } else {
-                        CoolwalkDestination.HOME_SPLIT
-                    }
-                },
-            )
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            ) {
-                AnimatedContent(
-                    targetState = destination,
-                    transitionSpec = {
-                        (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = tween(260)))
-                            .togetherWith(fadeOut(tween(180)))
+                CoolwalkLeftDock(
+                    activeDestination = destination,
+                    lastQuickApp = lastQuickApp,
+                    wifiConnected = wifiState.status == WifiHostStatus.ACTIVE,
+                    wsConnected = serverState.status == ServerStatus.CONNECTED,
+                    btConnected = btState.a2dpConnected,
+                    onSelectDestination = { target ->
+                        if (target == CoolwalkDestination.MAPS_FULL || target == CoolwalkDestination.MUSIC_FULL) {
+                            lastQuickApp = target
+                        }
+                        if (target == CoolwalkDestination.VOICE_FULL) {
+                            onStartVoiceListening()
+                        }
+                        if (target != CoolwalkDestination.MAPS_FULL) {
+                            audioPillExpanded = false
+                        }
+                        destination = target
                     },
-                    label = "coolwalkMainContent",
-                ) { current ->
-                    when (current) {
-                        CoolwalkDestination.HOME_SPLIT -> {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                CoolwalkNavigationCard(
+                    onToggleSplitExpand = {
+                        audioPillExpanded = false
+                        destination = if (destination == CoolwalkDestination.HOME_SPLIT) {
+                            CoolwalkDestination.MAPS_FULL
+                        } else {
+                            CoolwalkDestination.HOME_SPLIT
+                        }
+                    },
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    AnimatedContent(
+                        targetState = destination,
+                        transitionSpec = {
+                            (fadeIn(tween(240)) + scaleIn(initialScale = 0.98f, animationSpec = tween(240)))
+                                .togetherWith(fadeOut(tween(160)))
+                        },
+                        label = "coolwalkMainContent",
+                    ) { current ->
+                        when (current) {
+                            CoolwalkDestination.HOME_SPLIT -> {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    // Split Mode: ~62% Interactive MapLibre Map on left
+                                    CoolwalkMapPanel(
+                                        navState = navState,
+                                        places = places,
+                                        expanded = false,
+                                        onNavigateQuery = onNavigateQuery,
+                                        onSearchPoi = onSearchPoi,
+                                        onNavigatePlace = onNavigatePlace,
+                                        onSaveHome = onSaveHome,
+                                        onSaveWork = onSaveWork,
+                                        onSaveFavorite = onSaveFavorite,
+                                        onOpenGoogleMaps = onLaunchGoogleMaps,
+                                        onExpandToggle = {
+                                            lastQuickApp = CoolwalkDestination.MAPS_FULL
+                                            audioPillExpanded = false
+                                            destination = CoolwalkDestination.MAPS_FULL
+                                        },
+                                        modifier = Modifier
+                                            .weight(0.62f)
+                                            .fillMaxHeight(),
+                                    )
+                                    // Split Mode: ~38% Adaptive Dark Glass Music Player on right
+                                    CoolwalkMediaPlayerCard(
+                                        mediaState = mediaState,
+                                        isExpanded = false,
+                                        onToggleExpand = {
+                                            lastQuickApp = CoolwalkDestination.MUSIC_FULL
+                                            destination = CoolwalkDestination.MUSIC_FULL
+                                        },
+                                        onPlayPause = onPlayPause,
+                                        onNext = onNext,
+                                        onPrev = onPrev,
+                                        onSeek = onSeek,
+                                        onVolumeUp = onVolumeUp,
+                                        onVolumeDown = onVolumeDown,
+                                        onToggleFavorite = onToggleFavorite,
+                                        modifier = Modifier
+                                            .weight(0.38f)
+                                            .fillMaxHeight(),
+                                    )
+                                }
+                            }
+
+                            CoolwalkDestination.MAPS_FULL -> {
+                                // Expanded Map Mode: 100% map + Floating Dynamic Audio Pill at bottom-center
+                                CoolwalkMapPanel(
                                     navState = navState,
                                     places = places,
-                                    expanded = false,
+                                    expanded = true,
                                     onNavigateQuery = onNavigateQuery,
                                     onSearchPoi = onSearchPoi,
                                     onNavigatePlace = onNavigatePlace,
                                     onSaveHome = onSaveHome,
                                     onSaveWork = onSaveWork,
                                     onSaveFavorite = onSaveFavorite,
-                                    onOpenMapsHome = onLaunchGoogleMaps,
-                                    onRequestOverlayPermission = onRequestOverlayPermission,
+                                    onOpenGoogleMaps = onLaunchGoogleMaps,
                                     onExpandToggle = {
-                                        lastQuickApp = CoolwalkDestination.MAPS_FULL
-                                        destination = CoolwalkDestination.MAPS_FULL
+                                        audioPillExpanded = false
+                                        destination = CoolwalkDestination.HOME_SPLIT
                                     },
-                                    onSwapSplitFocus = { splitEmphasizeMedia = !splitEmphasizeMedia },
-                                    modifier = Modifier
-                                        .weight(primaryWeight)
-                                        .fillMaxHeight(),
+                                    onMapInteraction = {
+                                        if (audioPillExpanded) {
+                                            audioPillExpanded = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                    bottomOverlay = {
+                                        CoolwalkFloatingAudioPill(
+                                            mediaState = mediaState,
+                                            expanded = audioPillExpanded,
+                                            onExpandedChange = { audioPillExpanded = it },
+                                            onPrev = onPrev,
+                                            onPlayPause = onPlayPause,
+                                            onNext = onNext,
+                                        )
+                                    },
                                 )
+                            }
+
+                            CoolwalkDestination.MUSIC_FULL -> {
                                 CoolwalkMediaPlayerCard(
                                     mediaState = mediaState,
-                                    isExpanded = false,
-                                    onToggleExpand = {
-                                        lastQuickApp = CoolwalkDestination.MUSIC_FULL
-                                        destination = CoolwalkDestination.MUSIC_FULL
-                                    },
+                                    isExpanded = true,
+                                    onToggleExpand = { destination = CoolwalkDestination.HOME_SPLIT },
                                     onPlayPause = onPlayPause,
                                     onNext = onNext,
                                     onPrev = onPrev,
@@ -231,87 +283,51 @@ fun CoolwalkDashboardScreen(
                                     onVolumeUp = onVolumeUp,
                                     onVolumeDown = onVolumeDown,
                                     onToggleFavorite = onToggleFavorite,
-                                    modifier = Modifier
-                                        .weight(1f - primaryWeight)
-                                        .fillMaxHeight(),
+                                    modifier = Modifier.fillMaxSize(),
                                 )
                             }
-                        }
 
-                        CoolwalkDestination.MUSIC_FULL -> {
-                            CoolwalkMediaPlayerCard(
-                                mediaState = mediaState,
-                                isExpanded = true,
-                                onToggleExpand = { destination = CoolwalkDestination.HOME_SPLIT },
-                                onPlayPause = onPlayPause,
-                                onNext = onNext,
-                                onPrev = onPrev,
-                                onSeek = onSeek,
-                                onVolumeUp = onVolumeUp,
-                                onVolumeDown = onVolumeDown,
-                                onToggleFavorite = onToggleFavorite,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        CoolwalkDestination.MAPS_FULL -> {
-                            CoolwalkNavigationCard(
-                                navState = navState,
-                                places = places,
-                                expanded = true,
-                                onNavigateQuery = onNavigateQuery,
-                                onSearchPoi = onSearchPoi,
-                                onNavigatePlace = onNavigatePlace,
-                                onSaveHome = onSaveHome,
-                                onSaveWork = onSaveWork,
-                                onSaveFavorite = onSaveFavorite,
-                                onOpenMapsHome = onLaunchGoogleMaps,
-                                onRequestOverlayPermission = onRequestOverlayPermission,
-                                onExpandToggle = { destination = CoolwalkDestination.HOME_SPLIT },
-                                onSwapSplitFocus = { destination = CoolwalkDestination.HOME_SPLIT },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        CoolwalkDestination.VOICE_FULL -> {
-                            CoolwalkVoiceReadyCard(
-                                voiceState = voiceState,
-                                onStartListening = onStartVoiceListening,
-                                onToggleWakeWord = onToggleWakeWord,
-                                onBackToSplit = { destination = CoolwalkDestination.HOME_SPLIT },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        CoolwalkDestination.SETTINGS_FULL -> {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                shape = RoundedCornerShape(28.dp),
-                                color = Color(0xFF121620),
-                            ) {
-                                HeadunitPhase1Screen(
-                                    wifiStateFlow = wifiStateFlow,
-                                    serverStateFlow = serverStateFlow,
-                                    btAudioStateFlow = btAudioStateFlow,
-                                    proxyStateFlow = proxyStateFlow,
-                                    installedApps = installedApps,
-                                    onStartWifiHost = onStartWifiHost,
-                                    onStopWifiHost = onStopWifiHost,
-                                    onStartServer = onStartServer,
-                                    onStopServer = onStopServer,
-                                    onSelectBtPackage = onSelectBtPackage,
-                                    onUnlockMcuAudio = onUnlockMcuAudio,
-                                    onApplyProxy = onApplyProxy,
-                                    onClearProxy = onClearProxy,
-                                    onOpenWifiSettings = onOpenWifiSettings,
-                                    onTestInternet = onTestInternet,
-                                    onRequestPermissions = onRequestPermissions,
+                            CoolwalkDestination.VOICE_FULL -> {
+                                CoolwalkVoiceReadyCard(
+                                    voiceState = voiceState,
+                                    onStartListening = onStartVoiceListening,
+                                    onToggleWakeWord = onToggleWakeWord,
+                                    onBackToSplit = { destination = CoolwalkDestination.HOME_SPLIT },
+                                    modifier = Modifier.fillMaxSize(),
                                 )
+                            }
+
+                            CoolwalkDestination.SETTINGS_FULL -> {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    shape = CoolwalkPalette.CardShape,
+                                    color = CoolwalkPalette.ElevatedSurface,
+                                    border = CoolwalkPalette.GlassBorder,
+                                ) {
+                                    HeadunitPhase1Screen(
+                                        wifiStateFlow = wifiStateFlow,
+                                        serverStateFlow = serverStateFlow,
+                                        btAudioStateFlow = btAudioStateFlow,
+                                        proxyStateFlow = proxyStateFlow,
+                                        installedApps = installedApps,
+                                        onStartWifiHost = onStartWifiHost,
+                                        onStopWifiHost = onStopWifiHost,
+                                        onStartServer = onStartServer,
+                                        onStopServer = onStopServer,
+                                        onSelectBtPackage = onSelectBtPackage,
+                                        onTestLaunchBtPackage = onTestLaunchBtPackage,
+                                        onUnlockMcuAudio = onUnlockMcuAudio,
+                                        onApplyProxy = onApplyProxy,
+                                        onClearProxy = onClearProxy,
+                                        onOpenWifiSettings = onOpenWifiSettings,
+                                        onTestInternet = onTestInternet,
+                                        onRequestPermissions = onRequestPermissions,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
             }
 
             CoolwalkNotificationBannerOverlay(
@@ -362,19 +378,20 @@ private fun CoolwalkLeftDock(
 
     Surface(
         modifier = Modifier
-            .width(84.dp)
+            .width(74.dp)
             .fillMaxHeight(),
-        shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF141923),
+        shape = CoolwalkPalette.CardShape,
+        color = CoolwalkPalette.ElevatedSurface,
+        border = CoolwalkPalette.GlassBorder,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(vertical = 14.dp, horizontal = 8.dp),
+                .padding(vertical = 14.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top status cluster: clock + Wi-Fi/WS + BT indicators.
+            // Clock + compact status dots
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -383,10 +400,10 @@ private fun CoolwalkLeftDock(
                     text = clockText,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = Color.White,
+                    color = CoolwalkPalette.TextPrimary,
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusDot(
@@ -402,44 +419,44 @@ private fun CoolwalkLeftDock(
                 }
             }
 
-            // Center quick shortcuts.
+            // Primary high-contrast navigation icons
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 DockButton(
                     icon = CoolwalkIcons.Home,
-                    contentDescription = "Home Split",
+                    contentDescription = "Dashboard Split",
                     selected = activeDestination == CoolwalkDestination.HOME_SPLIT,
                     onClick = { onSelectDestination(CoolwalkDestination.HOME_SPLIT) },
                 )
                 DockButton(
-                    icon = CoolwalkIcons.MusicNote,
-                    contentDescription = "Music",
-                    selected = activeDestination == CoolwalkDestination.MUSIC_FULL,
-                    onClick = { onSelectDestination(CoolwalkDestination.MUSIC_FULL) },
-                )
-                DockButton(
                     icon = CoolwalkIcons.Navigation,
-                    contentDescription = "Google Maps",
+                    contentDescription = "Mappa",
                     selected = activeDestination == CoolwalkDestination.MAPS_FULL,
                     onClick = { onSelectDestination(CoolwalkDestination.MAPS_FULL) },
                 )
                 DockButton(
+                    icon = CoolwalkIcons.MusicNote,
+                    contentDescription = "Musica",
+                    selected = activeDestination == CoolwalkDestination.MUSIC_FULL,
+                    onClick = { onSelectDestination(CoolwalkDestination.MUSIC_FULL) },
+                )
+                DockButton(
                     icon = CoolwalkIcons.Mic,
-                    contentDescription = "Voice Assistant",
+                    contentDescription = "Assistente Vocale",
                     selected = activeDestination == CoolwalkDestination.VOICE_FULL,
                     onClick = { onSelectDestination(CoolwalkDestination.VOICE_FULL) },
                 )
                 DockButton(
                     icon = CoolwalkIcons.Settings,
-                    contentDescription = "Settings",
+                    contentDescription = "Impostazioni",
                     selected = activeDestination == CoolwalkDestination.SETTINGS_FULL,
                     onClick = { onSelectDestination(CoolwalkDestination.SETTINGS_FULL) },
                 )
             }
 
-            // Bottom: last active app badge + split/fullscreen toggle.
+            // Bottom quick toggle: recent app + split/expanded switch
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -452,23 +469,25 @@ private fun CoolwalkLeftDock(
                 Surface(
                     onClick = { onSelectDestination(lastQuickApp) },
                     shape = CircleShape,
-                    color = Color(0xFF233044),
-                    modifier = Modifier.size(42.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                    border = CoolwalkPalette.GlassBorder,
+                    modifier = Modifier.size(40.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = recentIcon,
-                            contentDescription = "Recent App",
-                            tint = Color(0xFF8AB4F8),
-                            modifier = Modifier.size(20.dp),
+                            contentDescription = "App recente",
+                            tint = CoolwalkPalette.AccentCyan,
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
                 Surface(
                     onClick = onToggleSplitExpand,
                     shape = RoundedCornerShape(14.dp),
-                    color = Color.White.copy(alpha = 0.08f),
-                    modifier = Modifier.size(width = 52.dp, height = 34.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                    border = CoolwalkPalette.GlassBorder,
+                    modifier = Modifier.size(width = 48.dp, height = 32.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -477,9 +496,9 @@ private fun CoolwalkLeftDock(
                             } else {
                                 CoolwalkIcons.SplitScreen
                             },
-                            contentDescription = "Toggle Split / Expanded",
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(18.dp),
+                            contentDescription = "Cambia Split / Espansa",
+                            tint = CoolwalkPalette.TextPrimary,
+                            modifier = Modifier.size(17.dp),
                         )
                     }
                 }
@@ -495,9 +514,9 @@ private fun StatusDot(
     partial: Boolean,
 ) {
     val dotColor = when {
-        active -> Color(0xFF34D399)
-        partial -> Color(0xFFFBBF24)
-        else -> Color(0xFF6B7280)
+        active -> CoolwalkPalette.StatusOnline
+        partial -> CoolwalkPalette.StatusWarning
+        else -> Color(0xFF4B5563)
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -505,14 +524,14 @@ private fun StatusDot(
     ) {
         Box(
             modifier = Modifier
-                .size(7.dp)
+                .size(6.dp)
                 .clip(CircleShape)
                 .background(dotColor),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.7f),
+            color = CoolwalkPalette.TextMuted,
         )
     }
 }
@@ -524,140 +543,32 @@ private fun DockButton(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val bgColor = if (selected) Color(0xFF2C5EFF) else Color.White.copy(alpha = 0.06f)
-    val tint = if (selected) Color.White else Color.White.copy(alpha = 0.78f)
+    val bgColor = if (selected) {
+        CoolwalkPalette.AccentBlue
+    } else {
+        Color.White.copy(alpha = 0.04f)
+    }
+    val border = if (selected) {
+        BorderStroke(1.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.7f))
+    } else {
+        CoolwalkPalette.GlassBorder
+    }
+    val tint = if (selected) Color.White else CoolwalkPalette.TextSecondary
 
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         color = bgColor,
-        modifier = Modifier.size(54.dp),
+        border = border,
+        modifier = Modifier.size(48.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(26.dp),
+                modifier = Modifier.size(23.dp),
             )
-        }
-    }
-}
-
-@Composable
-private fun CoolwalkMapsHeroCard(
-    wifiState: WifiHostState,
-    serverState: ConnectionState,
-    btState: BluetoothAudioState,
-    onLaunchGoogleMaps: () -> Unit,
-    onExpandMaps: () -> Unit,
-    onSwapSplitFocus: () -> Unit,
-    expanded: Boolean = false,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.clip(RoundedCornerShape(28.dp)),
-        shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF101926),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color(0xFF14283D), Color(0xFF0C141F)),
-                    ),
-                )
-                .padding(24.dp),
-        ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color(0xFF34A853).copy(alpha = 0.22f),
-                            modifier = Modifier.size(44.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = CoolwalkIcons.Navigation,
-                                    contentDescription = null,
-                                    tint = Color(0xFF4ADE80),
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        }
-                        Column {
-                            Text(
-                                text = "Google Maps Navigation",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                            )
-                            Text(
-                                text = "Native tablet Maps • Split-screen ready",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.68f),
-                            )
-                        }
-                    }
-
-                    OutlinedButton(onClick = onExpandMaps) {
-                        Text(if (expanded) "Split View" else "Expand")
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (serverState.status == ServerStatus.CONNECTED) {
-                            "Phone Connected: ${serverState.peerName ?: "Companion"}"
-                        } else {
-                            "Waiting for Phone Companion (${wifiState.ssid ?: "Start Host in Settings"})"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = "A2DP Audio: ${if (btState.a2dpConnected) "Ready" else "Standby"} • Ping: ${serverState.lastPingRttMs?.let { "${it} ms" } ?: "—"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Button(
-                        onClick = onLaunchGoogleMaps,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(54.dp),
-                        shape = RoundedCornerShape(18.dp),
-                    ) {
-                        Text("Open Google Maps", fontWeight = FontWeight.SemiBold)
-                    }
-                    if (!expanded) {
-                        OutlinedButton(
-                            onClick = onSwapSplitFocus,
-                            modifier = Modifier.height(54.dp),
-                            shape = RoundedCornerShape(18.dp),
-                        ) {
-                            Text("Resize Split")
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -671,9 +582,10 @@ private fun CoolwalkVoiceReadyCard(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.clip(RoundedCornerShape(28.dp)),
-        shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF141824),
+        modifier = modifier.clip(CoolwalkPalette.CardShape),
+        shape = CoolwalkPalette.CardShape,
+        color = CoolwalkPalette.ElevatedSurface,
+        border = CoolwalkPalette.GlassBorder,
     ) {
         Column(
             modifier = Modifier
@@ -685,15 +597,16 @@ private fun CoolwalkVoiceReadyCard(
             Surface(
                 onClick = onStartListening,
                 shape = CircleShape,
-                color = Color(0xFF2C5EFF).copy(alpha = 0.25f),
+                color = CoolwalkPalette.AccentBlue.copy(alpha = 0.22f),
+                border = BorderStroke(1.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.5f)),
                 modifier = Modifier.size(88.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = CoolwalkIcons.Mic,
                         contentDescription = "Parla ora",
-                        tint = Color(0xFF8AB4F8),
-                        modifier = Modifier.size(42.dp),
+                        tint = CoolwalkPalette.AccentCyan,
+                        modifier = Modifier.size(40.dp),
                     )
                 }
             }
@@ -702,7 +615,7 @@ private fun CoolwalkVoiceReadyCard(
                 text = "Assistente Vocale Offline (Vosk IT)",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
-                color = Color.White,
+                color = CoolwalkPalette.TextPrimary,
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -712,13 +625,13 @@ private fun CoolwalkVoiceReadyCard(
                     "Inserisci il modello '${LocalVoiceAssistant.MODEL_DIR_NAME}' in assets/ o nella cartella files dell'app."
                 },
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.76f),
+                color = CoolwalkPalette.TextSecondary,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = "Esempi: \"Avanti\", \"Pausa\", \"Alza volume\", \"Portami a casa\", \"Naviga verso Milano\", \"Annulla navigazione\"",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.62f),
+                color = CoolwalkPalette.TextMuted,
             )
             Spacer(modifier = Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

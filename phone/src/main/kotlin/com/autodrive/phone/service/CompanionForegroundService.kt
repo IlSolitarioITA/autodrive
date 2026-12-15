@@ -62,16 +62,20 @@ class CompanionForegroundService : Service() {
                 val extraSsid = intent?.getStringExtra(EXTRA_SSID)
                 val extraPass = intent?.getStringExtra(EXTRA_PASSPHRASE)
                 val extraHost = intent?.getStringExtra(EXTRA_HOST_OVERRIDE)
+                val hasExtraUseExisting = intent?.hasExtra(EXTRA_USE_EXISTING_WIFI) == true
+                val extraUseExisting = intent?.getBooleanExtra(EXTRA_USE_EXISTING_WIFI, false) ?: false
 
                 serviceScope.launch {
                     val saved = runtime.preferences.settings.first()
                     val ssid = extraSsid ?: saved.wifiSsid
                     val passphrase = extraPass ?: saved.wifiPassphrase
                     val hostOverride = extraHost ?: saved.hostIpOverride
+                    val useExistingWifi = if (hasExtraUseExisting) extraUseExisting else saved.useExistingWifi
                     runtime.connector.connect(
                         ssid = ssid,
                         passphrase = passphrase,
                         hostOverride = hostOverride,
+                        useExistingWifi = useExistingWifi,
                     )
                 }
                 return START_STICKY
@@ -162,6 +166,7 @@ class CompanionForegroundService : Service() {
         const val EXTRA_SSID: String = "extra_ssid"
         const val EXTRA_PASSPHRASE: String = "extra_passphrase"
         const val EXTRA_HOST_OVERRIDE: String = "extra_host_override"
+        const val EXTRA_USE_EXISTING_WIFI: String = "extra_use_existing_wifi"
 
         private const val CHANNEL_ID: String = "autodrive_companion_channel"
         private const val NOTIFICATION_ID: Int = 1001
@@ -171,12 +176,14 @@ class CompanionForegroundService : Service() {
             ssid: String? = null,
             passphrase: String? = null,
             hostOverride: String? = null,
+            useExistingWifi: Boolean? = null,
         ) {
             val intent = Intent(context, CompanionForegroundService::class.java).apply {
                 action = ACTION_START
                 if (ssid != null) putExtra(EXTRA_SSID, ssid)
                 if (passphrase != null) putExtra(EXTRA_PASSPHRASE, passphrase)
                 if (hostOverride != null) putExtra(EXTRA_HOST_OVERRIDE, hostOverride)
+                if (useExistingWifi != null) putExtra(EXTRA_USE_EXISTING_WIFI, useExistingWifi)
             }
             ContextCompat.startForegroundService(context, intent)
         }
