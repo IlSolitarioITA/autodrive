@@ -1,0 +1,211 @@
+package com.autodrive.headunit.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.autodrive.headunit.notifications.ActiveNotificationBanner
+import com.autodrive.headunit.notifications.HeadunitNotificationRepository
+
+@Composable
+fun CoolwalkNotificationBannerOverlay(
+    banner: ActiveNotificationBanner?,
+    onDismiss: (String) -> Unit,
+    onQuickReply: (id: String, replyText: String) -> Unit,
+    onVoiceReply: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, start = 96.dp, end = 16.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        AnimatedVisibility(
+            visible = banner != null,
+            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(220)),
+            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(tween(180)),
+        ) {
+            if (banner != null) {
+                val event = banner.event
+                val progress = remember(event.id, banner.shownAtMs) { Animatable(1f) }
+                LaunchedEffect(event.id, banner.shownAtMs) {
+                    progress.snapTo(1f)
+                    progress.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(
+                            durationMillis = banner.autoDismissMs.toInt(),
+                            easing = LinearEasing,
+                        ),
+                    )
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 760.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = Color(0xFF1A2233),
+                    shadowElevation = 12.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(appAccentColor(event.appPackage)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = event.appName.take(1).uppercase().ifBlank { "N" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = event.appName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFF8AB4F8),
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "• ${event.title}",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (event.text.isNotBlank()) {
+                                    Text(
+                                        text = event.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White.copy(alpha = 0.88f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { onDismiss(event.id) },
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Text("Chiudi")
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            for (reply in HeadunitNotificationRepository.QUICK_REPLIES) {
+                                FilledTonalButton(
+                                    onClick = { onQuickReply(event.id, reply) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = Color(0xFF28354B),
+                                        contentColor = Color.White,
+                                    ),
+                                ) {
+                                    Text(reply, maxLines = 1)
+                                }
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            FilledTonalButton(
+                                onClick = { onVoiceReply(event.id) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF2C5EFF),
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = CoolwalkIcons.Mic,
+                                    contentDescription = "Risposta vocale",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(" Voce", maxLines = 1)
+                            }
+                        }
+
+                        LinearProgressIndicator(
+                            progress = { progress.value },
+                            color = Color(0xFF5B9CFF),
+                            trackColor = Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun appAccentColor(packageName: String): Color {
+    return when {
+        packageName.contains("whatsapp", ignoreCase = true) -> Color(0xFF25D366)
+        packageName.contains("telegram", ignoreCase = true) -> Color(0xFF229ED9)
+        packageName.contains("dialer", ignoreCase = true) ||
+            packageName.contains("incallui", ignoreCase = true) -> Color(0xFF10B981)
+        packageName.contains("messaging", ignoreCase = true) -> Color(0xFF3B82F6)
+        else -> Color(0xFF6366F1)
+    }
+}

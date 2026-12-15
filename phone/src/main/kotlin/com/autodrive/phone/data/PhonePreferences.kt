@@ -1,0 +1,89 @@
+package com.autodrive.phone.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.phoneDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "phone_preferences",
+)
+
+data class PhoneSettings(
+    val wifiSsid: String = "",
+    val wifiPassphrase: String = "",
+    val hostIpOverride: String = "",
+    val otaRepoUrl: String = "",
+    val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
+) {
+    companion object {
+        val DEFAULT_NOTIFICATION_PACKAGES: Set<String> = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "org.telegram.messenger",
+            "org.telegram.messenger.web",
+            "org.thoughtcrime.securesms",
+            "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
+            "com.google.android.dialer",
+            "com.android.dialer",
+            "com.samsung.android.incallui",
+        )
+    }
+}
+
+class PhonePreferences(private val context: Context) {
+
+    private object Keys {
+        val WIFI_SSID = stringPreferencesKey("wifi_ssid")
+        val WIFI_PASSPHRASE = stringPreferencesKey("wifi_passphrase")
+        val HOST_IP_OVERRIDE = stringPreferencesKey("host_ip_override")
+        val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
+        val ALLOWED_NOTIFICATION_PACKAGES = stringSetPreferencesKey("allowed_notification_packages")
+    }
+
+    val settings: Flow<PhoneSettings> = context.phoneDataStore.data.map { prefs ->
+        PhoneSettings(
+            wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
+            wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
+            hostIpOverride = prefs[Keys.HOST_IP_OVERRIDE].orEmpty(),
+            otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
+            allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
+                ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,
+        )
+    }
+
+    suspend fun saveWifiConfig(
+        ssid: String,
+        passphrase: String,
+        hostIpOverride: String,
+    ) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.WIFI_SSID] = ssid.trim()
+            prefs[Keys.WIFI_PASSPHRASE] = passphrase.trim()
+            prefs[Keys.HOST_IP_OVERRIDE] = hostIpOverride.trim()
+        }
+    }
+
+    suspend fun saveOtaRepoUrl(repoUrl: String) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.OTA_REPO_URL] = repoUrl.trim()
+        }
+    }
+
+    suspend fun toggleAllowedNotificationPackage(packageName: String) {
+        context.phoneDataStore.edit { prefs ->
+            val current = (prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
+                ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES).toMutableSet()
+            if (!current.add(packageName)) {
+                current.remove(packageName)
+            }
+            prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES] = current
+        }
+    }
+}

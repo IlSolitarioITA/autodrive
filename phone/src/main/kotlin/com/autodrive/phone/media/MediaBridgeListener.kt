@@ -1,0 +1,539 @@
+package com.autodrive.phone.media
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.Rating
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Base64
+import com.autodrive.phone.PhoneRuntime
+import com.autodrive.phone.data.PhoneSettings
+import com.autodrive.phone.network.WsClientStatus
+import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.MediaAction
+import com.autodrive.protocol.NotificationActionType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+class MediaBridgeListener :
+    NotificationListenerService(),
+    MediaSessionManager.OnActiveSessionsChangedListener {
+
+    private data class CachedNotificationReply(
+        val key: String,
+        val actionIntent: PendingIntent?,
+        val remoteInput: RemoteInput?,
+        val timestamp: Long,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private lateinit var runtime: PhoneRuntime
+    private lateinit var audioManager: AudioManager
+    private lateinit var mediaSessionManager: MediaSessionManager
+
+    private var activeController: MediaController? = null
+    private var volumeReceiverRegistered: Boolean = false
+
+    @Volatile
+    private var allowedPackages: Set<String> = PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES
+
+    private val cachedReplies = ConcurrentHashMap<String, CachedNotificationReply>()
+
+    @Volatile
+    private var lastTrackKey: String = ""
+
+    @Volatile
+    private var cachedArtworkBase64: String? = null
+
+    @Volatile
+    private var localFavoriteOverride: Boolean? = null
+
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        }
+
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            localFavoriteOverride = null
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        }
+
+        override fun onAudioInfoChanged(info: MediaController.PlaybackInfo) {
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        }
+
+        override fun onSessionDestroyed() {
+            detachController()
+            refreshActiveSessions()
+        }
+    }
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == VOLUME_CHANGED_ACTION) {
+                pushCurrentMediaState(forceIncludeArtwork = false)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        runtime = PhoneRuntime.getInstance(applicationContext)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        mediaSessionManager =
+            getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+
+        observeAllowedPackages()
+        observeIncomingCommands()
+        observeWebSocketReconnects()
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        _listenerConnected.value = true
+        registerVolumeReceiver()
+        registerMediaSessionListener()
+        refreshActiveSessions()
+    }
+
+    override fun onListenerDisconnected() {
+        _listenerConnected.value = false
+        unregisterMediaSessionListener()
+        unregisterVolumeReceiver()
+        detachController()
+        cachedReplies.clear()
+        super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        _listenerConnected.value = false
+        unregisterMediaSessionListener()
+        unregisterVolumeReceiver()
+        detachController()
+        cachedReplies.clear()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onActiveSessionsChanged(controllers: MutableList<MediaController>?) {
+        selectController(controllers.orEmpty())
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        val pkg = sbn.packageName ?: return
+        if (pkg == applicationContext.packageName) return
+
+        val notification = sbn.notification ?: return
+        val flags = notification.flags
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val isCall = notification.category == Notification.CATEGORY_CALL
+        if (sbn.isOngoing && !isCall) return
+
+        val isAllowedApp = pkg in allowedPackages ||
+            isCall ||
+            notification.category == Notification.CATEGORY_MESSAGE
+        if (!isAllowedApp) return
+
+        val extras = notification.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+        val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+        val text = (bigText ?: rawText).orEmpty()
+        if (title.isBlank() && text.isBlank()) return
+
+        val replyAction = findReplyAction(notification)
+        pruneReplyCacheIfNeeded()
+        cachedReplies[sbn.key] = CachedNotificationReply(
+            key = sbn.key,
+            actionIntent = replyAction?.first,
+            remoteInput = replyAction?.second,
+            timestamp = sbn.postTime,
+        )
+
+        val appName = resolveAppLabel(pkg)
+        val event = AutoMessage.NotificationEvent(
+            id = sbn.key,
+            appPackage = pkg,
+            appName = appName,
+            title = title.ifBlank { appName },
+            text = text,
+            timestamp = sbn.postTime,
+        )
+
+        scope.launch {
+            runtime.connector.send(event)
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        cachedReplies.remove(sbn.key)
+    }
+
+    private fun observeAllowedPackages() {
+        scope.launch {
+            runtime.preferences.settings.collect { settings ->
+                allowedPackages = settings.allowedNotificationPackages
+            }
+        }
+    }
+
+    private fun observeIncomingCommands() {
+        scope.launch {
+            runtime.connector.incomingMessages.collect { message ->
+                when (message) {
+                    is AutoMessage.MediaCommand -> handleMediaCommand(message)
+                    is AutoMessage.NotificationAction -> handleNotificationAction(message)
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun handleNotificationAction(action: AutoMessage.NotificationAction) {
+        when (action.type) {
+            NotificationActionType.DISMISS -> {
+                cachedReplies.remove(action.id)
+                runCatching { cancelNotification(action.id) }
+            }
+
+            NotificationActionType.REPLY -> {
+                val replyText = action.replyText?.trim().orEmpty()
+                if (replyText.isEmpty()) return
+                val cached = cachedReplies[action.id] ?: return
+                val pendingIntent = cached.actionIntent ?: return
+                val remoteInput = cached.remoteInput ?: return
+
+                val fillInIntent = Intent()
+                val results = Bundle().apply {
+                    putCharSequence(remoteInput.resultKey, replyText)
+                }
+                RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, results)
+
+                runCatching {
+                    pendingIntent.send(applicationContext, 0, fillInIntent)
+                    cachedReplies.remove(action.id)
+                }
+            }
+        }
+    }
+
+    private fun findReplyAction(notification: Notification): Pair<PendingIntent, RemoteInput>? {
+        val actions = notification.actions ?: return null
+        for (action in actions) {
+            val remoteInputs = action.remoteInputs ?: continue
+            val input = remoteInputs.firstOrNull { it.allowFreeFormInput }
+                ?: remoteInputs.firstOrNull()
+                ?: continue
+            val pendingIntent = action.actionIntent ?: continue
+            return pendingIntent to input
+        }
+        return null
+    }
+
+    private fun resolveAppLabel(packageName: String): String {
+        return runCatching {
+            val appInfo = packageManager.getApplicationInfo(packageName, 0)
+            packageManager.getApplicationLabel(appInfo).toString()
+        }.getOrDefault(packageName)
+    }
+
+    private fun pruneReplyCacheIfNeeded() {
+        if (cachedReplies.size < MAX_CACHED_REPLIES) return
+        val oldestKeys = cachedReplies.values
+            .sortedBy { it.timestamp }
+            .take(cachedReplies.size - MAX_CACHED_REPLIES + 1)
+            .map { it.key }
+        for (key in oldestKeys) {
+            cachedReplies.remove(key)
+        }
+    }
+
+    private fun registerMediaSessionListener() {
+        val component = ComponentName(this, MediaBridgeListener::class.java)
+        runCatching {
+            mediaSessionManager.addOnActiveSessionsChangedListener(this, component)
+        }
+    }
+
+    private fun unregisterMediaSessionListener() {
+        runCatching {
+            mediaSessionManager.removeOnActiveSessionsChangedListener(this)
+        }
+    }
+
+    private fun refreshActiveSessions() {
+        val component = ComponentName(this, MediaBridgeListener::class.java)
+        val controllers = runCatching {
+            mediaSessionManager.getActiveSessions(component)
+        }.getOrDefault(emptyList())
+        selectController(controllers)
+    }
+
+    private fun selectController(controllers: List<MediaController>) {
+        val preferred = controllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        } ?: controllers.firstOrNull()
+
+        if (preferred?.sessionToken == activeController?.sessionToken) {
+            pushCurrentMediaState(forceIncludeArtwork = false)
+            return
+        }
+
+        detachController()
+        activeController = preferred
+        preferred?.registerCallback(controllerCallback)
+        localFavoriteOverride = null
+        pushCurrentMediaState(forceIncludeArtwork = true)
+    }
+
+    private fun detachController() {
+        activeController?.let { controller ->
+            runCatching { controller.unregisterCallback(controllerCallback) }
+        }
+        activeController = null
+    }
+
+    private fun observeWebSocketReconnects() {
+        scope.launch {
+            runtime.connector.state
+                .map { it.wsStatus == WsClientStatus.CONNECTED }
+                .distinctUntilChanged()
+                .collect { connected ->
+                    if (connected) {
+                        pushCurrentMediaState(forceIncludeArtwork = true)
+                    }
+                }
+        }
+    }
+
+    private fun handleMediaCommand(command: AutoMessage.MediaCommand) {
+        val controller = activeController
+        val controls = controller?.transportControls
+
+        when (command.action) {
+            MediaAction.PLAY_PAUSE -> {
+                val isPlaying = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
+                if (isPlaying) controls?.pause() else controls?.play()
+            }
+
+            MediaAction.NEXT -> controls?.skipToNext()
+            MediaAction.PREV -> controls?.skipToPrevious()
+            MediaAction.SEEK -> {
+                command.seekPositionMs?.let { pos ->
+                    controls?.seekTo(pos.coerceAtLeast(0L))
+                }
+            }
+
+            MediaAction.VOLUME_UP -> {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_RAISE,
+                    0,
+                )
+                pushCurrentMediaState(forceIncludeArtwork = false)
+            }
+
+            MediaAction.VOLUME_DOWN -> {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_LOWER,
+                    0,
+                )
+                pushCurrentMediaState(forceIncludeArtwork = false)
+            }
+
+            MediaAction.TOGGLE_FAVORITE -> {
+                if (controller != null) {
+                    toggleFavoriteOnController(controller)
+                }
+            }
+        }
+    }
+
+    private fun toggleFavoriteOnController(controller: MediaController) {
+        val controls = controller.transportControls
+        val customActions = controller.playbackState?.customActions.orEmpty()
+        val favoriteCustomAction = customActions.firstOrNull { action ->
+            val key = "${action.action} ${action.name}".lowercase()
+            key.contains("fav") ||
+                key.contains("heart") ||
+                key.contains("like") ||
+                key.contains("thumb")
+        }
+
+        val currentFav = resolveFavoriteState(controller.metadata)
+        val nextFav = !currentFav
+        localFavoriteOverride = nextFav
+
+        if (favoriteCustomAction != null) {
+            controls.sendCustomAction(favoriteCustomAction, favoriteCustomAction.extras)
+        } else {
+            val rating = when (controller.ratingType) {
+                Rating.RATING_THUMB_UP_DOWN -> Rating.newThumbRating(nextFav)
+                Rating.RATING_5_STARS -> Rating.newStarRating(Rating.RATING_5_STARS, if (nextFav) 5f else 0f)
+                else -> Rating.newHeartRating(nextFav)
+            }
+            controls.setRating(rating)
+        }
+
+        pushCurrentMediaState(forceIncludeArtwork = false)
+    }
+
+    private fun pushCurrentMediaState(forceIncludeArtwork: Boolean) {
+        scope.launch {
+            val controller = activeController
+            val metadata = controller?.metadata
+            val playback = controller?.playbackState
+
+            val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+            val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: ""
+            val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+            val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)
+                ?.coerceAtLeast(0L) ?: 0L
+
+            val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
+            val positionMs = computeCurrentPositionMs(playback, durationMs)
+
+            val trackKey = "$title|$artist|$album"
+            val trackChanged = trackKey != lastTrackKey
+
+            val artworkToSend: String? = when {
+                trackChanged -> {
+                    lastTrackKey = trackKey
+                    val bitmap = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                        ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                    val encoded = bitmap?.let { encodeArtworkBase64(it) }
+                    cachedArtworkBase64 = encoded
+                    encoded
+                }
+
+                forceIncludeArtwork -> cachedArtworkBase64
+                else -> null
+            }
+
+            val volume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val isFavorite = localFavoriteOverride ?: resolveFavoriteState(metadata)
+
+            val stateMessage = AutoMessage.MediaState(
+                title = title,
+                artist = artist,
+                album = album,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                artworkBase64 = artworkToSend,
+                volume = volume,
+                maxVolume = maxVolume,
+                isFavorite = isFavorite,
+            )
+
+            runtime.connector.send(stateMessage)
+        }
+    }
+
+    private fun computeCurrentPositionMs(playback: PlaybackState?, durationMs: Long): Long {
+        if (playback == null) return 0L
+        var pos = playback.position.coerceAtLeast(0L)
+        if (playback.state == PlaybackState.STATE_PLAYING && playback.lastPositionUpdateTime > 0L) {
+            val elapsed = (SystemClock.elapsedRealtime() - playback.lastPositionUpdateTime)
+                .coerceAtLeast(0L)
+            pos += (elapsed * playback.playbackSpeed).toLong()
+        }
+        return if (durationMs > 0L) pos.coerceIn(0L, durationMs) else pos
+    }
+
+    private fun resolveFavoriteState(metadata: MediaMetadata?): Boolean {
+        val rating = metadata?.getRating(MediaMetadata.METADATA_KEY_USER_RATING)
+            ?: metadata?.getRating(MediaMetadata.METADATA_KEY_RATING)
+            ?: return false
+        return when {
+            rating.ratingStyle == Rating.RATING_HEART -> rating.hasHeart()
+            rating.ratingStyle == Rating.RATING_THUMB_UP_DOWN -> rating.isThumbUp
+            rating.ratingStyle == Rating.RATING_5_STARS -> rating.starRating >= 4f
+            else -> rating.isRated
+        }
+    }
+
+    private fun encodeArtworkBase64(source: Bitmap): String? {
+        return runCatching {
+            val maxDim = max(source.width, source.height).coerceAtLeast(1)
+            val scaled = if (maxDim > MAX_ARTWORK_DIMENSION_PX) {
+                val ratio = MAX_ARTWORK_DIMENSION_PX.toFloat() / maxDim.toFloat()
+                val targetW = (source.width * ratio).roundToInt().coerceAtLeast(1)
+                val targetH = (source.height * ratio).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(source, targetW, targetH, true)
+            } else {
+                source
+            }
+
+            val output = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, ARTWORK_JPEG_QUALITY, output)
+            if (scaled !== source) {
+                scaled.recycle()
+            }
+            Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+        }.getOrNull()
+    }
+
+    private fun registerVolumeReceiver() {
+        if (volumeReceiverRegistered) return
+        val filter = IntentFilter(VOLUME_CHANGED_ACTION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(volumeReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(volumeReceiver, filter)
+        }
+        volumeReceiverRegistered = true
+    }
+
+    private fun unregisterVolumeReceiver() {
+        if (!volumeReceiverRegistered) return
+        runCatching { unregisterReceiver(volumeReceiver) }
+        volumeReceiverRegistered = false
+    }
+
+    companion object {
+        private const val MAX_ARTWORK_DIMENSION_PX: Int = 256
+        private const val ARTWORK_JPEG_QUALITY: Int = 80
+        private const val MAX_CACHED_REPLIES: Int = 50
+        private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
+
+        private val _listenerConnected = MutableStateFlow(false)
+        val listenerConnected: StateFlow<Boolean> = _listenerConnected.asStateFlow()
+    }
+}

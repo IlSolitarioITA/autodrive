@@ -1,0 +1,191 @@
+package com.autodrive.phone.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.autodrive.phone.MainActivity
+import com.autodrive.phone.PhoneRuntime
+import com.autodrive.phone.network.PhoneConnectionState
+import com.autodrive.phone.network.WsClientStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+class CompanionForegroundService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var runtime: PhoneRuntime
+
+    override fun onCreate() {
+        super.onCreate()
+        runtime = PhoneRuntime.getInstance(applicationContext)
+        createNotificationChannel()
+
+        serviceScope.launch {
+            runtime.connector.state.collect { state ->
+                if (state.serviceRunning) {
+                    updateNotification(state)
+                }
+                if (state.wifiStatus == com.autodrive.phone.network.WifiLinkStatus.CONNECTED) {
+                    runtime.proxyServer.start()
+                } else {
+                    runtime.proxyServer.stop()
+                }
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                runtime.proxyServer.stop()
+                runtime.connector.disconnect()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            else -> {
+                startForegroundWithType(buildNotification(runtime.connector.state.value))
+                val extraSsid = intent?.getStringExtra(EXTRA_SSID)
+                val extraPass = intent?.getStringExtra(EXTRA_PASSPHRASE)
+                val extraHost = intent?.getStringExtra(EXTRA_HOST_OVERRIDE)
+
+                serviceScope.launch {
+                    val saved = runtime.preferences.settings.first()
+                    val ssid = extraSsid ?: saved.wifiSsid
+                    val passphrase = extraPass ?: saved.wifiPassphrase
+                    val hostOverride = extraHost ?: saved.hostIpOverride
+                    runtime.connector.connect(
+                        ssid = ssid,
+                        passphrase = passphrase,
+                        hostOverride = hostOverride,
+                    )
+                }
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        runtime.proxyServer.stop()
+        runtime.connector.disconnect()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun startForegroundWithType(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(state: PhoneConnectionState) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    private fun buildNotification(state: PhoneConnectionState): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopIntent = Intent(this, CompanionForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val statusText = when (state.wsStatus) {
+            WsClientStatus.CONNECTED -> "Connected to ${state.peerName ?: state.wifiGatewayIp}"
+            WsClientStatus.CONNECTING -> "Connecting to ${state.wifiGatewayIp}..."
+            WsClientStatus.RECONNECTING -> "Reconnecting (attempt #${state.reconnectAttempt})..."
+            WsClientStatus.DISCONNECTED -> "Wi-Fi: ${state.wifiStatus.name}"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("AutoDrive Companion")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(contentPendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "AutoDrive Companion Link",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Persistent local Wi-Fi and WebSocket link to AutoDrive Headunit"
+        }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
+    }
+
+    companion object {
+        const val ACTION_START: String = "com.autodrive.phone.action.START"
+        const val ACTION_STOP: String = "com.autodrive.phone.action.STOP"
+        const val EXTRA_SSID: String = "extra_ssid"
+        const val EXTRA_PASSPHRASE: String = "extra_passphrase"
+        const val EXTRA_HOST_OVERRIDE: String = "extra_host_override"
+
+        private const val CHANNEL_ID: String = "autodrive_companion_channel"
+        private const val NOTIFICATION_ID: Int = 1001
+
+        fun start(
+            context: Context,
+            ssid: String? = null,
+            passphrase: String? = null,
+            hostOverride: String? = null,
+        ) {
+            val intent = Intent(context, CompanionForegroundService::class.java).apply {
+                action = ACTION_START
+                if (ssid != null) putExtra(EXTRA_SSID, ssid)
+                if (passphrase != null) putExtra(EXTRA_PASSPHRASE, passphrase)
+                if (hostOverride != null) putExtra(EXTRA_HOST_OVERRIDE, hostOverride)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, CompanionForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+}

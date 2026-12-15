@@ -1,0 +1,147 @@
+package com.autodrive.headunit
+
+import android.Manifest
+import android.os.Build
+import android.os.Bundle
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.navigation.QuickReturnOverlayService
+import com.autodrive.headunit.ui.CoolwalkDashboardScreen
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var runtime: HeadunitRuntime
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        runtime.btAudioManager.startMonitoring(MainActivity::class.java)
+        runtime.tabletProxyManager.refreshSystemState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::runtime.isInitialized) {
+            runtime.mapsLauncher.refreshOverlayPermission()
+            QuickReturnOverlayService.hide(applicationContext)
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (::runtime.isInitialized &&
+            (keyCode == KeyEvent.KEYCODE_VOICE_ASSIST || keyCode == KeyEvent.KEYCODE_SEARCH)
+        ) {
+            runtime.voiceAssistant.startCommandListening()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        runtime = HeadunitRuntime.getInstance(applicationContext)
+        runtime.ensureStarted(MainActivity::class.java)
+
+        setContent {
+            var installedApps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
+
+            LaunchedEffect(Unit) {
+                installedApps = runtime.btAudioManager.loadInstalledApps()
+                runtime.tabletProxyManager.refreshSystemState()
+            }
+
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                CoolwalkDashboardScreen(
+                    wifiStateFlow = runtime.wifiHostManager.state,
+                    serverStateFlow = runtime.server.connectionState,
+                    btAudioStateFlow = runtime.btAudioManager.state,
+                    mediaStateFlow = runtime.mediaRepository.mediaState,
+                    notificationStateFlow = runtime.notificationRepository.state,
+                    proxyStateFlow = runtime.tabletProxyManager.state,
+                    navStateFlow = runtime.mapsLauncher.state,
+                    placesFlow = runtime.favoritesRepository.places,
+                    otaStateFlow = runtime.otaManager.state,
+                    voiceStateFlow = runtime.voiceAssistant.state,
+                    installedApps = installedApps,
+                    onStartWifiHost = { mode -> runtime.wifiHostManager.start(mode) },
+                    onStopWifiHost = { runtime.wifiHostManager.stop() },
+                    onStartServer = { runtime.server.start() },
+                    onStopServer = { runtime.server.stop() },
+                    onSelectBtPackage = { pkg -> runtime.btAudioManager.setBtMusicPackage(pkg) },
+                    onUnlockMcuAudio = {
+                        runtime.btAudioManager.unlockMcuAudioChannel(
+                            returnToActivity = MainActivity::class.java,
+                            force = true,
+                        )
+                    },
+                    onApplyProxy = { host ->
+                        val applied = runtime.tabletProxyManager.applyGlobalProxyOrGuide(host)
+                        if (!applied) {
+                            runtime.tabletProxyManager.openWifiSettings()
+                        }
+                    },
+                    onClearProxy = { runtime.tabletProxyManager.clearGlobalProxy() },
+                    onOpenWifiSettings = { runtime.tabletProxyManager.openWifiSettings() },
+                    onTestInternet = { host -> runtime.tabletProxyManager.checkInternetReachability(host) },
+                    onDismissNotification = { id -> runtime.notificationRepository.dismissBanner(id) },
+                    onQuickReplyNotification = { id, text ->
+                        runtime.notificationRepository.sendQuickReply(id, text)
+                    },
+                    onAcceptOta = { runtime.otaManager.acceptOffer() },
+                    onDeclineOta = { runtime.otaManager.declineOffer() },
+                    onDismissOta = { runtime.otaManager.dismissBanner() },
+                    onStartVoiceListening = { runtime.voiceAssistant.startCommandListening() },
+                    onStopVoiceListening = { runtime.voiceAssistant.stopListening() },
+                    onToggleWakeWord = { enabled -> runtime.voiceAssistant.setWakeWordEnabled(enabled) },
+                    onRequestPermissions = { requestPermissions() },
+                    onLaunchGoogleMaps = { runtime.mapsLauncher.openMapsHome() },
+                    onNavigateQuery = { query -> runtime.mapsLauncher.startNavigation(query = query) },
+                    onSearchPoi = { poi -> runtime.mapsLauncher.searchPoi(poi) },
+                    onNavigatePlace = { place -> runtime.mapsLauncher.navigateToPlace(place) },
+                    onSaveHome = { address -> runtime.favoritesRepository.saveHome(address) },
+                    onSaveWork = { address -> runtime.favoritesRepository.saveWork(address) },
+                    onSaveFavorite = { label, address ->
+                        runtime.favoritesRepository.saveFavorite(label, address)
+                    },
+                    onRequestOverlayPermission = {
+                        runtime.mapsLauncher.openOverlayPermissionSettings()
+                    },
+                    onPlayPause = { runtime.mediaRepository.togglePlayPause() },
+                    onNext = { runtime.mediaRepository.skipNext() },
+                    onPrev = { runtime.mediaRepository.skipPrevious() },
+                    onSeek = { pos -> runtime.mediaRepository.seekTo(pos) },
+                    onVolumeUp = { runtime.mediaRepository.volumeUp() },
+                    onVolumeDown = { runtime.mediaRepository.volumeDown() },
+                    onToggleFavorite = { runtime.mediaRepository.toggleFavorite() },
+                )
+            }
+        }
+    }
+
+    private fun requestPermissions() {
+        val perms = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
+        if (perms.isNotEmpty()) {
+            permissionLauncher.launch(perms.toTypedArray())
+        }
+    }
+}

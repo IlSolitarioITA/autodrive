@@ -1,0 +1,153 @@
+package com.autodrive.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class DeviceRole {
+    PHONE,
+    HEADUNIT,
+}
+
+@Serializable
+enum class MediaAction {
+    PLAY_PAUSE,
+    NEXT,
+    PREV,
+    VOLUME_UP,
+    VOLUME_DOWN,
+    SEEK,
+    TOGGLE_FAVORITE,
+}
+
+@Serializable
+enum class NotificationActionType {
+    DISMISS,
+    REPLY,
+}
+
+@Serializable
+enum class NavAction {
+    START_NAVIGATION,
+    STOP_NAVIGATION,
+    SEARCH,
+}
+
+@Serializable
+enum class PlaceCategory {
+    HOME,
+    WORK,
+    FAVORITE,
+    RECENT,
+    CUSTOM,
+}
+
+@Serializable
+data class SavedPlace(
+    val id: String,
+    val label: String,
+    val address: String? = null,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val category: PlaceCategory = PlaceCategory.CUSTOM,
+    val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+sealed interface AutoMessage {
+
+    @Serializable
+    @SerialName("handshake")
+    data class Handshake(
+        val deviceName: String,
+        val appVersion: String,
+        val role: DeviceRole,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("heartbeat")
+    data class Heartbeat(
+        val timestamp: Long,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("media_state")
+    data class MediaState(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val isPlaying: Boolean,
+        val positionMs: Long,
+        val durationMs: Long,
+        val artworkBase64: String? = null,
+        val volume: Int,
+        val maxVolume: Int,
+        val isFavorite: Boolean,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("media_command")
+    data class MediaCommand(
+        val action: MediaAction,
+        val seekPositionMs: Long? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("notification_event")
+    data class NotificationEvent(
+        val id: String,
+        val appPackage: String,
+        val appName: String,
+        val title: String,
+        val text: String,
+        val timestamp: Long,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("notification_action")
+    data class NotificationAction(
+        val id: String,
+        @SerialName("actionType")
+        val type: NotificationActionType,
+        val replyText: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("nav_command")
+    data class NavCommand(
+        val action: NavAction,
+        val query: String? = null,
+        val lat: Double? = null,
+        val lon: Double? = null,
+        val label: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("nav_favorites_sync")
+    data class NavFavoritesSync(
+        val favorites: List<SavedPlace>,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("ota_offer")
+    data class OtaOffer(
+        val versionCode: Long,
+        val versionName: String,
+        val sha256: String,
+        val totalBytes: Long,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("ota_request")
+    data class OtaRequest(
+        val accept: Boolean,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("ota_chunk")
+    data class OtaChunk(
+        val offset: Long,
+        val dataBase64: String,
+        val isLast: Boolean,
+    ) : AutoMessage
+}

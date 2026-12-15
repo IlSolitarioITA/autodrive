@@ -1,0 +1,485 @@
+package com.autodrive.phone.network
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.DeviceRole
+import com.autodrive.protocol.NetworkConfig
+import com.autodrive.protocol.ProtocolJson
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.Dns
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+
+enum class WifiLinkStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    UNAVAILABLE,
+}
+
+enum class WsClientStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING,
+}
+
+data class PhoneConnectionState(
+    val serviceRunning: Boolean = false,
+    val wifiStatus: WifiLinkStatus = WifiLinkStatus.DISCONNECTED,
+    val wsStatus: WsClientStatus = WsClientStatus.DISCONNECTED,
+    val wifiGatewayIp: String = DualNetworkConnector.DEFAULT_GATEWAY_IP,
+    val cellularActive: Boolean = false,
+    val peerName: String? = null,
+    val peerAppVersion: String? = null,
+    val lastHeartbeatReceivedMs: Long? = null,
+    val lastPingRttMs: Long? = null,
+    val reconnectAttempt: Int = 0,
+    val errorMessage: String? = null,
+)
+
+class DualNetworkConnector(
+    context: Context,
+    private val deviceName: String = Build.MODEL ?: "AutoDrive Phone",
+    private val appVersion: String = "0.1.0",
+) {
+    private val appContext = context.applicationContext
+    private val connectivityManager =
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sendMutex = Mutex()
+    private val lastHeartbeatSentAtMs = AtomicLong(0L)
+
+    @Volatile
+    private var localWifiNetwork: Network? = null
+
+    @Volatile
+    private var cellularNetwork: Network? = null
+
+    @Volatile
+    private var activeSession: DefaultClientWebSocketSession? = null
+
+    @Volatile
+    private var hostIpOverride: String = ""
+
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+    private var wsLoopJob: Job? = null
+
+    private val _state = MutableStateFlow(PhoneConnectionState())
+    val state: StateFlow<PhoneConnectionState> = _state.asStateFlow()
+
+    private val _incomingMessages = MutableSharedFlow<AutoMessage>(extraBufferCapacity = 64)
+    val incomingMessages: SharedFlow<AutoMessage> = _incomingMessages.asSharedFlow()
+
+    fun getLocalWifiNetwork(): Network? = localWifiNetwork
+
+    fun getCellularNetwork(): Network? = cellularNetwork
+
+    fun connect(
+        ssid: String,
+        passphrase: String,
+        hostOverride: String = "",
+    ) {
+        disconnect()
+        hostIpOverride = hostOverride.trim()
+
+        if (ssid.isBlank()) {
+            _state.update {
+                it.copy(
+                    wifiStatus = WifiLinkStatus.UNAVAILABLE,
+                    errorMessage = "Tablet Wi-Fi SSID is required.",
+                )
+            }
+            return
+        }
+
+        _state.update {
+            it.copy(
+                serviceRunning = true,
+                wifiStatus = WifiLinkStatus.CONNECTING,
+                wsStatus = WsClientStatus.DISCONNECTED,
+                reconnectAttempt = 0,
+                errorMessage = null,
+            )
+        }
+
+        registerCellularMonitor()
+        requestLocalWifiNetwork(ssid = ssid.trim(), passphrase = passphrase.trim())
+    }
+
+    fun disconnect() {
+        wsLoopJob?.cancel()
+        wsLoopJob = null
+        activeSession = null
+        localWifiNetwork = null
+
+        wifiCallback?.let { cb ->
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        wifiCallback = null
+
+        cellularCallback?.let { cb ->
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        cellularCallback = null
+        cellularNetwork = null
+
+        _state.value = PhoneConnectionState(serviceRunning = false)
+    }
+
+    suspend fun send(message: AutoMessage): Boolean {
+        val session = activeSession ?: return false
+        return sendToSession(session, message)
+    }
+
+    private suspend fun sendToSession(
+        session: DefaultClientWebSocketSession,
+        message: AutoMessage,
+    ): Boolean {
+        return sendMutex.withLock {
+            runCatching {
+                session.send(Frame.Text(ProtocolJson.encode(message)))
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun registerCellularMonitor() {
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                cellularNetwork = network
+                _state.update { it.copy(cellularActive = true) }
+            }
+
+            override fun onLost(network: Network) {
+                if (cellularNetwork == network) {
+                    cellularNetwork = null
+                    _state.update { it.copy(cellularActive = false) }
+                }
+            }
+        }
+        cellularCallback = callback
+        runCatching { connectivityManager.registerNetworkCallback(request, callback) }
+    }
+
+    private fun requestLocalWifiNetwork(ssid: String, passphrase: String) {
+        val requestBuilder = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val specifierBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            if (passphrase.isNotBlank()) {
+                specifierBuilder.setWpa2Passphrase(passphrase)
+            }
+            requestBuilder.setNetworkSpecifier(specifierBuilder.build())
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                // CRITICAL: NEVER call connectivityManager.bindProcessToNetwork(network).
+                // Only our OkHttp WebSocket client binds to network.socketFactory,
+                // keeping cellular 4G/5G active for the phone and outbound traffic.
+                localWifiNetwork = network
+                val linkProperties = connectivityManager.getLinkProperties(network)
+                val gatewayIp = resolveGatewayIp(linkProperties)
+
+                _state.update {
+                    it.copy(
+                        wifiStatus = WifiLinkStatus.CONNECTED,
+                        wifiGatewayIp = gatewayIp,
+                        errorMessage = null,
+                    )
+                }
+                startWebSocketLoop(network, gatewayIp)
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: LinkProperties,
+            ) {
+                if (localWifiNetwork != network) return
+                val updatedGateway = resolveGatewayIp(linkProperties)
+                if (updatedGateway != _state.value.wifiGatewayIp) {
+                    _state.update { it.copy(wifiGatewayIp = updatedGateway) }
+                    startWebSocketLoop(network, updatedGateway)
+                }
+            }
+
+            override fun onUnavailable() {
+                localWifiNetwork = null
+                wsLoopJob?.cancel()
+                _state.update {
+                    it.copy(
+                        wifiStatus = WifiLinkStatus.UNAVAILABLE,
+                        wsStatus = WsClientStatus.DISCONNECTED,
+                        errorMessage = "Could not connect to tablet Wi-Fi ($ssid).",
+                    )
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (localWifiNetwork == network) {
+                    localWifiNetwork = null
+                    wsLoopJob?.cancel()
+                    activeSession = null
+                    _state.update {
+                        it.copy(
+                            wifiStatus = WifiLinkStatus.DISCONNECTED,
+                            wsStatus = WsClientStatus.DISCONNECTED,
+                            peerName = null,
+                            peerAppVersion = null,
+                            lastPingRttMs = null,
+                            errorMessage = "Lost local Wi-Fi link to tablet.",
+                        )
+                    }
+                }
+            }
+        }
+
+        wifiCallback = callback
+        try {
+            connectivityManager.requestNetwork(requestBuilder.build(), callback)
+        } catch (t: Throwable) {
+            _state.update {
+                it.copy(
+                    wifiStatus = WifiLinkStatus.UNAVAILABLE,
+                    errorMessage = "Wi-Fi request failed: ${t.message}",
+                )
+            }
+        }
+    }
+
+    private fun resolveGatewayIp(linkProperties: LinkProperties?): String {
+        if (hostIpOverride.isNotBlank()) return hostIpOverride
+
+        if (linkProperties != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val dhcpServer = linkProperties.dhcpServerAddress?.hostAddress
+                if (!dhcpServer.isNullOrBlank()) return dhcpServer
+            }
+            val routeGateway = linkProperties.routes
+                .mapNotNull { it.gateway }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                ?.hostAddress
+            if (!routeGateway.isNullOrBlank()) return routeGateway
+        }
+        return DEFAULT_GATEWAY_IP
+    }
+
+    private fun startWebSocketLoop(wifiNetwork: Network, gatewayIp: String) {
+        wsLoopJob?.cancel()
+        wsLoopJob = scope.launch {
+            var attempt = 0
+            while (isActive && localWifiNetwork == wifiNetwork) {
+                attempt++
+                _state.update {
+                    it.copy(
+                        wsStatus = if (attempt == 1) {
+                            WsClientStatus.CONNECTING
+                        } else {
+                            WsClientStatus.RECONNECTING
+                        },
+                        reconnectAttempt = attempt,
+                    )
+                }
+
+                val client = buildWifiBoundClient(wifiNetwork)
+                try {
+                    client.webSocket(
+                        host = gatewayIp,
+                        port = NetworkConfig.WS_PORT,
+                        path = WS_PATH,
+                    ) {
+                        attempt = 0
+                        activeSession = this
+                        runWebSocketSession(this)
+                    }
+                } catch (t: Throwable) {
+                    _state.update {
+                        it.copy(
+                            wsStatus = WsClientStatus.RECONNECTING,
+                            peerName = null,
+                            peerAppVersion = null,
+                            lastPingRttMs = null,
+                            errorMessage = t.message ?: "WebSocket connection failed",
+                        )
+                    }
+                } finally {
+                    activeSession = null
+                    client.close()
+                }
+
+                if (!isActive || localWifiNetwork != wifiNetwork) break
+
+                val backoffMs = computeBackoffMs(attempt)
+                delay(backoffMs)
+            }
+        }
+    }
+
+    private suspend fun runWebSocketSession(session: DefaultClientWebSocketSession) {
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+
+        _state.update {
+            it.copy(
+                wsStatus = WsClientStatus.CONNECTED,
+                reconnectAttempt = 0,
+                errorMessage = null,
+            )
+        }
+
+        sendToSession(
+            session,
+            AutoMessage.Handshake(
+                deviceName = deviceName,
+                appVersion = appVersion,
+                role = DeviceRole.PHONE,
+            ),
+        )
+
+        val heartbeatJob = scope.launch {
+            while (isActive) {
+                delay(NetworkConfig.HEARTBEAT_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                if (now - lastActivityMs.get() > NetworkConfig.HEARTBEAT_TIMEOUT_MS) {
+                    _state.update {
+                        it.copy(errorMessage = "Headunit heartbeat timeout (${NetworkConfig.HEARTBEAT_TIMEOUT_MS}ms)")
+                    }
+                    runCatching {
+                        session.close(CloseReason(CloseReason.Codes.GOING_AWAY, "Heartbeat timeout"))
+                    }
+                    cancel()
+                    break
+                }
+
+                lastHeartbeatSentAtMs.set(now)
+                val sent = sendToSession(session, AutoMessage.Heartbeat(timestamp = now))
+                if (!sent) {
+                    cancel()
+                    break
+                }
+            }
+        }
+
+        try {
+            for (frame in session.incoming) {
+                if (frame !is Frame.Text) continue
+                val now = System.currentTimeMillis()
+                lastActivityMs.set(now)
+
+                val message = ProtocolJson.decodeOrNull(frame.readText()) ?: continue
+                when (message) {
+                    is AutoMessage.Handshake -> {
+                        _state.update {
+                            it.copy(
+                                wsStatus = WsClientStatus.CONNECTED,
+                                peerName = message.deviceName,
+                                peerAppVersion = message.appVersion,
+                                errorMessage = null,
+                            )
+                        }
+                    }
+
+                    is AutoMessage.Heartbeat -> {
+                        val sentAt = lastHeartbeatSentAtMs.get()
+                        val rtt = if (sentAt > 0L && now >= sentAt) {
+                            (now - sentAt).coerceAtMost(NetworkConfig.HEARTBEAT_TIMEOUT_MS)
+                        } else {
+                            null
+                        }
+                        _state.update {
+                            it.copy(
+                                wsStatus = WsClientStatus.CONNECTED,
+                                lastHeartbeatReceivedMs = now,
+                                lastPingRttMs = rtt,
+                            )
+                        }
+                    }
+
+                    else -> Unit
+                }
+                _incomingMessages.tryEmit(message)
+            }
+        } finally {
+            heartbeatJob.cancel()
+        }
+    }
+
+    private fun buildWifiBoundClient(wifiNetwork: Network): HttpClient {
+        return HttpClient(OkHttp) {
+            install(WebSockets) {
+                pingIntervalMillis = NetworkConfig.HEARTBEAT_INTERVAL_MS
+            }
+            engine {
+                config {
+                    socketFactory(wifiNetwork.socketFactory)
+                    dns(
+                        object : Dns {
+                            override fun lookup(hostname: String): List<InetAddress> =
+                                wifiNetwork.getAllByName(hostname).toList()
+                        },
+                    )
+                    connectTimeout(5, TimeUnit.SECONDS)
+                    readTimeout(0, TimeUnit.MILLISECONDS)
+                    retryOnConnectionFailure(false)
+                }
+            }
+        }
+    }
+
+    private fun computeBackoffMs(attempt: Int): Long {
+        val shift = (attempt - 1).coerceIn(0, 5)
+        return min(INITIAL_BACKOFF_MS * (1L shl shift), MAX_BACKOFF_MS)
+    }
+
+    companion object {
+        const val DEFAULT_GATEWAY_IP: String = "192.168.49.1"
+        const val WS_PATH: String = "/ws"
+        private const val INITIAL_BACKOFF_MS: Long = 1_000L
+        private const val MAX_BACKOFF_MS: Long = 30_000L
+    }
+}

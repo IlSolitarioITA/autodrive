@@ -1,0 +1,33 @@
+package com.autodrive.phone
+
+import android.content.Context
+import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.navigation.FavoritesRepository
+import com.autodrive.phone.network.DualNetworkConnector
+import com.autodrive.phone.network.LocalInternetProxyServer
+import com.autodrive.phone.ota.OtaManagerPhone
+
+class PhoneRuntime private constructor(context: Context) {
+    private val appContext = context.applicationContext
+
+    val preferences = PhonePreferences(appContext)
+    val connector = DualNetworkConnector(appContext)
+    val proxyServer = LocalInternetProxyServer(
+        context = appContext,
+        localWifiNetworkProvider = { connector.getLocalWifiNetwork() },
+        cellularNetworkProvider = { connector.getCellularNetwork() },
+    )
+    val favoritesRepository = FavoritesRepository(appContext, connector)
+    val otaManager = OtaManagerPhone(appContext, preferences, connector)
+
+    companion object {
+        @Volatile
+        private var instance: PhoneRuntime? = null
+
+        fun getInstance(context: Context): PhoneRuntime {
+            return instance ?: synchronized(this) {
+                instance ?: PhoneRuntime(context).also { instance = it }
+            }
+        }
+    }
+}

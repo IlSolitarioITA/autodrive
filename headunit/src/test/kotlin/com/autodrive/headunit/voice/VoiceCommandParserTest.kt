@@ -1,0 +1,65 @@
+package com.autodrive.headunit.voice
+
+import com.autodrive.protocol.MediaAction
+import com.autodrive.protocol.NavAction
+import com.autodrive.protocol.PlaceCategory
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class VoiceCommandParserTest {
+
+    @Test
+    fun parsesMediaCommands() {
+        val next = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("cambia canzone"))
+        assertEquals(MediaAction.NEXT, next.command.action)
+
+        val next2 = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("ehi auto prossima"))
+        assertEquals(MediaAction.NEXT, next2.command.action)
+
+        val prev = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("precedente"))
+        assertEquals(MediaAction.PREV, prev.command.action)
+
+        val pause = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("ferma musica"))
+        assertEquals(MediaAction.PLAY_PAUSE, pause.command.action)
+
+        val play = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("riprendi"))
+        assertEquals(MediaAction.PLAY_PAUSE, play.command.action)
+
+        val fav = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("aggiungi ai preferiti"))
+        assertEquals(MediaAction.TOGGLE_FAVORITE, fav.command.action)
+
+        val volUp = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("alza volume"))
+        assertEquals(MediaAction.VOLUME_UP, volUp.command.action)
+
+        val volDown = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("abbassa il volume"))
+        assertEquals(MediaAction.VOLUME_DOWN, volDown.command.action)
+    }
+
+    @Test
+    fun parsesNavigationCommands() {
+        val home = assertIs<VoiceIntent.NavigateFavorite>(VoiceCommandParser.parse("Ok Auto portami a casa"))
+        assertEquals(PlaceCategory.HOME, home.category)
+
+        val work = assertIs<VoiceIntent.NavigateFavorite>(VoiceCommandParser.parse("vai al lavoro"))
+        assertEquals(PlaceCategory.WORK, work.category)
+
+        val dest = assertIs<VoiceIntent.Navigation>(VoiceCommandParser.parse("portami a Piazza del Duomo Milano"))
+        assertEquals(NavAction.START_NAVIGATION, dest.command.action)
+        assertEquals("piazza del duomo milano", dest.command.query)
+
+        val search = assertIs<VoiceIntent.Navigation>(VoiceCommandParser.parse("cerca benzinaio"))
+        assertEquals(NavAction.START_NAVIGATION, search.command.action)
+        assertEquals("benzinaio", search.command.query)
+
+        val stop = assertIs<VoiceIntent.Navigation>(VoiceCommandParser.parse("annulla navigazione"))
+        assertEquals(NavAction.STOP_NAVIGATION, stop.command.action)
+    }
+
+    @Test
+    fun detectsWakeWords() {
+        assertTrue(VoiceCommandParser.containsWakeWord("Ehi Auto"))
+        assertTrue(VoiceCommandParser.containsWakeWord("ok auto vai a casa"))
+    }
+}
