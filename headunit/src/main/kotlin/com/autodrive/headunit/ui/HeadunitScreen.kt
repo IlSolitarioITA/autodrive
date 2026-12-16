@@ -257,16 +257,16 @@ private fun WifiHostCard(
             Spacer(modifier = Modifier.weight(1f))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
-                    onClick = { onStart(WifiHostMode.LOCAL_ONLY_HOTSPOT) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Hotspot", maxLines = 1)
-                }
-                OutlinedButton(
                     onClick = { onStart(WifiHostMode.WIFI_DIRECT) },
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("Wi-Fi Direct", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onStart(WifiHostMode.LOCAL_ONLY_HOTSPOT) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Hotspot", maxLines = 1)
                 }
             }
             if (state.status == WifiHostStatus.ACTIVE || state.status == WifiHostStatus.STARTING) {

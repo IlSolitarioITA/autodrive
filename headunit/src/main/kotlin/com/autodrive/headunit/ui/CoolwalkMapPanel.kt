@@ -61,11 +61,19 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.location.LocationComponentActivationOptions
 import org.maplibre.android.location.modes.CameraMode
 import org.maplibre.android.location.modes.RenderMode
+import android.content.Context
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.SymbolLayer
 
-private const val AUTOMOTIVE_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
+private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
+private const val MAP_NIGHT_HIGH_CONTRAST_STYLE_URL =
+    "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
+private const val MAP_PREFS_NAME = "headunit_map_prefs"
+private const val KEY_MAP_NIGHT_MODE = "map_night_mode"
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
   "version": 8,
@@ -106,11 +114,15 @@ fun CoolwalkMapPanel(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val mapPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     var searchQuery by remember { mutableStateOf("") }
     var dialogMode by remember { mutableStateOf<MapPlaceDialogMode?>(null) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapTilesLoaded by remember { mutableStateOf(false) }
+    var isNightMode by remember { mutableStateOf(mapPrefs.getBoolean(KEY_MAP_NIGHT_MODE, false)) }
 
     val homePlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.HOME } }
     val workPlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.WORK } }
@@ -118,6 +130,16 @@ fun CoolwalkMapPanel(
         places
             .filter { it.category != PlaceCategory.HOME && it.category != PlaceCategory.WORK }
             .take(5)
+    }
+
+    fun applyMapStyle(map: MapLibreMap, nightMode: Boolean) {
+        val styleUrl = if (nightMode) MAP_NIGHT_HIGH_CONTRAST_STYLE_URL else MAP_DAY_STYLE_URL
+        map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
+            if (nightMode) {
+                enhanceNightRoadContrast(style)
+            }
+            enableGpsTrackingIfPermitted(context, map, style)
+        }
     }
 
     val mapView = remember(context) {
@@ -149,9 +171,7 @@ fun CoolwalkMapPanel(
                     onMapInteraction()
                 }
 
-                map.setStyle(Style.Builder().fromUri(AUTOMOTIVE_DARK_STYLE_URL)) { style ->
-                    enableGpsTrackingIfPermitted(context, map, style)
-                }
+                applyMapStyle(map, isNightMode)
 
                 addOnDidFailLoadingMapListener {
                     mapTilesLoaded = false
@@ -365,7 +385,7 @@ fun CoolwalkMapPanel(
                 }
             }
 
-            // Right-edge GPS Recenter button + discreet "Apri Google Maps" chip
+            // Right-edge Day/Night switch + GPS Recenter button + discreet "Apri Google Maps" chip
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -373,6 +393,40 @@ fun CoolwalkMapPanel(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Surface(
+                    onClick = {
+                        val nextNight = !isNightMode
+                        isNightMode = nextNight
+                        mapPrefs.edit().putBoolean(KEY_MAP_NIGHT_MODE, nextNight).apply()
+                        mapRef?.let { applyMapStyle(it, nextNight) }
+                    },
+                    shape = CoolwalkPalette.PillShape,
+                    color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isNightMode) CoolwalkPalette.AccentCyan.copy(alpha = 0.55f) else Color(0x99FFB74D),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isNightMode) CoolwalkIcons.Moon else CoolwalkIcons.Sun,
+                            contentDescription = if (isNightMode) "Modalità Notte" else "Modalità Giorno",
+                            tint = if (isNightMode) CoolwalkPalette.AccentCyan else Color(0xFFFFD54F),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (isNightMode) "Notte" else "Giorno",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CoolwalkPalette.TextPrimary,
+                        )
+                    }
+                }
+
                 Surface(
                     onClick = {
                         recenterOnGps(context, mapRef)
@@ -598,4 +652,58 @@ private fun MapSavePlaceDialog(
             }
         },
     )
+}
+
+/**
+ * Boosts road stroke contrast and label legibility in Night mode so streets remain
+ * clearly marked even with ambient daylight in the car cabin.
+ */
+private fun enhanceNightRoadContrast(style: Style) {
+    for (layer in style.layers) {
+        val id = layer.id.lowercase()
+        when (layer) {
+            is LineLayer -> {
+                when {
+                    id.contains("motorway") || id.contains("trunk") || id.contains("highway") -> {
+                        runCatching {
+                            layer.setProperties(
+                                PropertyFactory.lineColor("#60A5FA"),
+                                PropertyFactory.lineOpacity(0.95f),
+                            )
+                        }
+                    }
+
+                    id.contains("primary") || id.contains("secondary") || id.contains("major") -> {
+                        runCatching {
+                            layer.setProperties(
+                                PropertyFactory.lineColor("#93C5FD"),
+                                PropertyFactory.lineOpacity(0.9f),
+                            )
+                        }
+                    }
+
+                    id.contains("road") || id.contains("street") || id.contains("tertiary") || id.contains("minor") -> {
+                        runCatching {
+                            layer.setProperties(
+                                PropertyFactory.lineColor("#64748B"),
+                                PropertyFactory.lineOpacity(0.88f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            is SymbolLayer -> {
+                if (id.contains("label") || id.contains("road") || id.contains("place") || id.contains("name")) {
+                    runCatching {
+                        layer.setProperties(
+                            PropertyFactory.textColor("#F1F5F9"),
+                            PropertyFactory.textHaloColor("#0B0E14"),
+                            PropertyFactory.textHaloWidth(1.4f),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

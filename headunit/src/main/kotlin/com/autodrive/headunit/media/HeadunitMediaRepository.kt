@@ -1,7 +1,17 @@
 package com.autodrive.headunit.media
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.Base64
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.protocol.AutoMessage
@@ -35,21 +45,90 @@ data class HeadunitMediaUiState(
 }
 
 class HeadunitMediaRepository(
+    context: Context,
     private val server: AutoDriveServer,
 ) {
+    private val appContext = context.applicationContext
+    private val audioManager =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var lastTrackKey: String = ""
 
-    private val _mediaState = MutableStateFlow(HeadunitMediaUiState())
+    private val _mediaState = MutableStateFlow(
+        HeadunitMediaUiState(
+            volume = readLocalVolume(),
+            maxVolume = readLocalMaxVolume(),
+        ),
+    )
     val mediaState: StateFlow<HeadunitMediaUiState> = _mediaState.asStateFlow()
 
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == VOLUME_CHANGED_ACTION) {
+                syncLocalVolumeToState()
+            }
+        }
+    }
+
+    private val volumeContentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            super.onChange(selfChange)
+            syncLocalVolumeToState()
+        }
+    }
+
     init {
+        registerLocalVolumeObservers()
+
         scope.launch {
             server.incomingMessages.collect { message ->
                 if (message is AutoMessage.MediaState) {
                     applyIncomingMediaState(message)
                 }
+            }
+        }
+    }
+
+    private fun registerLocalVolumeObservers() {
+        val filter = IntentFilter(VOLUME_CHANGED_ACTION)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(volumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appContext.registerReceiver(volumeReceiver, filter)
+            }
+        }
+        runCatching {
+            appContext.contentResolver.registerContentObserver(
+                Settings.System.CONTENT_URI,
+                true,
+                volumeContentObserver,
+            )
+        }
+    }
+
+    private fun readLocalVolume(): Int {
+        return runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }
+            .getOrDefault(0)
+            .coerceAtLeast(0)
+    }
+
+    private fun readLocalMaxVolume(): Int {
+        return runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
+            .getOrDefault(15)
+            .coerceAtLeast(1)
+    }
+
+    private fun syncLocalVolumeToState() {
+        val currentVol = readLocalVolume()
+        val maxVol = readLocalMaxVolume()
+        _mediaState.update { state ->
+            if (state.volume == currentVol && state.maxVolume == maxVol) {
+                state
+            } else {
+                state.copy(volume = currentVol, maxVolume = maxVol)
             }
         }
     }
@@ -75,6 +154,9 @@ class HeadunitMediaRepository(
 
         lastTrackKey = trackKey
 
+        val localVol = readLocalVolume()
+        val localMaxVol = readLocalMaxVolume()
+
         _mediaState.update {
             HeadunitMediaUiState(
                 title = incoming.title,
@@ -83,8 +165,8 @@ class HeadunitMediaRepository(
                 isPlaying = incoming.isPlaying,
                 positionMs = incoming.positionMs,
                 durationMs = incoming.durationMs,
-                volume = incoming.volume,
-                maxVolume = incoming.maxVolume.coerceAtLeast(1),
+                volume = localVol,
+                maxVolume = localMaxVol,
                 isFavorite = incoming.isFavorite,
                 artworkBitmap = nextBitmap,
                 palette = nextPalette,
@@ -106,9 +188,31 @@ class HeadunitMediaRepository(
 
     fun skipPrevious() = sendCommand(MediaAction.PREV)
 
-    fun volumeUp() = sendCommand(MediaAction.VOLUME_UP)
+    fun setVolume(level: Int) {
+        val maxVol = readLocalMaxVolume()
+        val clamped = level.coerceIn(0, maxVol)
+        val current = readLocalVolume()
+        if (clamped != current) {
+            runCatching {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+            }
+        }
+        _mediaState.update { state ->
+            if (state.volume == clamped && state.maxVolume == maxVol) {
+                state
+            } else {
+                state.copy(volume = clamped, maxVolume = maxVol)
+            }
+        }
+    }
 
-    fun volumeDown() = sendCommand(MediaAction.VOLUME_DOWN)
+    fun volumeUp() {
+        setVolume(readLocalVolume() + 1)
+    }
+
+    fun volumeDown() {
+        setVolume(readLocalVolume() - 1)
+    }
 
     fun toggleFavorite() {
         _mediaState.update { it.copy(isFavorite = !it.isFavorite) }
@@ -137,5 +241,9 @@ class HeadunitMediaRepository(
         scope.launch {
             server.send(AutoMessage.MediaCommand(action = action))
         }
+    }
+
+    companion object {
+        private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
     }
 }

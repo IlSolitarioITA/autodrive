@@ -337,6 +337,111 @@ object CoolwalkIcons {
         }
     }
 
+    val BluetoothAudio: ImageVector by lazy {
+        vector("BluetoothAudio") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(14.24f, 12.01f)
+                lineTo(16.56f, 9.69f)
+                curveTo(16.95f, 9.3f, 16.95f, 8.67f, 16.56f, 8.28f)
+                lineTo(12.28f, 4f)
+                curveTo(11.65f, 3.37f, 10.57f, 3.82f, 10.57f, 4.71f)
+                verticalLineTo(9.59f)
+                lineTo(7.41f, 6.43f)
+                curveTo(7.02f, 6.04f, 6.39f, 6.04f, 6f, 6.43f)
+                curveTo(5.61f, 6.82f, 5.61f, 7.45f, 6f, 7.84f)
+                lineTo(10.16f, 12f)
+                lineTo(6f, 16.16f)
+                curveTo(5.61f, 16.55f, 5.61f, 17.18f, 6f, 17.57f)
+                curveTo(6.39f, 17.96f, 7.02f, 17.96f, 7.41f, 17.57f)
+                lineTo(10.57f, 14.41f)
+                verticalLineTo(19.29f)
+                curveTo(10.57f, 20.18f, 11.65f, 20.63f, 12.28f, 20f)
+                lineTo(16.56f, 15.72f)
+                curveTo(16.95f, 15.33f, 16.95f, 14.7f, 16.56f, 14.31f)
+                lineTo(14.24f, 12.01f)
+                close()
+                moveTo(12.57f, 7.12f)
+                lineTo(14.45f, 9f)
+                lineTo(12.57f, 10.88f)
+                verticalLineTo(7.12f)
+                close()
+                moveTo(12.57f, 16.88f)
+                verticalLineTo(13.12f)
+                lineTo(14.45f, 15f)
+                lineTo(12.57f, 16.88f)
+                close()
+            }
+        }
+    }
+
+    val Sun: ImageVector by lazy {
+        vector("Sun") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(12f, 7f)
+                curveTo(9.24f, 7f, 7f, 9.24f, 7f, 12f)
+                curveTo(7f, 14.76f, 9.24f, 17f, 12f, 17f)
+                curveTo(14.76f, 17f, 17f, 14.76f, 17f, 12f)
+                curveTo(17f, 9.24f, 14.76f, 7f, 12f, 7f)
+                close()
+                moveTo(11f, 1f)
+                horizontalLineTo(13f)
+                verticalLineTo(4f)
+                horizontalLineTo(11f)
+                close()
+                moveTo(11f, 20f)
+                horizontalLineTo(13f)
+                verticalLineTo(23f)
+                horizontalLineTo(11f)
+                close()
+                moveTo(1f, 11f)
+                horizontalLineTo(4f)
+                verticalLineTo(13f)
+                horizontalLineTo(1f)
+                close()
+                moveTo(20f, 11f)
+                horizontalLineTo(23f)
+                verticalLineTo(13f)
+                horizontalLineTo(20f)
+                close()
+                moveTo(4.22f, 5.64f)
+                lineTo(5.64f, 4.22f)
+                lineTo(7.76f, 6.34f)
+                lineTo(6.34f, 7.76f)
+                close()
+                moveTo(16.24f, 17.66f)
+                lineTo(17.66f, 16.24f)
+                lineTo(19.78f, 18.36f)
+                lineTo(18.36f, 19.78f)
+                close()
+                moveTo(18.36f, 4.22f)
+                lineTo(19.78f, 5.64f)
+                lineTo(17.66f, 7.76f)
+                lineTo(16.24f, 6.34f)
+                close()
+                moveTo(6.34f, 16.24f)
+                lineTo(7.76f, 17.66f)
+                lineTo(5.64f, 19.78f)
+                lineTo(4.22f, 18.36f)
+                close()
+            }
+        }
+    }
+
+    val Moon: ImageVector by lazy {
+        vector("Moon") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(12.3f, 4.9f)
+                curveTo(10.6f, 7.5f, 11.2f, 11.1f, 13.7f, 12.9f)
+                curveTo(15.3f, 14.1f, 17.4f, 14.3f, 19.1f, 13.7f)
+                curveTo(18.3f, 17.3f, 15.1f, 20f, 11.2f, 20f)
+                curveTo(6.7f, 20f, 3f, 16.3f, 3f, 11.8f)
+                curveTo(3f, 7.8f, 5.9f, 4.5f, 9.7f, 3.8f)
+                curveTo(10.7f, 3.6f, 11.7f, 4.0f, 12.3f, 4.9f)
+                close()
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

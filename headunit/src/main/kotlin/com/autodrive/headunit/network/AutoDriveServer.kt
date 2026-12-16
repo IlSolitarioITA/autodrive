@@ -213,6 +213,8 @@ class AutoDriveServer(
                 }
                 _incomingMessages.tryEmit(message)
             }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (t: Throwable) {
             _connectionState.update { it.copy(lastError = t.message) }
         } finally {

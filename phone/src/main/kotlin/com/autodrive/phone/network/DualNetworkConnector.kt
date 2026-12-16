@@ -100,6 +100,18 @@ class DualNetworkConnector(
     @Volatile
     private var hostIpOverride: String = ""
 
+    @Volatile
+    private var autoReconnectEnabled: Boolean = false
+
+    @Volatile
+    private var desiredSsid: String = ""
+
+    @Volatile
+    private var desiredPassphrase: String = ""
+
+    @Volatile
+    private var desiredUseExistingWifi: Boolean = false
+
     private val wifiManager =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
@@ -107,6 +119,7 @@ class DualNetworkConnector(
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
     private var wsLoopJob: Job? = null
     private var wifiConnectTimeoutJob: Job? = null
+    private var reconnectSupervisorJob: Job? = null
 
     private val _state = MutableStateFlow(PhoneConnectionState())
     val state: StateFlow<PhoneConnectionState> = _state.asStateFlow()
@@ -128,6 +141,9 @@ class DualNetworkConnector(
         hostIpOverride = hostOverride.trim()
         val cleanSsid = ssid.trim()
         val cleanPass = passphrase.trim()
+        desiredSsid = cleanSsid
+        desiredPassphrase = cleanPass
+        desiredUseExistingWifi = useExistingWifi
 
         if (!useExistingWifi && cleanSsid.isBlank()) {
             _state.update {
@@ -139,6 +155,7 @@ class DualNetworkConnector(
             return
         }
 
+        autoReconnectEnabled = true
         _state.update {
             it.copy(
                 serviceRunning = true,
@@ -150,6 +167,40 @@ class DualNetworkConnector(
         }
 
         registerCellularMonitor()
+        attemptWifiAttachOrRequest()
+        startReconnectSupervisor()
+    }
+
+    private fun startReconnectSupervisor() {
+        reconnectSupervisorJob?.cancel()
+        reconnectSupervisorJob = scope.launch {
+            while (isActive && autoReconnectEnabled) {
+                delay(AUTO_RECONNECT_INTERVAL_MS)
+                if (!autoReconnectEnabled) break
+
+                val currentWifi = localWifiNetwork
+                val currentStatus = _state.value.wifiStatus
+                if (currentWifi == null && currentStatus != WifiLinkStatus.CONNECTING) {
+                    _state.update {
+                        it.copy(
+                            wifiStatus = WifiLinkStatus.CONNECTING,
+                            wsStatus = WsClientStatus.RECONNECTING,
+                            reconnectAttempt = it.reconnectAttempt + 1,
+                        )
+                    }
+                    attemptWifiAttachOrRequest()
+                } else if (currentWifi != null && (wsLoopJob == null || wsLoopJob?.isActive != true)) {
+                    val gateway = resolveGatewayIp(connectivityManager.getLinkProperties(currentWifi))
+                    startWebSocketLoop(currentWifi, gateway)
+                }
+            }
+        }
+    }
+
+    private fun attemptWifiAttachOrRequest() {
+        val cleanSsid = desiredSsid
+        val cleanPass = desiredPassphrase
+        val useExistingWifi = desiredUseExistingWifi
 
         // 1. Check if the phone is already connected to a matching Wi-Fi network (or user opted to reuse active Wi-Fi).
         val existingWifi = findExistingWifiNetwork(targetSsid = cleanSsid, acceptAnyWifi = useExistingWifi)
@@ -162,7 +213,7 @@ class DualNetworkConnector(
             _state.update {
                 it.copy(
                     wifiStatus = WifiLinkStatus.UNAVAILABLE,
-                    errorMessage = "Nessuna rete Wi-Fi attiva rilevata. Connettiti al Wi-Fi del tablet nelle impostazioni o inserisci SSID/passphrase.",
+                    errorMessage = "In attesa di una rete Wi-Fi attiva… nuovo tentativo automatico tra pochi secondi.",
                 )
             }
             return
@@ -173,6 +224,9 @@ class DualNetworkConnector(
     }
 
     fun disconnect() {
+        autoReconnectEnabled = false
+        reconnectSupervisorJob?.cancel()
+        reconnectSupervisorJob = null
         wifiConnectTimeoutJob?.cancel()
         wifiConnectTimeoutJob = null
         wsLoopJob?.cancel()
@@ -291,6 +345,11 @@ class DualNetworkConnector(
     }
 
     private fun requestLocalWifiNetwork(ssid: String, passphrase: String) {
+        wifiCallback?.let { prev ->
+            runCatching { connectivityManager.unregisterNetworkCallback(prev) }
+        }
+        wifiCallback = null
+
         val requestBuilder = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -605,7 +664,8 @@ class DualNetworkConnector(
         const val DEFAULT_GATEWAY_IP: String = "192.168.49.1"
         const val WS_PATH: String = "/ws"
         private const val WIFI_CONNECT_TIMEOUT_MS: Long = 15_000L
-        private const val INITIAL_BACKOFF_MS: Long = 1_000L
-        private const val MAX_BACKOFF_MS: Long = 30_000L
+        private const val AUTO_RECONNECT_INTERVAL_MS: Long = 4_500L
+        private const val INITIAL_BACKOFF_MS: Long = 4_000L
+        private const val MAX_BACKOFF_MS: Long = 5_000L
     }
 }

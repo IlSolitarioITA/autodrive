@@ -72,7 +72,9 @@ fun CoolwalkMediaPlayerCard(
     onSeek: (Long) -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onSetVolume: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
+    onUnlockMcuAudio: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val bgStart by animateColorAsState(
@@ -198,7 +200,9 @@ fun CoolwalkMediaPlayerCard(
                     onPrev = onPrev,
                     onVolumeUp = onVolumeUp,
                     onVolumeDown = onVolumeDown,
+                    onSetVolume = onSetVolume,
                     onToggleFavorite = onToggleFavorite,
+                    onUnlockMcuAudio = onUnlockMcuAudio,
                 )
             } else {
                 CompactMediaContent(
@@ -224,7 +228,9 @@ fun CoolwalkMediaPlayerCard(
                     onPrev = onPrev,
                     onVolumeUp = onVolumeUp,
                     onVolumeDown = onVolumeDown,
+                    onSetVolume = onSetVolume,
                     onToggleFavorite = onToggleFavorite,
+                    onUnlockMcuAudio = onUnlockMcuAudio,
                 )
             }
         }
@@ -247,7 +253,9 @@ private fun CompactMediaContent(
     onPrev: () -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onSetVolume: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
+    onUnlockMcuAudio: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -319,6 +327,7 @@ private fun CompactMediaContent(
             onPrev = onPrev,
             onPlayPause = onPlayPause,
             onNext = onNext,
+            onUnlockMcuAudio = onUnlockMcuAudio,
         )
 
         VolumeControlBar(
@@ -327,6 +336,7 @@ private fun CompactMediaContent(
             accent = accent,
             onVolumeDown = onVolumeDown,
             onVolumeUp = onVolumeUp,
+            onSetVolume = onSetVolume,
         )
     }
 }
@@ -347,7 +357,9 @@ private fun ExpandedMediaContent(
     onPrev: () -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onSetVolume: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
+    onUnlockMcuAudio: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -378,7 +390,7 @@ private fun ExpandedMediaContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = mediaState.title.ifBlank { "No Media Playing" },
+                        text = mediaState.title.ifBlank { "Nessun brano in riproduzione" },
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
@@ -387,7 +399,7 @@ private fun ExpandedMediaContent(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = mediaState.artist.ifBlank { "Connect phone & start playback" },
+                        text = mediaState.artist.ifBlank { "Collega il telefono e avvia la musica" },
                         style = MaterialTheme.typography.titleMedium,
                         color = Color.White.copy(alpha = 0.80f),
                         maxLines = 1,
@@ -429,6 +441,7 @@ private fun ExpandedMediaContent(
                 onPrev = onPrev,
                 onPlayPause = onPlayPause,
                 onNext = onNext,
+                onUnlockMcuAudio = onUnlockMcuAudio,
                 large = true,
             )
 
@@ -438,6 +451,7 @@ private fun ExpandedMediaContent(
                 accent = accent,
                 onVolumeDown = onVolumeDown,
                 onVolumeUp = onVolumeUp,
+                onSetVolume = onSetVolume,
             )
         }
     }
@@ -532,6 +546,7 @@ private fun TransportRow(
     onPrev: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
+    onUnlockMcuAudio: () -> Unit,
     large: Boolean = false,
 ) {
     val playSize = if (large) 72.dp else 62.dp
@@ -548,7 +563,7 @@ private fun TransportRow(
         ) {
             Icon(
                 imageVector = if (isFavorite) CoolwalkIcons.HeartFilled else CoolwalkIcons.HeartOutline,
-                contentDescription = "Favorite",
+                contentDescription = "Preferito",
                 tint = if (isFavorite) Color(0xFFFF5C7A) else Color.White.copy(alpha = 0.75f),
                 modifier = Modifier.size(26.dp),
             )
@@ -560,7 +575,7 @@ private fun TransportRow(
         ) {
             Icon(
                 imageVector = CoolwalkIcons.SkipPrevious,
-                contentDescription = "Previous",
+                contentDescription = "Precedente",
                 tint = Color.White,
                 modifier = Modifier.size(32.dp),
             )
@@ -575,7 +590,7 @@ private fun TransportRow(
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = if (isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
-                    contentDescription = if (isPlaying) "Pause" else "Play",
+                    contentDescription = if (isPlaying) "Pausa" else "Play",
                     tint = Color(0xFF0A0D12),
                     modifier = Modifier.size(34.dp),
                 )
@@ -588,13 +603,23 @@ private fun TransportRow(
         ) {
             Icon(
                 imageVector = CoolwalkIcons.SkipNext,
-                contentDescription = "Next",
+                contentDescription = "Successivo",
                 tint = Color.White,
                 modifier = Modifier.size(32.dp),
             )
         }
 
-        Spacer(modifier = Modifier.width(sideSize))
+        IconButton(
+            onClick = onUnlockMcuAudio,
+            modifier = Modifier.size(sideSize),
+        ) {
+            Icon(
+                imageVector = CoolwalkIcons.BluetoothAudio,
+                contentDescription = "Sblocca Audio Bluetooth MCU",
+                tint = CoolwalkPalette.AccentCyan,
+                modifier = Modifier.size(24.dp),
+            )
+        }
     }
 }
 
@@ -605,44 +630,80 @@ private fun VolumeControlBar(
     accent: Color,
     onVolumeDown: () -> Unit,
     onVolumeUp: () -> Unit,
+    onSetVolume: (Int) -> Unit,
 ) {
-    val fraction = (volume.toFloat() / maxVolume.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+    val safeMax = maxVolume.coerceAtLeast(1)
+    var isDragging by remember { mutableStateOf(false) }
+    var sliderPos by remember(safeMax) { mutableFloatStateOf(volume.coerceIn(0, safeMax).toFloat()) }
+    var lastAppliedStep by remember(safeMax) { mutableStateOf(volume.coerceIn(0, safeMax)) }
+
+    LaunchedEffect(volume, isDragging) {
+        if (!isDragging) {
+            val clamped = volume.coerceIn(0, safeMax)
+            sliderPos = clamped.toFloat()
+            lastAppliedStep = clamped
+        }
+    }
+
+    val displayedVolume = if (isDragging) {
+        kotlin.math.round(sliderPos).toInt().coerceIn(0, safeMax)
+    } else {
+        volume.coerceIn(0, safeMax)
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(Color.White.copy(alpha = 0.08f))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        IconButton(onClick = onVolumeDown, modifier = Modifier.size(40.dp)) {
+        IconButton(onClick = onVolumeDown, modifier = Modifier.size(38.dp)) {
             Icon(
                 imageVector = CoolwalkIcons.VolumeDown,
-                contentDescription = "Volume Down",
+                contentDescription = "Abbassa Volume",
                 tint = Color.White,
                 modifier = Modifier.size(22.dp),
             )
         }
-        LinearProgressIndicator(
-            progress = { fraction },
-            color = accent,
-            trackColor = Color.White.copy(alpha = 0.16f),
-            modifier = Modifier
-                .weight(1f)
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp)),
+        Slider(
+            value = sliderPos,
+            onValueChange = { raw ->
+                isDragging = true
+                sliderPos = raw
+                val step = kotlin.math.round(raw).toInt().coerceIn(0, safeMax)
+                if (step != lastAppliedStep) {
+                    lastAppliedStep = step
+                    onSetVolume(step)
+                }
+            },
+            onValueChangeFinished = {
+                val finalStep = kotlin.math.round(sliderPos).toInt().coerceIn(0, safeMax)
+                if (finalStep != lastAppliedStep) {
+                    lastAppliedStep = finalStep
+                    onSetVolume(finalStep)
+                }
+                isDragging = false
+            },
+            valueRange = 0f..safeMax.toFloat(),
+            colors = SliderDefaults.colors(
+                thumbColor = accent,
+                activeTrackColor = accent,
+                inactiveTrackColor = Color.White.copy(alpha = 0.18f),
+            ),
+            modifier = Modifier.weight(1f),
         )
         Text(
-            text = "$volume/$maxVolume",
+            text = "$displayedVolume/$safeMax",
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.78f),
         )
-        IconButton(onClick = onVolumeUp, modifier = Modifier.size(40.dp)) {
+        IconButton(onClick = onVolumeUp, modifier = Modifier.size(38.dp)) {
             Icon(
                 imageVector = CoolwalkIcons.VolumeUp,
-                contentDescription = "Volume Up",
+                contentDescription = "Alza Volume",
                 tint = Color.White,
                 modifier = Modifier.size(22.dp),
             )

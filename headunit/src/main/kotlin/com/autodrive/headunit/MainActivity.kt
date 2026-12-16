@@ -74,10 +74,18 @@ class MainActivity : ComponentActivity() {
                     otaStateFlow = runtime.otaManager.state,
                     voiceStateFlow = runtime.voiceAssistant.state,
                     installedApps = installedApps,
-                    onStartWifiHost = { mode -> runtime.wifiHostManager.start(mode) },
-                    onStopWifiHost = { runtime.wifiHostManager.stop() },
-                    onStartServer = { runtime.server.start() },
-                    onStopServer = { runtime.server.stop() },
+                    onStartWifiHost = { mode ->
+                        com.autodrive.headunit.service.HeadunitCoreService.startWifiHost(applicationContext, mode)
+                    },
+                    onStopWifiHost = {
+                        com.autodrive.headunit.service.HeadunitCoreService.stopWifiHost(applicationContext)
+                    },
+                    onStartServer = {
+                        com.autodrive.headunit.service.HeadunitCoreService.startServer(applicationContext)
+                    },
+                    onStopServer = {
+                        com.autodrive.headunit.service.HeadunitCoreService.stopServer(applicationContext)
+                    },
                     onSelectBtPackage = { pkg, act ->
                         runtime.btAudioManager.setBtMusicComponent(pkg, act)
                     },
@@ -132,6 +140,7 @@ class MainActivity : ComponentActivity() {
                     onSeek = { pos -> runtime.mediaRepository.seekTo(pos) },
                     onVolumeUp = { runtime.mediaRepository.volumeUp() },
                     onVolumeDown = { runtime.mediaRepository.volumeDown() },
+                    onSetVolume = { level -> runtime.mediaRepository.setVolume(level) },
                     onToggleFavorite = { runtime.mediaRepository.toggleFavorite() },
                 )
             }
@@ -143,6 +152,7 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                add(Manifest.permission.POST_NOTIFICATIONS)
             } else {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }

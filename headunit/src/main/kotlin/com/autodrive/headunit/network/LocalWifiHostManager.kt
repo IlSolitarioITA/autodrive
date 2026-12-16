@@ -37,7 +37,7 @@ enum class WifiHostStatus {
 
 data class WifiHostState(
     val status: WifiHostStatus = WifiHostStatus.STOPPED,
-    val mode: WifiHostMode = WifiHostMode.LOCAL_ONLY_HOTSPOT,
+    val mode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
     val ssid: String? = null,
     val passphrase: String? = null,
     val hostAddress: String = DEFAULT_P2P_HOST_IP,
@@ -55,6 +55,7 @@ class LocalWifiHostManager(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkPrefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val wifiManager =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -65,20 +66,30 @@ class LocalWifiHostManager(
     private var p2pReceiverRegistered: Boolean = false
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
 
-    private val _state = MutableStateFlow(WifiHostState())
+    private val _state = MutableStateFlow(WifiHostState(mode = getPreferredHostMode()))
     val state: StateFlow<WifiHostState> = _state.asStateFlow()
 
     init {
         scope.launch {
             val saved = preferences.settings.first()
+            val resolvedMode = getPreferredHostMode()
             _state.update { current ->
                 current.copy(
-                    mode = saved.hostMode,
+                    mode = resolvedMode,
                     ssid = saved.wifiSsid.ifBlank { null },
                     passphrase = saved.wifiPassphrase.ifBlank { null },
                 )
             }
         }
+    }
+
+    fun getPreferredHostMode(): WifiHostMode {
+        val raw = networkPrefs.getString(KEY_LAST_HOST_MODE, null)
+        return WifiHostMode.entries.firstOrNull { it.name == raw } ?: WifiHostMode.WIFI_DIRECT
+    }
+
+    private fun savePreferredHostMode(mode: WifiHostMode) {
+        networkPrefs.edit().putString(KEY_LAST_HOST_MODE, mode.name).apply()
     }
 
     private val p2pReceiver = object : BroadcastReceiver() {
@@ -89,8 +100,9 @@ class LocalWifiHostManager(
         }
     }
 
-    fun start(mode: WifiHostMode = _state.value.mode) {
+    fun start(mode: WifiHostMode = getPreferredHostMode()) {
         stop()
+        savePreferredHostMode(mode)
         scope.launch { preferences.saveHostMode(mode) }
 
         if (!hasRequiredPermissions()) {
@@ -421,5 +433,10 @@ class LocalWifiHostManager(
         } catch (_: Exception) {
             null
         }
+    }
+
+    companion object {
+        private const val PREFS_NAME: String = "headunit_network_prefs"
+        private const val KEY_LAST_HOST_MODE: String = "last_wifi_host_mode"
     }
 }

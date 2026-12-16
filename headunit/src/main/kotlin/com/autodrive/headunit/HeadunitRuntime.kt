@@ -29,7 +29,7 @@ class HeadunitRuntime private constructor(context: Context) {
     val wifiHostManager = LocalWifiHostManager(appContext, preferences)
     val server = AutoDriveServer(appVersion = resolveAppVersionTag(appContext))
     val btAudioManager = McuBluetoothAudioManager(appContext, preferences)
-    val mediaRepository = HeadunitMediaRepository(server)
+    val mediaRepository = HeadunitMediaRepository(appContext, server)
     val notificationRepository = HeadunitNotificationRepository(server)
     val tabletProxyManager = TabletProxyManager(appContext)
     val favoritesRepository = FavoritesRepository(appContext, server)
@@ -47,32 +47,11 @@ class HeadunitRuntime private constructor(context: Context) {
 
     fun ensureStarted(returnActivityClass: Class<*>) {
         mapsLauncher.attachReturnActivity(returnActivityClass)
-        if (started) return
-        started = true
-
         btAudioManager.startMonitoring(returnActivityClass)
-        server.start()
-        if (wifiHostManager.hasRequiredPermissions()) {
-            wifiHostManager.start()
+        if (!started) {
+            started = true
         }
-
-        // Unlock MCU A2DP audio channel on headunit startup if a BT Music app is configured.
-        btAudioManager.unlockMcuAudioChannel(returnToActivity = returnActivityClass, force = false)
-
-        // Also unlock MCU audio channel whenever a phone establishes a WebSocket session.
-        scope.launch {
-            server.connectionState
-                .map { it.status == ServerStatus.CONNECTED }
-                .distinctUntilChanged()
-                .collect { connected ->
-                    if (connected) {
-                        btAudioManager.unlockMcuAudioChannel(
-                            returnToActivity = returnActivityClass,
-                            force = false,
-                        )
-                    }
-                }
-        }
+        com.autodrive.headunit.service.HeadunitCoreService.start(appContext)
     }
 
     private fun resolveAppVersionTag(context: Context): String {

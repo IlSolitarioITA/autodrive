@@ -18,6 +18,7 @@ import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.phone.ui.PhoneAutomotiveColorScheme
 import com.autodrive.phone.ui.PhonePhase1Screen
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -36,6 +37,22 @@ class MainActivity : ComponentActivity() {
         )
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
+
+        // Automatically start CompanionForegroundService on app launch if Wi-Fi credentials are saved.
+        lifecycleScope.launch {
+            if (!runtime.connector.state.value.serviceRunning) {
+                val saved = runtime.preferences.settings.first()
+                if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
+                    CompanionForegroundService.start(
+                        context = this@MainActivity,
+                        ssid = saved.wifiSsid,
+                        passphrase = saved.wifiPassphrase,
+                        hostOverride = saved.hostIpOverride,
+                        useExistingWifi = saved.useExistingWifi,
+                    )
+                }
+            }
+        }
 
         setContent {
             MaterialTheme(colorScheme = PhoneAutomotiveColorScheme) {
@@ -197,6 +214,9 @@ class MainActivity : ComponentActivity() {
         val perms = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)

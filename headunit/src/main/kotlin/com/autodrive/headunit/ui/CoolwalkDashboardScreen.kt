@@ -118,6 +118,7 @@ fun CoolwalkDashboardScreen(
     onSeek: (Long) -> Unit,
     onVolumeUp: () -> Unit,
     onVolumeDown: () -> Unit,
+    onSetVolume: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
 ) {
     val wifiState by wifiStateFlow.collectAsState()
@@ -227,7 +228,9 @@ fun CoolwalkDashboardScreen(
                                         onSeek = onSeek,
                                         onVolumeUp = onVolumeUp,
                                         onVolumeDown = onVolumeDown,
+                                        onSetVolume = onSetVolume,
                                         onToggleFavorite = onToggleFavorite,
+                                        onUnlockMcuAudio = onUnlockMcuAudio,
                                         modifier = Modifier
                                             .weight(0.38f)
                                             .fillMaxHeight(),
@@ -282,7 +285,9 @@ fun CoolwalkDashboardScreen(
                                     onSeek = onSeek,
                                     onVolumeUp = onVolumeUp,
                                     onVolumeDown = onVolumeDown,
+                                    onSetVolume = onSetVolume,
                                     onToggleFavorite = onToggleFavorite,
+                                    onUnlockMcuAudio = onUnlockMcuAudio,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }

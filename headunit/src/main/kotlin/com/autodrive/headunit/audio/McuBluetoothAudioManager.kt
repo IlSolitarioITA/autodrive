@@ -136,14 +136,11 @@ class McuBluetoothAudioManager(
                         it.copy(
                             a2dpConnected = connected,
                             statusMessage = if (connected) {
-                                "A2DP audio connected"
+                                "A2DP audio connesso"
                             } else {
-                                "A2DP disconnected — attempting MCU audio re-engage"
+                                "A2DP disconnesso"
                             },
                         )
-                    }
-                    if (!connected || stateExtra == BluetoothProfile.STATE_CONNECTED) {
-                        scheduleAutoUnlockIfConfigured()
                     }
                 }
 
@@ -153,14 +150,11 @@ class McuBluetoothAudioManager(
                         it.copy(
                             hfpConnected = connected,
                             statusMessage = if (connected) {
-                                "HFP hands-free connected"
+                                "HFP vivavoce connesso"
                             } else {
-                                "HFP disconnected"
+                                "HFP disconnesso"
                             },
                         )
-                    }
-                    if (!connected) {
-                        scheduleAutoUnlockIfConfigured()
                     }
                 }
             }
@@ -386,8 +380,8 @@ class McuBluetoothAudioManager(
     }
 
     companion object {
-        const val MCU_RETURN_DELAY_MS: Long = 600L
-        private const val UNLOCK_COOLDOWN_MS: Long = 5_000L
+        const val MCU_RETURN_DELAY_MS: Long = 900L
+        private const val UNLOCK_COOLDOWN_MS: Long = 15_000L
         private const val ICON_SIZE_PX: Int = 48
         private val PRIORITY_BT_KEYWORDS: List<String> = listOf(
             "bt",

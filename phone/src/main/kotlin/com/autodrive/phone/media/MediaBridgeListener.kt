@@ -433,10 +433,19 @@ class MediaBridgeListener :
             val artworkToSend: String? = when {
                 trackChanged -> {
                     lastTrackKey = trackKey
-                    val bitmap = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                        ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                    val bitmap = extractArtworkBitmap(controller, metadata)
                     val encoded = bitmap?.let { encodeArtworkBase64(it) }
                     cachedArtworkBase64 = encoded
+                    encoded
+                }
+
+                cachedArtworkBase64 == null && trackKey.isNotBlank() -> {
+                    // Some players publish album art slightly after initial metadata/notification.
+                    val bitmap = extractArtworkBitmap(controller, metadata)
+                    val encoded = bitmap?.let { encodeArtworkBase64(it) }
+                    if (encoded != null) {
+                        cachedArtworkBase64 = encoded
+                    }
                     encoded
                 }
 
@@ -463,6 +472,64 @@ class MediaBridgeListener :
 
             runtime.connector.send(stateMessage)
         }
+    }
+
+    private fun extractArtworkBitmap(
+        controller: MediaController?,
+        metadata: MediaMetadata?,
+    ): Bitmap? {
+        val fromMetadata = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        if (fromMetadata != null) return fromMetadata
+
+        return extractNotificationLargeIcon(controller)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractNotificationLargeIcon(controller: MediaController?): Bitmap? {
+        val activeNotifs = runCatching { activeNotifications }.getOrNull() ?: return null
+        val targetPkg = controller?.packageName
+        val mediaSbn = activeNotifs.firstOrNull { sbn ->
+            val extras = sbn.notification?.extras ?: return@firstOrNull false
+            val hasMediaSession = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+            val matchesPkg = targetPkg != null && sbn.packageName == targetPkg
+            (matchesPkg && (hasMediaSession || sbn.isOngoing))
+        } ?: activeNotifs.firstOrNull { sbn ->
+            sbn.notification?.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true
+        } ?: return null
+
+        val notification = mediaSbn.notification ?: return null
+        val largeIcon = notification.getLargeIcon()
+        if (largeIcon != null) {
+            val drawable = runCatching { largeIcon.loadDrawable(applicationContext) }.getOrNull()
+            if (drawable != null) {
+                return drawableToBitmap(drawable)
+            }
+        }
+
+        val extras = notification.extras ?: return null
+        val extraBitmap = extras.getParcelable<Bitmap>(Notification.EXTRA_LARGE_ICON)
+        if (extraBitmap != null) return extraBitmap
+
+        val extraIcon = extras.getParcelable<android.graphics.drawable.Icon>(Notification.EXTRA_LARGE_ICON)
+        val extraDrawable = extraIcon?.let { runCatching { it.loadDrawable(applicationContext) }.getOrNull() }
+        return extraDrawable?.let { drawableToBitmap(it) }
+    }
+
+    private fun drawableToBitmap(drawable: android.graphics.drawable.Drawable): Bitmap? {
+        if (drawable is android.graphics.drawable.BitmapDrawable && drawable.bitmap != null) {
+            return drawable.bitmap
+        }
+        val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: MAX_ARTWORK_DIMENSION_PX
+        val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: MAX_ARTWORK_DIMENSION_PX
+        return runCatching {
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            bmp
+        }.getOrNull()
     }
 
     private fun computeCurrentPositionMs(playback: PlaybackState?, durationMs: Long): Long {
@@ -529,7 +596,7 @@ class MediaBridgeListener :
 
     companion object {
         private const val MAX_ARTWORK_DIMENSION_PX: Int = 256
-        private const val ARTWORK_JPEG_QUALITY: Int = 80
+        private const val ARTWORK_JPEG_QUALITY: Int = 75
         private const val MAX_CACHED_REPLIES: Int = 50
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
 
