@@ -7,7 +7,10 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val otaPhoneVersionCode: Int = (findProperty("phoneVersionCode") as? String)?.toIntOrNull() ?: 1
+val otaPhoneVersionCode: Int = (findProperty("APP_VERSION_CODE") as? String)?.toIntOrNull()
+    ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
+    ?: (findProperty("phoneVersionCode") as? String)?.toIntOrNull()
+    ?: 1
 val otaPhoneVersionName: String = (findProperty("phoneVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
 
 android {
@@ -24,12 +27,21 @@ android {
 
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("KEYSTORE_FILE")
-            if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
+            val keyAliasValue = System.getenv("KEY_ALIAS")
+            val keyPasswordValue = System.getenv("KEY_PASSWORD")
+            if (
+                !keystorePath.isNullOrBlank() &&
+                file(keystorePath).exists() &&
+                !keystorePassword.isNullOrBlank() &&
+                !keyAliasValue.isNullOrBlank() &&
+                !keyPasswordValue.isNullOrBlank()
+            ) {
                 storeFile = file(keystorePath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+                storePassword = keystorePassword
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
             }
         }
     }

@@ -31,31 +31,23 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION_NAME="${TAG#v}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "${VERSION_NAME%%-*}"
-          MAJOR="${MAJOR:-1}"
-          MINOR="${MINOR:-0}"
-          PATCH="${PATCH:-0}"
-          if [[ "$MAJOR" =~ ^[0-9]+$ && "$MINOR" =~ ^[0-9]+$ && "$PATCH" =~ ^[0-9]+$ ]]; then
-            VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
-          else
-            VERSION_CODE="${GITHUB_RUN_NUMBER}"
-          fi
+          APP_VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${APP_VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
       - name: Decode release keystore (optional)
         id: keystore
         shell: bash
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
-            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
-            echo "keystore_file=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_OUTPUT"
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            echo "${KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+            echo "keystore_path=${RUNNER_TEMP}/release.jks" >> "$GITHUB_OUTPUT"
           else
             echo "No release keystore secret configured; falling back to debug signing."
-            echo "keystore_file=" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download Vosk Italian voice model
@@ -69,16 +61,16 @@ jobs:
 
       - name: Build :headunit and :phone release APKs
         env:
-          KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           chmod +x ./gradlew
           ./gradlew :headunit:assembleRelease :phone:assembleRelease \
-            -PheadunitVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PAPP_VERSION_CODE="${{ steps.version.outputs.version_code }}" \
             -PheadunitVersionName="${{ steps.version.outputs.version_name }}" \
-            -PphoneVersionCode="${{ steps.version.outputs.version_code }}" \
             -PphoneVersionName="${{ steps.version.outputs.version_name }}" \
             --no-daemon --stacktrace
 
