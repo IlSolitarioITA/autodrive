@@ -23,6 +23,7 @@ data class HeadunitSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
     val btMusicPackage: String = "",
+    val btMusicActivity: String = "",
     val hostMode: WifiHostMode = WifiHostMode.LOCAL_ONLY_HOTSPOT,
     val wakeWordEnabled: Boolean = false,
 )
@@ -33,6 +34,7 @@ class HeadunitPreferences(private val context: Context) {
         val WIFI_SSID = stringPreferencesKey("wifi_ssid")
         val WIFI_PASSPHRASE = stringPreferencesKey("wifi_passphrase")
         val BT_MUSIC_PACKAGE = stringPreferencesKey("bt_music_package")
+        val BT_MUSIC_ACTIVITY = stringPreferencesKey("bt_music_activity")
         val HOST_MODE = stringPreferencesKey("host_mode")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
     }
@@ -45,6 +47,7 @@ class HeadunitPreferences(private val context: Context) {
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
             btMusicPackage = prefs[Keys.BT_MUSIC_PACKAGE].orEmpty(),
+            btMusicActivity = prefs[Keys.BT_MUSIC_ACTIVITY].orEmpty(),
             hostMode = hostMode,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
         )
@@ -57,9 +60,10 @@ class HeadunitPreferences(private val context: Context) {
         }
     }
 
-    suspend fun saveBtMusicPackage(packageName: String) {
+    suspend fun saveBtMusicComponent(packageName: String, activityName: String = "") {
         context.headunitDataStore.edit { prefs ->
             prefs[Keys.BT_MUSIC_PACKAGE] = packageName.trim()
+            prefs[Keys.BT_MUSIC_ACTIVITY] = activityName.trim()
         }
     }
 

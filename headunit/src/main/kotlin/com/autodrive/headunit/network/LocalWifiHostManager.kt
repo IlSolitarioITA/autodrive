@@ -272,7 +272,8 @@ class LocalWifiHostManager(
                     override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
                         hotspotReservation = reservation
                         val (ssid, passphrase) = extractHotspotCredentials(reservation)
-                        val hostIp = resolveLocalIpv4Address(preferredPrefix = "192.168.")
+                        val initialIp = resolveHotspotIpv4Address()
+                            ?: resolveLocalIpv4Address(preferredPrefix = "192.168.")
                             ?: WifiHostState.DEFAULT_P2P_HOST_IP
 
                         if (!ssid.isNullOrBlank() && !passphrase.isNullOrBlank()) {
@@ -285,9 +286,25 @@ class LocalWifiHostManager(
                                 mode = WifiHostMode.LOCAL_ONLY_HOTSPOT,
                                 ssid = ssid,
                                 passphrase = passphrase,
-                                hostAddress = hostIp,
+                                hostAddress = initialIp,
                                 errorMessage = null,
                             )
+                        }
+
+                        // Hotspot AP interfaces (ap0/swlan0/wlan0) often receive their IPv4 slightly after onStarted.
+                        scope.launch {
+                            repeat(6) {
+                                kotlinx.coroutines.delay(450L)
+                                if (_state.value.status != WifiHostStatus.ACTIVE ||
+                                    _state.value.mode != WifiHostMode.LOCAL_ONLY_HOTSPOT
+                                ) {
+                                    return@launch
+                                }
+                                val detected = resolveHotspotIpv4Address()
+                                if (!detected.isNullOrBlank() && detected != _state.value.hostAddress) {
+                                    _state.update { current -> current.copy(hostAddress = detected) }
+                                }
+                            }
                         }
                     }
 
@@ -360,6 +377,35 @@ class LocalWifiHostManager(
         } catch (_: IllegalArgumentException) {
         }
         p2pReceiverRegistered = false
+    }
+
+    private fun resolveHotspotIpv4Address(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+
+            val apPriorityOrder = listOf("swlan", "ap0", "ap", "softap", "uap", "wlan1", "wlan0")
+            for (prefix in apPriorityOrder) {
+                val match = interfaces
+                    .filter { it.name.lowercase().startsWith(prefix) }
+                    .flatMap { it.inetAddresses.toList() }
+                    .filterIsInstance<Inet4Address>()
+                    .mapNotNull { it.hostAddress }
+                    .firstOrNull { addr ->
+                        addr.startsWith("192.168.") && addr != WifiHostState.DEFAULT_P2P_HOST_IP
+                    }
+                if (match != null) return match
+            }
+
+            interfaces
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .firstOrNull { it.startsWith("192.168.") && it != WifiHostState.DEFAULT_P2P_HOST_IP }
+                ?: resolveLocalIpv4Address(preferredPrefix = "192.168.")
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun resolveLocalIpv4Address(preferredPrefix: String): String? {

@@ -67,8 +67,8 @@ fun HeadunitPhase1Screen(
     onStopWifiHost: () -> Unit,
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
-    onSelectBtPackage: (String) -> Unit,
-    onTestLaunchBtPackage: (String) -> Unit,
+    onSelectBtPackage: (packageName: String, activityName: String) -> Unit,
+    onTestLaunchBtPackage: (packageName: String, activityName: String) -> Unit,
     onUnlockMcuAudio: () -> Unit,
     onApplyProxy: (String) -> Unit,
     onClearProxy: () -> Unit,
@@ -158,9 +158,10 @@ fun HeadunitPhase1Screen(
     if (showAppPicker) {
         BtAppPickerDialog(
             apps = installedApps,
+            selectedComponentKey = btState.configuredComponentKey,
             selectedPackage = btState.configuredPackage,
-            onSelect = { pkg ->
-                onSelectBtPackage(pkg)
+            onSelect = { pkg, act ->
+                onSelectBtPackage(pkg, act)
                 showAppPicker = false
             },
             onTestLaunch = onTestLaunchBtPackage,
@@ -373,9 +374,10 @@ private fun McuBluetoothCard(
 @Composable
 private fun BtAppPickerDialog(
     apps: List<InstalledApp>,
+    selectedComponentKey: String,
     selectedPackage: String,
-    onSelect: (String) -> Unit,
-    onTestLaunch: (String) -> Unit,
+    onSelect: (packageName: String, activityName: String) -> Unit,
+    onTestLaunch: (packageName: String, activityName: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -385,7 +387,8 @@ private fun BtAppPickerDialog(
         if (query.isBlank()) apps
         else apps.filter {
             it.label.contains(query, ignoreCase = true) ||
-                it.packageName.contains(query, ignoreCase = true)
+                it.packageName.contains(query, ignoreCase = true) ||
+                it.activityName.contains(query, ignoreCase = true)
         }
     }
 
@@ -400,7 +403,7 @@ private fun BtAppPickerDialog(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("Cerca per nome app o package name") },
+                    label = { Text("Cerca per nome app, package o activity") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -417,27 +420,27 @@ private fun BtAppPickerDialog(
                         modifier = Modifier.weight(1f),
                     )
                     OutlinedButton(
-                        onClick = { onTestLaunch(manualPackage) },
+                        onClick = { onTestLaunch(manualPackage.trim(), "") },
                         enabled = manualPackage.isNotBlank(),
                     ) {
                         Text("Testa avvio")
                     }
                     Button(
-                        onClick = { onSelect(manualPackage.trim()) },
+                        onClick = { onSelect(manualPackage.trim(), "") },
                         enabled = manualPackage.isNotBlank(),
                     ) {
                         Text("Salva")
                     }
                 }
                 LazyColumn(modifier = Modifier.height(230.dp)) {
-                    items(filtered, key = { it.packageName }) { app ->
-                        val isSelected = app.packageName == selectedPackage
+                    items(filtered, key = { it.componentKey }) { app ->
+                        val isSelected = app.componentKey == selectedComponentKey
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
                                     manualPackage = app.packageName
-                                    onSelect(app.packageName)
+                                    onSelect(app.packageName, app.activityName)
                                 }
                                 .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -475,14 +478,14 @@ private fun BtAppPickerDialog(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = app.packageName,
+                                    text = app.componentKey,
                                     fontFamily = FontFamily.Monospace,
                                     style = MaterialTheme.typography.bodySmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            TextButton(onClick = { onTestLaunch(app.packageName) }) {
+                            TextButton(onClick = { onTestLaunch(app.packageName, app.activityName) }) {
                                 Text("Testa")
                             }
                         }

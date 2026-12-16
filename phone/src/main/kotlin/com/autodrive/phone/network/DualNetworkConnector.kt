@@ -390,24 +390,31 @@ class DualNetworkConnector(
     }
 
     private fun resolveGatewayIp(linkProperties: LinkProperties?): String {
-        if (hostIpOverride.isNotBlank()) return hostIpOverride
+        return buildCandidateHosts(linkProperties).firstOrNull() ?: DEFAULT_GATEWAY_IP
+    }
 
+    private fun buildCandidateHosts(linkProperties: LinkProperties?): List<String> {
+        val candidates = LinkedHashSet<String>()
+        if (hostIpOverride.isNotBlank()) {
+            candidates.add(hostIpOverride)
+        }
         if (linkProperties != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val dhcpServer = linkProperties.dhcpServerAddress?.hostAddress
-                if (!dhcpServer.isNullOrBlank()) return dhcpServer
+                if (!dhcpServer.isNullOrBlank()) candidates.add(dhcpServer)
             }
-            val routeGateway = linkProperties.routes
+            linkProperties.routes
                 .mapNotNull { it.gateway }
                 .filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
-                ?.hostAddress
-            if (!routeGateway.isNullOrBlank()) return routeGateway
+                .mapNotNull { it.hostAddress }
+                .filter { it.isNotBlank() && it != "0.0.0.0" && !it.startsWith("127.") }
+                .forEach { candidates.add(it) }
         }
-        return DEFAULT_GATEWAY_IP
+        candidates.add(DEFAULT_GATEWAY_IP)
+        return candidates.toList()
     }
 
-    private fun startWebSocketLoop(wifiNetwork: Network, gatewayIp: String) {
+    private fun startWebSocketLoop(wifiNetwork: Network, primaryHostIp: String) {
         wsLoopJob?.cancel()
         wsLoopJob = scope.launch {
             var attempt = 0
@@ -424,30 +431,51 @@ class DualNetworkConnector(
                     )
                 }
 
-                val client = buildWifiBoundClient(wifiNetwork)
-                try {
-                    client.webSocket(
-                        host = gatewayIp,
-                        port = NetworkConfig.WS_PORT,
-                        path = WS_PATH,
-                    ) {
-                        attempt = 0
-                        activeSession = this
-                        runWebSocketSession(this)
+                val linkProps = connectivityManager.getLinkProperties(wifiNetwork)
+                val hostsToTry = buildList {
+                    if (primaryHostIp.isNotBlank()) add(primaryHostIp)
+                    addAll(buildCandidateHosts(linkProps))
+                }.distinct()
+
+                var connectedOnce = false
+                var lastErrorMsg: String? = null
+
+                for (candidateHost in hostsToTry) {
+                    if (!isActive || localWifiNetwork != wifiNetwork) break
+                    _state.update { it.copy(wifiGatewayIp = candidateHost) }
+
+                    val client = buildWifiBoundClient(wifiNetwork)
+                    try {
+                        client.webSocket(
+                            host = candidateHost,
+                            port = NetworkConfig.WS_PORT,
+                            path = WS_PATH,
+                        ) {
+                            connectedOnce = true
+                            attempt = 0
+                            activeSession = this
+                            runWebSocketSession(this)
+                        }
+                    } catch (t: Throwable) {
+                        lastErrorMsg = t.message ?: "Connessione WebSocket fallita su $candidateHost"
+                    } finally {
+                        activeSession = null
+                        client.close()
                     }
-                } catch (t: Throwable) {
+
+                    if (connectedOnce) break
+                }
+
+                if (!connectedOnce) {
                     _state.update {
                         it.copy(
                             wsStatus = WsClientStatus.RECONNECTING,
                             peerName = null,
                             peerAppVersion = null,
                             lastPingRttMs = null,
-                            errorMessage = t.message ?: "WebSocket connection failed",
+                            errorMessage = lastErrorMsg ?: "WebSocket non raggiungibile",
                         )
                     }
-                } finally {
-                    activeSession = null
-                    client.close()
                 }
 
                 if (!isActive || localWifiNetwork != wifiNetwork) break

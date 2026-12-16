@@ -110,6 +110,7 @@ fun CoolwalkMapPanel(
     var searchQuery by remember { mutableStateOf("") }
     var dialogMode by remember { mutableStateOf<MapPlaceDialogMode?>(null) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
+    var mapTilesLoaded by remember { mutableStateOf(false) }
 
     val homePlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.HOME } }
     val workPlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.WORK } }
@@ -122,7 +123,11 @@ fun CoolwalkMapPanel(
     val mapView = remember(context) {
         MapLibre.getInstance(context.applicationContext)
         MapView(context).apply {
+            setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             onCreate(null)
+            addOnDidFinishLoadingMapListener {
+                mapTilesLoaded = true
+            }
             getMapAsync { map ->
                 mapRef = map
                 map.uiSettings.apply {
@@ -149,6 +154,7 @@ fun CoolwalkMapPanel(
                 }
 
                 addOnDidFailLoadingMapListener {
+                    mapTilesLoaded = false
                     map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                         enableGpsTrackingIfPermitted(context, map, style)
                     }
@@ -180,15 +186,39 @@ fun CoolwalkMapPanel(
     Surface(
         modifier = modifier.clip(CoolwalkPalette.CardShape),
         shape = CoolwalkPalette.CardShape,
-        color = CoolwalkPalette.ElevatedSurface,
+        color = CoolwalkPalette.CarbonBackground,
         border = CoolwalkPalette.GlassBorder,
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(CoolwalkPalette.CarbonBackground),
+        ) {
             // Embedded MapLibre Dark Automotive Vector Map
             AndroidView(
                 factory = { mapView },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(CoolwalkPalette.CarbonBackground),
             )
+
+            // Discreet offline / waiting badge when vector tiles have not loaded yet
+            if (!mapTilesLoaded) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.Center),
+                    shape = CoolwalkPalette.PillShape,
+                    color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                    border = CoolwalkPalette.GlassBorder,
+                ) {
+                    Text(
+                        text = "In attesa di rete / proxy",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CoolwalkPalette.TextSecondary,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+            }
 
             // Top compact glass search bar + shortcuts
             Column(

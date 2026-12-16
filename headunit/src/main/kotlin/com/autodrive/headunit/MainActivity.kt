@@ -78,10 +78,13 @@ class MainActivity : ComponentActivity() {
                     onStopWifiHost = { runtime.wifiHostManager.stop() },
                     onStartServer = { runtime.server.start() },
                     onStopServer = { runtime.server.stop() },
-                    onSelectBtPackage = { pkg -> runtime.btAudioManager.setBtMusicPackage(pkg) },
-                    onTestLaunchBtPackage = { pkg ->
-                        runtime.btAudioManager.testLaunchPackage(
+                    onSelectBtPackage = { pkg, act ->
+                        runtime.btAudioManager.setBtMusicComponent(pkg, act)
+                    },
+                    onTestLaunchBtPackage = { pkg, act ->
+                        runtime.btAudioManager.testLaunchComponent(
                             packageName = pkg,
+                            activityName = act,
                             returnToActivity = MainActivity::class.java,
                         )
                     },

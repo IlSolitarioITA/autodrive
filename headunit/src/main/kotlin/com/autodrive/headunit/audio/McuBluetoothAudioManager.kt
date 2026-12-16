@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -34,16 +35,24 @@ import java.util.concurrent.atomic.AtomicLong
 data class InstalledApp(
     val label: String,
     val packageName: String,
+    val activityName: String = "",
     val iconBitmap: Bitmap? = null,
-)
+) {
+    val componentKey: String
+        get() = if (activityName.isNotBlank()) "$packageName/$activityName" else packageName
+}
 
 data class BluetoothAudioState(
     val configuredPackage: String = "",
+    val configuredActivity: String = "",
     val a2dpConnected: Boolean = false,
     val hfpConnected: Boolean = false,
     val lastUnlockTimestampMs: Long? = null,
     val statusMessage: String = "Idle",
-)
+) {
+    val configuredComponentKey: String
+        get() = if (configuredActivity.isNotBlank()) "$configuredPackage/$configuredActivity" else configuredPackage
+}
 
 class McuBluetoothAudioManager(
     private val context: Context,
@@ -69,7 +78,12 @@ class McuBluetoothAudioManager(
     init {
         scope.launch {
             preferences.settings.collect { settings ->
-                _state.update { it.copy(configuredPackage = settings.btMusicPackage) }
+                _state.update {
+                    it.copy(
+                        configuredPackage = settings.btMusicPackage,
+                        configuredActivity = settings.btMusicActivity,
+                    )
+                }
             }
         }
     }
@@ -195,13 +209,16 @@ class McuBluetoothAudioManager(
         headsetProxy = null
     }
 
-    fun setBtMusicPackage(packageName: String) {
+    fun setBtMusicComponent(packageName: String, activityName: String = "") {
+        val cleanPkg = packageName.trim()
+        val cleanAct = activityName.trim()
         scope.launch {
-            preferences.saveBtMusicPackage(packageName)
+            preferences.saveBtMusicComponent(cleanPkg, cleanAct)
             _state.update {
                 it.copy(
-                    configuredPackage = packageName.trim(),
-                    statusMessage = "BT Music app saved: ${packageName.trim()}",
+                    configuredPackage = cleanPkg,
+                    configuredActivity = cleanAct,
+                    statusMessage = "BT Music salvata: ${if (cleanAct.isNotBlank()) "$cleanPkg/$cleanAct" else cleanPkg}",
                 )
             }
         }
@@ -209,9 +226,9 @@ class McuBluetoothAudioManager(
 
     suspend fun loadInstalledApps(): List<InstalledApp> = withContext(Dispatchers.IO) {
         val pm = appContext.packageManager
-        val byPackage = LinkedHashMap<String, InstalledApp>()
+        val byComponent = LinkedHashMap<String, InstalledApp>()
 
-        // 1. All launcher activities
+        // List EVERY launchable Activity (ACTION_MAIN + CATEGORY_LAUNCHER) WITHOUT deduplicating by packageName.
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
@@ -220,46 +237,42 @@ class McuBluetoothAudioManager(
             pm.queryIntentActivities(mainIntent, 0)
         }
         for (info in activities) {
-            val pkg = info.activityInfo?.packageName ?: continue
+            val activityInfo = info.activityInfo ?: continue
+            val pkg = activityInfo.packageName ?: continue
+            val actName = activityInfo.name ?: continue
             if (pkg == appContext.packageName) continue
-            val label = runCatching { info.loadLabel(pm)?.toString() }.getOrNull().orEmpty().ifBlank { pkg }
+            val label = runCatching { info.loadLabel(pm)?.toString() }.getOrNull().orEmpty().ifBlank { actName }
             val icon = runCatching { drawableToBitmap(info.loadIcon(pm)) }.getOrNull()
-            byPackage[pkg] = InstalledApp(label = label, packageName = pkg, iconBitmap = icon)
+            val entry = InstalledApp(
+                label = label,
+                packageName = pkg,
+                activityName = actName,
+                iconBitmap = icon,
+            )
+            byComponent[entry.componentKey] = entry
         }
 
-        // 2. ALL installed packages including system apps (no system-app filter)
-        val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getInstalledApplications(0)
-        }
-        for (appInfo in installedApps) {
-            val pkg = appInfo.packageName ?: continue
-            if (pkg == appContext.packageName || byPackage.containsKey(pkg)) continue
-            val label = runCatching { pm.getApplicationLabel(appInfo)?.toString() }.getOrNull().orEmpty().ifBlank { pkg }
-            val icon = runCatching { drawableToBitmap(pm.getApplicationIcon(appInfo)) }.getOrNull()
-            byPackage[pkg] = InstalledApp(label = label, packageName = pkg, iconBitmap = icon)
-        }
-
-        byPackage.values.sortedWith(
+        byComponent.values.sortedWith(
             compareByDescending<InstalledApp> { isPriorityMcuBtApp(it) }
                 .thenBy { it.label.lowercase() }
-                .thenBy { it.packageName.lowercase() },
+                .thenBy { it.packageName.lowercase() }
+                .thenBy { it.activityName.lowercase() },
         )
     }
 
-    fun testLaunchPackage(
+    fun testLaunchComponent(
         packageName: String,
+        activityName: String = "",
         returnToActivity: Class<*>? = returnActivityClass,
     ) {
         val pkg = packageName.trim()
+        val act = activityName.trim()
         if (pkg.isBlank()) {
             _state.update { it.copy(statusMessage = "Inserisci un package name valido per il test") }
             return
         }
         scope.launch {
-            launchPackageAndReturn(pkg, returnToActivity)
+            launchComponentAndReturn(pkg, act, returnToActivity)
         }
     }
 
@@ -268,8 +281,9 @@ class McuBluetoothAudioManager(
         force: Boolean = false,
     ) {
         val pkg = _state.value.configuredPackage
+        val act = _state.value.configuredActivity
         if (pkg.isBlank()) {
-            _state.update { it.copy(statusMessage = "No BT Music package configured") }
+            _state.update { it.copy(statusMessage = "Nessuna app Musica Bluetooth configurata") }
             return
         }
 
@@ -279,15 +293,24 @@ class McuBluetoothAudioManager(
         lastUnlockAttemptMs.set(now)
 
         scope.launch {
-            launchPackageAndReturn(pkg, returnToActivity)
+            launchComponentAndReturn(pkg, act, returnToActivity)
         }
     }
 
-    private suspend fun launchPackageAndReturn(
+    private suspend fun launchComponentAndReturn(
         pkg: String,
+        activityName: String,
         returnToActivity: Class<*>?,
     ) {
-        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(pkg)
+        val launchIntent = if (activityName.isNotBlank()) {
+            Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName(pkg, activityName)
+            }
+        } else {
+            appContext.packageManager.getLaunchIntentForPackage(pkg)
+        }
+
         if (launchIntent == null) {
             _state.update {
                 it.copy(statusMessage = "Impossibile avviare $pkg (nessuna Activity di lancio trovata)")
@@ -295,12 +318,13 @@ class McuBluetoothAudioManager(
             return
         }
 
+        val targetDesc = if (activityName.isNotBlank()) "$pkg/$activityName" else pkg
         withContext(Dispatchers.Main) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             runCatching { appContext.startActivity(launchIntent) }
                 .onFailure { err ->
                     _state.update {
-                        it.copy(statusMessage = "Avvio fallito per $pkg: ${err.message}")
+                        it.copy(statusMessage = "Avvio fallito per $targetDesc: ${err.message}")
                     }
                 }
         }
@@ -323,13 +347,13 @@ class McuBluetoothAudioManager(
         _state.update {
             it.copy(
                 lastUnlockTimestampMs = System.currentTimeMillis(),
-                statusMessage = "MCU audio sbloccato tramite $pkg",
+                statusMessage = "MCU audio sbloccato tramite $targetDesc",
             )
         }
     }
 
     private fun isPriorityMcuBtApp(app: InstalledApp): Boolean {
-        val haystack = "${app.label} ${app.packageName}".lowercase()
+        val haystack = "${app.label} ${app.packageName} ${app.activityName}".lowercase()
         return PRIORITY_BT_KEYWORDS.any { keyword -> haystack.contains(keyword) }
     }
 
