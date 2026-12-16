@@ -15,7 +15,7 @@ class VoiceCommandParserTest {
         val next = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("cambia canzone"))
         assertEquals(MediaAction.NEXT, next.command.action)
 
-        val next2 = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("ehi auto prossima"))
+        val next2 = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("ehi jarvis prossima"))
         assertEquals(MediaAction.NEXT, next2.command.action)
 
         val prev = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("precedente"))
@@ -39,7 +39,7 @@ class VoiceCommandParserTest {
 
     @Test
     fun parsesNavigationCommands() {
-        val home = assertIs<VoiceIntent.NavigateFavorite>(VoiceCommandParser.parse("Ok Auto portami a casa"))
+        val home = assertIs<VoiceIntent.NavigateFavorite>(VoiceCommandParser.parse("Ehi Giarvis portami a casa"))
         assertEquals(PlaceCategory.HOME, home.category)
 
         val work = assertIs<VoiceIntent.NavigateFavorite>(VoiceCommandParser.parse("vai al lavoro"))
@@ -59,7 +59,12 @@ class VoiceCommandParserTest {
 
     @Test
     fun detectsWakeWords() {
-        assertTrue(VoiceCommandParser.containsWakeWord("Ehi Auto"))
-        assertTrue(VoiceCommandParser.containsWakeWord("ok auto vai a casa"))
+        assertTrue(VoiceCommandParser.containsWakeWord("Ehi Jarvis"))
+        assertTrue(VoiceCommandParser.containsWakeWord("hey jarvis vai a casa"))
+        assertTrue(VoiceCommandParser.containsWakeWord("ei jarvis pausa"))
+        assertTrue(VoiceCommandParser.containsWakeWord("ehi giarvis"))
+        assertTrue(VoiceCommandParser.containsWakeWord("hey giarvis"))
+        assertTrue(VoiceCommandParser.containsWakeWord("jarvis avanti"))
+        assertTrue(VoiceCommandParser.containsWakeWord("giarvis"))
     }
 }

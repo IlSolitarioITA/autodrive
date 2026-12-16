@@ -34,11 +34,14 @@ sealed interface VoiceIntent {
 object VoiceCommandParser {
 
     private val wakeWords = listOf(
-        "ehi auto",
-        "hey auto",
-        "ok auto",
-        "okay auto",
-        "ei auto",
+        "ehi giarvis",
+        "hey giarvis",
+        "ei giarvis",
+        "ehi jarvis",
+        "hey jarvis",
+        "ei jarvis",
+        "giarvis",
+        "jarvis",
     )
 
     fun containsWakeWord(transcript: String): Boolean {

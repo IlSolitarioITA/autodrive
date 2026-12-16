@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -47,6 +49,7 @@ class HeadunitCoreService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                runtime.btSppServer.stop()
                 runtime.wifiHostManager.stop()
                 runtime.server.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -110,6 +113,7 @@ class HeadunitCoreService : Service() {
                 )
                 runtime.btAudioManager.startMonitoring(MainActivity::class.java)
                 runtime.server.start()
+                runtime.btSppServer.start()
                 if (runtime.wifiHostManager.hasRequiredPermissions() &&
                     runtime.wifiHostManager.state.value.status == WifiHostStatus.STOPPED
                 ) {
@@ -121,6 +125,7 @@ class HeadunitCoreService : Service() {
     }
 
     override fun onDestroy() {
+        runtime.btSppServer.stop()
         runtime.wifiHostManager.stop()
         runtime.server.stop()
         serviceScope.cancel()
@@ -142,6 +147,21 @@ class HeadunitCoreService : Service() {
                     updateNotification(wifi, server)
                     if (server.status != ServerStatus.CONNECTED) {
                         needsPlayUnlockAfterDisconnect.set(true)
+                    }
+                }
+        }
+
+        serviceScope.launch {
+            runtime.server.connectionState
+                .map { it.peerIp }
+                .distinctUntilChanged()
+                .collect { peerIp ->
+                    val hostIp = runtime.wifiHostManager.state.value.hostAddress
+                    if (!peerIp.isNullOrBlank() &&
+                        peerIp != hostIp &&
+                        peerIp != WifiHostState.DEFAULT_P2P_HOST_IP
+                    ) {
+                        runtime.tabletProxyManager.onPhoneIpDetected(peerIp)
                     }
                 }
         }

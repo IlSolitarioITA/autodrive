@@ -3,6 +3,7 @@ package com.autodrive.phone.network
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import com.autodrive.protocol.NetworkConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,21 +69,21 @@ class LocalInternetProxyServer(
     fun start() {
         if (acceptJob?.isActive == true) return
 
-        val bindAddr = resolveLocalWifiBindAddress()
-        val bindHost = bindAddr?.hostAddress ?: "0.0.0.0"
+        val localWifiAddr = resolveLocalWifiBindAddress()
+        val displayHost = localWifiAddr?.hostAddress ?: "0.0.0.0"
 
         acceptJob = scope.launch {
             var server: ServerSocket? = null
             try {
                 server = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(bindAddr ?: InetAddress.getByName("0.0.0.0"), port), 64)
+                    bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 64)
                 }
                 serverSocket = server
 
                 _state.value = ProxyServerState(
                     running = true,
-                    bindAddress = bindHost,
+                    bindAddress = displayHost,
                     port = port,
                     activeConnections = 0,
                     totalConnections = totalCount.get(),
@@ -332,8 +333,21 @@ class LocalInternetProxyServer(
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolveCellularNetwork(): Network? {
+        cellularNetworkProvider()?.let { return it }
+        return runCatching {
+            connectivityManager.allNetworks.firstOrNull { network ->
+                val caps = connectivityManager.getNetworkCapabilities(network)
+                caps != null &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        }.getOrNull()
+    }
+
     private fun openCellularSocket(host: String, port: Int): Socket? {
-        val cellular = cellularNetworkProvider() ?: return null
+        val cellular = resolveCellularNetwork() ?: return null
         return runCatching {
             val addresses = cellular.getAllByName(host)
             val targetAddress = addresses.firstOrNull { it is Inet4Address } ?: addresses.first()

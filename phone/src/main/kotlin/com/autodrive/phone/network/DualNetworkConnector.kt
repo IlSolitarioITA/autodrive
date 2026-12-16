@@ -562,6 +562,7 @@ class DualNetworkConnector(
                 deviceName = deviceName,
                 appVersion = appVersion,
                 role = DeviceRole.PHONE,
+                localIp = resolveLocalWifiIp(localWifiNetwork),
             ),
         )
 
@@ -653,6 +654,18 @@ class DualNetworkConnector(
                 }
             }
         }
+    }
+
+    private fun resolveLocalWifiIp(wifiNetwork: Network?): String? {
+        if (wifiNetwork == null) return null
+        return runCatching {
+            val linkProps = connectivityManager.getLinkProperties(wifiNetwork) ?: return null
+            linkProps.linkAddresses
+                .map { it.address }
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .firstOrNull { !it.startsWith("127.") && it != "0.0.0.0" }
+        }.getOrNull()
     }
 
     private fun computeBackoffMs(attempt: Int): Long {

@@ -3,16 +3,24 @@ package com.autodrive.headunit.ui
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,12 +33,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -49,17 +57,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.media.HeadunitMediaUiState
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
 
 @Composable
 fun CoolwalkMediaPlayerCard(
@@ -257,37 +275,92 @@ private fun CompactMediaContent(
     onToggleFavorite: () -> Unit,
     onUnlockMcuAudio: () -> Unit,
 ) {
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(20.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+            .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        IconButton(
+            onClick = onToggleExpand,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .size(36.dp),
         ) {
-            ArtworkBox(
-                mediaState = mediaState,
-                accent = accent,
-                modifier = Modifier
-                    .size(88.dp)
-                    .scale(artworkScale),
+            Icon(
+                imageVector = CoolwalkIcons.Fullscreen,
+                contentDescription = "Espandi Player",
+                tint = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(20.dp),
             )
-            Column(modifier = Modifier.weight(1f)) {
+        }
+
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Centered large album artwork with soft luminous color aura extracted from cover.
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .sizeIn(minWidth = 112.dp, minHeight = 112.dp, maxWidth = 220.dp, maxHeight = 220.dp)
+                        .aspectRatio(1f)
+                        .drawBehind {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        accent.copy(alpha = 0.42f),
+                                        accent.copy(alpha = 0.14f),
+                                        Color.Transparent,
+                                    ),
+                                    center = center,
+                                    radius = size.maxDimension * 0.72f,
+                                ),
+                                radius = size.maxDimension * 0.72f,
+                            )
+                        }
+                        .padding(8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ArtworkBox(
+                        mediaState = mediaState,
+                        accent = accent,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .scale(artworkScale),
+                    )
+                }
+            }
+
+            // Centered track title, artist and album metadata.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = mediaState.title.ifBlank { "Nessun brano in riproduzione" },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
+                    textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = mediaState.artist.ifBlank { "Collega il telefono e avvia la musica" },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.78f),
+                    color = Color.White.copy(alpha = 0.82f),
+                    textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -295,49 +368,44 @@ private fun CompactMediaContent(
                     Text(
                         text = mediaState.album,
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.56f),
+                        color = Color.White.copy(alpha = 0.58f),
+                        textAlign = TextAlign.Center,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            IconButton(onClick = onToggleExpand) {
-                Icon(
-                    imageVector = CoolwalkIcons.Fullscreen,
-                    contentDescription = "Expand Player",
-                    tint = Color.White.copy(alpha = 0.85f),
-                )
-            }
+
+            ProgressSection(
+                sliderValue = sliderValue,
+                isPlaying = mediaState.isPlaying,
+                displayedPositionMs = displayedPositionMs,
+                durationMs = durationMs,
+                accent = accent,
+                onScrubChange = onScrubChange,
+                onScrubFinished = onScrubFinished,
+            )
+
+            TransportRow(
+                isPlaying = mediaState.isPlaying,
+                isFavorite = mediaState.isFavorite,
+                accent = accent,
+                onToggleFavorite = onToggleFavorite,
+                onPrev = onPrev,
+                onPlayPause = onPlayPause,
+                onNext = onNext,
+                onUnlockMcuAudio = onUnlockMcuAudio,
+            )
+
+            VolumeControlBar(
+                volume = mediaState.volume,
+                maxVolume = mediaState.maxVolume,
+                accent = accent,
+                onVolumeDown = onVolumeDown,
+                onVolumeUp = onVolumeUp,
+                onSetVolume = onSetVolume,
+            )
         }
-
-        ProgressSection(
-            sliderValue = sliderValue,
-            displayedPositionMs = displayedPositionMs,
-            durationMs = durationMs,
-            accent = accent,
-            onScrubChange = onScrubChange,
-            onScrubFinished = onScrubFinished,
-        )
-
-        TransportRow(
-            isPlaying = mediaState.isPlaying,
-            isFavorite = mediaState.isFavorite,
-            accent = accent,
-            onToggleFavorite = onToggleFavorite,
-            onPrev = onPrev,
-            onPlayPause = onPlayPause,
-            onNext = onNext,
-            onUnlockMcuAudio = onUnlockMcuAudio,
-        )
-
-        VolumeControlBar(
-            volume = mediaState.volume,
-            maxVolume = mediaState.maxVolume,
-            accent = accent,
-            onVolumeDown = onVolumeDown,
-            onVolumeUp = onVolumeUp,
-            onSetVolume = onSetVolume,
-        )
     }
 }
 
@@ -426,6 +494,7 @@ private fun ExpandedMediaContent(
 
             ProgressSection(
                 sliderValue = sliderValue,
+                isPlaying = mediaState.isPlaying,
                 displayedPositionMs = displayedPositionMs,
                 durationMs = durationMs,
                 accent = accent,
@@ -500,6 +569,7 @@ private fun ArtworkBox(
 @Composable
 private fun ProgressSection(
     sliderValue: Float,
+    isPlaying: Boolean,
     displayedPositionMs: Long,
     durationMs: Long,
     accent: Color,
@@ -507,17 +577,16 @@ private fun ProgressSection(
     onScrubFinished: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Slider(
-            value = sliderValue,
-            onValueChange = onScrubChange,
-            onValueChangeFinished = onScrubFinished,
+        WaveformSeekBar(
+            progress = sliderValue,
+            isPlaying = isPlaying,
             enabled = durationMs > 0L,
-            colors = SliderDefaults.colors(
-                thumbColor = accent,
-                activeTrackColor = accent,
-                inactiveTrackColor = Color.White.copy(alpha = 0.20f),
-            ),
-            modifier = Modifier.fillMaxWidth(),
+            accentColor = accent,
+            onScrubChange = onScrubChange,
+            onScrubFinished = onScrubFinished,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp),
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -534,6 +603,144 @@ private fun ProgressSection(
                 color = Color.White.copy(alpha = 0.72f),
             )
         }
+    }
+}
+
+@Composable
+private fun WaveformSeekBar(
+    progress: Float,
+    isPlaying: Boolean,
+    enabled: Boolean,
+    accentColor: Color,
+    onScrubChange: (Float) -> Unit,
+    onScrubFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val clampedProgress = progress.coerceIn(0f, 1f)
+    val amplitudeFactor by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0f,
+        animationSpec = tween(durationMillis = 420),
+        label = "waveformAmplitude",
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "waveformSeek")
+    val primaryPhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_150, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "primaryPhase",
+    )
+    val rhythmModPhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_850, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "rhythmModPhase",
+    )
+
+    Canvas(
+        modifier = modifier
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectTapGestures { offset ->
+                    val width = size.width.toFloat().coerceAtLeast(1f)
+                    val fraction = (offset.x / width).coerceIn(0f, 1f)
+                    onScrubChange(fraction)
+                    onScrubFinished()
+                }
+            }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        onScrubChange((offset.x / width).coerceIn(0f, 1f))
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        onScrubChange((change.position.x / width).coerceIn(0f, 1f))
+                    },
+                    onDragEnd = { onScrubFinished() },
+                    onDragCancel = { onScrubFinished() },
+                )
+            },
+    ) {
+        val thumbRadius = 7.dp.toPx()
+        val trackStart = thumbRadius
+        val trackEnd = (size.width - thumbRadius).coerceAtLeast(trackStart)
+        val trackWidth = (trackEnd - trackStart).coerceAtLeast(1f)
+        val centerY = size.height / 2f
+        val activeX = trackStart + trackWidth * clampedProgress
+
+        // Inactive (remaining) thin semi-transparent track
+        drawLine(
+            color = Color.White.copy(alpha = 0.22f),
+            start = Offset(activeX, centerY),
+            end = Offset(trackEnd, centerY),
+            strokeWidth = 3.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+
+        // Active (played) multi-harmonic dynamic sine wave
+        val activeLength = (activeX - trackStart).coerceAtLeast(0f)
+        if (activeLength > 1f) {
+            val maxAmp = (size.height * 0.34f) * amplitudeFactor
+            val rhythmPulse = 0.72f + 0.28f * sin(rhythmModPhase).toFloat()
+            val effectiveAmp = maxAmp * rhythmPulse
+            val stepPx = 3f
+            val path = Path()
+
+            var x = 0f
+            var first = true
+            while (x <= activeLength) {
+                val edgeTaper = (
+                    (x / 18f).coerceIn(0f, 1f) *
+                        ((activeLength - x) / 18f).coerceIn(0f, 1f)
+                    )
+                val h1 = sin(x * 0.095f - primaryPhase).toFloat()
+                val h2 = sin(x * 0.19f + primaryPhase * 1.45f).toFloat()
+                val h3 = sin(x * 0.048f - rhythmModPhase * 2.0f).toFloat()
+                val combined = 0.58f * h1 + 0.28f * h2 + 0.14f * h3
+                val y = centerY + combined * effectiveAmp * edgeTaper
+
+                if (first) {
+                    path.moveTo(trackStart + x, y)
+                    first = false
+                } else {
+                    path.lineTo(trackStart + x, y)
+                }
+                x += stepPx
+            }
+            path.lineTo(activeX, centerY)
+
+            drawPath(
+                path = path,
+                color = accentColor,
+                style = Stroke(
+                    width = 3.4.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                ),
+            )
+        }
+
+        // Glowing thumb at current playback position
+        drawCircle(
+            color = accentColor.copy(alpha = 0.28f),
+            radius = thumbRadius * 1.55f,
+            center = Offset(activeX, centerY),
+        )
+        drawCircle(
+            color = accentColor,
+            radius = thumbRadius,
+            center = Offset(activeX, centerY),
+        )
     }
 }
 
@@ -634,19 +841,18 @@ private fun VolumeControlBar(
 ) {
     val safeMax = maxVolume.coerceAtLeast(1)
     var isDragging by remember { mutableStateOf(false) }
-    var sliderPos by remember(safeMax) { mutableFloatStateOf(volume.coerceIn(0, safeMax).toFloat()) }
+    var dragValue by remember(safeMax) { mutableFloatStateOf(volume.coerceIn(0, safeMax).toFloat()) }
     var lastAppliedStep by remember(safeMax) { mutableStateOf(volume.coerceIn(0, safeMax)) }
 
-    LaunchedEffect(volume, isDragging) {
-        if (!isDragging) {
-            val clamped = volume.coerceIn(0, safeMax)
-            sliderPos = clamped.toFloat()
-            lastAppliedStep = clamped
-        }
+    // Only sync external volume updates when the user is NOT actively dragging the slider.
+    val effectiveSliderValue = if (isDragging) {
+        dragValue
+    } else {
+        volume.coerceIn(0, safeMax).toFloat()
     }
 
     val displayedVolume = if (isDragging) {
-        kotlin.math.round(sliderPos).toInt().coerceIn(0, safeMax)
+        kotlin.math.round(dragValue).toInt().coerceIn(0, safeMax)
     } else {
         volume.coerceIn(0, safeMax)
     }
@@ -669,10 +875,10 @@ private fun VolumeControlBar(
             )
         }
         Slider(
-            value = sliderPos,
+            value = effectiveSliderValue,
             onValueChange = { raw ->
                 isDragging = true
-                sliderPos = raw
+                dragValue = raw
                 val step = kotlin.math.round(raw).toInt().coerceIn(0, safeMax)
                 if (step != lastAppliedStep) {
                     lastAppliedStep = step
@@ -680,11 +886,9 @@ private fun VolumeControlBar(
                 }
             },
             onValueChangeFinished = {
-                val finalStep = kotlin.math.round(sliderPos).toInt().coerceIn(0, safeMax)
-                if (finalStep != lastAppliedStep) {
-                    lastAppliedStep = finalStep
-                    onSetVolume(finalStep)
-                }
+                val finalStep = kotlin.math.round(dragValue).toInt().coerceIn(0, safeMax)
+                lastAppliedStep = finalStep
+                onSetVolume(finalStep)
                 isDragging = false
             },
             valueRange = 0f..safeMax.toFloat(),

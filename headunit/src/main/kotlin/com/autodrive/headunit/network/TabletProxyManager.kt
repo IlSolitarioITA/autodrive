@@ -15,26 +15,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import org.maplibre.android.module.http.HttpRequestUtil
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 data class TabletProxyState(
-    val proxyHost: String = DEFAULT_PROXY_HOST,
+    val proxyHost: String = "",
     val proxyPort: Int = NetworkConfig.PROXY_PORT,
     val hasWriteSecureSettings: Boolean = false,
     val currentGlobalProxy: String = "",
     val internetViaPhoneActive: Boolean = false,
     val checkingReachability: Boolean = false,
-    val statusMessage: String = "Pronto per configurare il proxy",
+    val statusMessage: String = "In attesa dell'IP del telefono connesso...",
 ) {
     val proxyEndpoint: String
-        get() = "$proxyHost:$proxyPort"
-
-    companion object {
-        const val DEFAULT_PROXY_HOST: String = "192.168.49.1"
-    }
+        get() = if (proxyHost.isNotBlank()) "$proxyHost:$proxyPort" else "—:$proxyPort"
 }
 
 class TabletProxyManager(context: Context) {
@@ -56,8 +55,37 @@ class TabletProxyManager(context: Context) {
     }
 
     fun updateProxyHost(host: String) {
-        val cleaned = host.trim().ifBlank { TabletProxyState.DEFAULT_PROXY_HOST }
+        val cleaned = host.trim()
         _state.update { it.copy(proxyHost = cleaned) }
+        if (cleaned.isNotBlank()) {
+            configureMapLibreProxy(cleaned)
+        }
+    }
+
+    fun onPhoneIpDetected(phoneIp: String) {
+        val cleaned = phoneIp.trim()
+        if (cleaned.isBlank()) return
+        _state.update {
+            it.copy(
+                proxyHost = cleaned,
+                statusMessage = "IP telefono rilevato: $cleaned:${NetworkConfig.PROXY_PORT}",
+            )
+        }
+        configureMapLibreProxy(cleaned)
+        checkInternetReachability(cleaned)
+    }
+
+    fun configureMapLibreProxy(host: String) {
+        val cleaned = host.trim()
+        if (cleaned.isBlank()) return
+        runCatching {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(cleaned, NetworkConfig.PROXY_PORT)))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build()
+            HttpRequestUtil.setOkHttpClient(client)
+        }
     }
 
     /**
@@ -65,7 +93,14 @@ class TabletProxyManager(context: Context) {
      * Returns true if applied automatically, or false if the user needs the guided Wi-Fi Settings fallback.
      */
     fun applyGlobalProxyOrGuide(host: String = _state.value.proxyHost): Boolean {
-        val targetHost = host.trim().ifBlank { TabletProxyState.DEFAULT_PROXY_HOST }
+        val targetHost = host.trim()
+        if (targetHost.isBlank()) {
+            _state.update {
+                it.copy(statusMessage = "IP del telefono non ancora disponibile. Connetti prima il telefono.")
+            }
+            return false
+        }
+        configureMapLibreProxy(targetHost)
         val endpoint = "$targetHost:${NetworkConfig.PROXY_PORT}"
         val hasPerm = hasWriteSecureSettings()
 
@@ -136,7 +171,18 @@ class TabletProxyManager(context: Context) {
     }
 
     fun checkInternetReachability(host: String = _state.value.proxyHost) {
-        val targetHost = host.trim().ifBlank { TabletProxyState.DEFAULT_PROXY_HOST }
+        val targetHost = host.trim()
+        if (targetHost.isBlank()) {
+            _state.update {
+                it.copy(
+                    checkingReachability = false,
+                    internetViaPhoneActive = false,
+                    statusMessage = "In attesa dell'IP del telefono connesso...",
+                )
+            }
+            return
+        }
+        configureMapLibreProxy(targetHost)
         _state.update {
             it.copy(
                 proxyHost = targetHost,
@@ -193,7 +239,7 @@ class TabletProxyManager(context: Context) {
     }
 
     private fun readCurrentSystemState(
-        host: String = TabletProxyState.DEFAULT_PROXY_HOST,
+        host: String = "",
     ): TabletProxyState {
         val globalProxy = runCatching {
             Settings.Global.getString(appContext.contentResolver, Settings.Global.HTTP_PROXY)

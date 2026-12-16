@@ -247,6 +247,13 @@ private fun WifiHostCard(
                 }
             }
 
+            state.statusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             state.errorMessage?.let { err ->
                 Text(
                     text = err,

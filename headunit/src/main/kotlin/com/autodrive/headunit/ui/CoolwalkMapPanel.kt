@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -100,6 +101,8 @@ fun CoolwalkMapPanel(
     navState: NavigationUiState,
     places: List<SavedPlace>,
     expanded: Boolean,
+    proxyActive: Boolean = false,
+    proxyHost: String = "",
     onNavigateQuery: (String) -> Unit,
     onSearchPoi: (String) -> Unit,
     onNavigatePlace: (SavedPlace) -> Unit,
@@ -183,6 +186,13 @@ fun CoolwalkMapPanel(
         }
     }
 
+    LaunchedEffect(proxyHost, proxyActive) {
+        val map = mapRef
+        if (map != null && proxyHost.isNotBlank() && !mapTilesLoaded) {
+            applyMapStyle(map, isNightMode)
+        }
+    }
+
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -222,8 +232,8 @@ fun CoolwalkMapPanel(
                     .background(CoolwalkPalette.CarbonBackground),
             )
 
-            // Discreet offline / waiting badge when vector tiles have not loaded yet
-            if (!mapTilesLoaded) {
+            // Discreet offline / waiting badge when vector tiles have not loaded yet and proxy is not active
+            if (!mapTilesLoaded && !proxyActive) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.Center),

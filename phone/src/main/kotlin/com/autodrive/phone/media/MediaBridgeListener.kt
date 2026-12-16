@@ -29,8 +29,10 @@ import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.NotificationActionType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,10 +70,18 @@ class MediaBridgeListener :
     private val cachedReplies = ConcurrentHashMap<String, CachedNotificationReply>()
 
     @Volatile
-    private var lastTrackKey: String = ""
+    private var lastTitle: String = ""
+
+    @Volatile
+    private var lastArtworkHash: Long = 0L
+
+    @Volatile
+    private var lastSentArtworkHash: Long = 0L
 
     @Volatile
     private var cachedArtworkBase64: String? = null
+
+    private var artworkRecheckJob: Job? = null
 
     @Volatile
     private var localFavoriteOverride: Boolean? = null
@@ -157,6 +167,11 @@ class MediaBridgeListener :
         if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val isCall = notification.category == Notification.CATEGORY_CALL
+        val isMediaNotif = notification.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true ||
+            (activeController != null && pkg == activeController?.packageName && sbn.isOngoing)
+        if (isMediaNotif) {
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        }
         if (sbn.isOngoing && !isCall) return
 
         val isAllowedApp = pkg in allowedPackages ||
@@ -427,25 +442,33 @@ class MediaBridgeListener :
             val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
             val positionMs = computeCurrentPositionMs(playback, durationMs)
 
-            val trackKey = "$title|$artist|$album"
-            val trackChanged = trackKey != lastTrackKey
+            val titleChanged = title != lastTitle
+            val bitmap = extractArtworkBitmap(controller, metadata)
+            val currentArtHash = bitmap?.let { computeArtworkHash(it) } ?: 0L
 
             val artworkToSend: String? = when {
-                trackChanged -> {
-                    lastTrackKey = trackKey
-                    val bitmap = extractArtworkBitmap(controller, metadata)
-                    val encoded = bitmap?.let { encodeArtworkBase64(it) }
-                    cachedArtworkBase64 = encoded
-                    encoded
+                titleChanged -> {
+                    lastTitle = title
+                    scheduleArtworkRechecks()
+                    if (bitmap != null && currentArtHash != 0L && currentArtHash != lastArtworkHash) {
+                        val encoded = encodeArtworkBase64(bitmap)
+                        lastArtworkHash = currentArtHash
+                        lastSentArtworkHash = currentArtHash
+                        cachedArtworkBase64 = encoded
+                        encoded
+                    } else {
+                        // New cover not ready yet (or still showing previous track's bitmap): clear immediately.
+                        cachedArtworkBase64 = null
+                        lastSentArtworkHash = 0L
+                        ""
+                    }
                 }
 
-                cachedArtworkBase64 == null && trackKey.isNotBlank() -> {
-                    // Some players publish album art slightly after initial metadata/notification.
-                    val bitmap = extractArtworkBitmap(controller, metadata)
-                    val encoded = bitmap?.let { encodeArtworkBase64(it) }
-                    if (encoded != null) {
-                        cachedArtworkBase64 = encoded
-                    }
+                bitmap != null && currentArtHash != 0L && currentArtHash != lastSentArtworkHash -> {
+                    val encoded = encodeArtworkBase64(bitmap)
+                    lastArtworkHash = currentArtHash
+                    lastSentArtworkHash = currentArtHash
+                    cachedArtworkBase64 = encoded
                     encoded
                 }
 
@@ -472,6 +495,36 @@ class MediaBridgeListener :
 
             runtime.connector.send(stateMessage)
         }
+    }
+
+    private fun scheduleArtworkRechecks() {
+        artworkRecheckJob?.cancel()
+        artworkRecheckJob = scope.launch {
+            delay(400L)
+            pushCurrentMediaState(forceIncludeArtwork = false)
+            delay(600L)
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        }
+    }
+
+    private fun computeArtworkHash(bitmap: Bitmap): Long {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return 0L
+        return runCatching {
+            val w = bitmap.width
+            val h = bitmap.height
+            var hash = 1125899906842597L
+            hash = 31L * hash + w
+            hash = 31L * hash + h
+            val grid = 16
+            for (gy in 0 until grid) {
+                val y = ((gy * h) / grid).coerceIn(0, h - 1)
+                for (gx in 0 until grid) {
+                    val x = ((gx * w) / grid).coerceIn(0, w - 1)
+                    hash = 31L * hash + bitmap.getPixel(x, y)
+                }
+            }
+            if (hash == 0L) 1L else hash
+        }.getOrDefault(0L)
     }
 
     private fun extractArtworkBitmap(

@@ -38,7 +38,9 @@ class CompanionForegroundService : Service() {
                 if (state.serviceRunning) {
                     updateNotification(state)
                 }
-                if (state.wifiStatus == com.autodrive.phone.network.WifiLinkStatus.CONNECTED) {
+                if (state.wifiStatus == com.autodrive.phone.network.WifiLinkStatus.CONNECTED ||
+                    state.wsStatus == WsClientStatus.CONNECTED
+                ) {
                     runtime.proxyServer.start()
                 } else {
                     runtime.proxyServer.stop()

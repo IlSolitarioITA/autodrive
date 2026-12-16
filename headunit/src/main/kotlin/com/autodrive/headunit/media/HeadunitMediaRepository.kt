@@ -147,7 +147,8 @@ class HeadunitMediaRepository(
                 nextBitmap = decoded
                 nextPalette = ArtworkPaletteExtractor.extract(decoded)
             }
-        } else if (trackChanged) {
+        } else if (artworkBase64 != null || trackChanged) {
+            // Explicit empty string "" or track change clears stale previous artwork immediately.
             nextBitmap = null
             nextPalette = AdaptivePalette()
         }
@@ -191,17 +192,39 @@ class HeadunitMediaRepository(
     fun setVolume(level: Int) {
         val maxVol = readLocalMaxVolume()
         val clamped = level.coerceIn(0, maxVol)
-        val current = readLocalVolume()
-        if (clamped != current) {
+        val before = readLocalVolume()
+        if (clamped != before) {
             runCatching {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+                audioManager.setStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    clamped,
+                    AudioManager.FLAG_SHOW_UI,
+                )
+            }
+            // Fallback for car headunit MCUs that ignore direct setStreamVolume calls:
+            // step the volume using adjustStreamVolume with FLAG_SHOW_UI.
+            val afterSet = readLocalVolume()
+            if (afterSet != clamped) {
+                val diff = clamped - afterSet
+                val direction = if (diff > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                val steps = kotlin.math.abs(diff).coerceAtMost(maxVol)
+                repeat(steps) {
+                    runCatching {
+                        audioManager.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            direction,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
+                }
             }
         }
+        val finalVol = readLocalVolume().takeIf { it == clamped } ?: clamped
         _mediaState.update { state ->
-            if (state.volume == clamped && state.maxVolume == maxVol) {
+            if (state.volume == finalVol && state.maxVolume == maxVol) {
                 state
             } else {
-                state.copy(volume = clamped, maxVolume = maxVol)
+                state.copy(volume = finalVol, maxVolume = maxVol)
             }
         }
     }

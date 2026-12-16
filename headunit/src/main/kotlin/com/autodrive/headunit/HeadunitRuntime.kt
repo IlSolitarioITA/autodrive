@@ -8,6 +8,7 @@ import com.autodrive.headunit.media.HeadunitMediaRepository
 import com.autodrive.headunit.navigation.FavoritesRepository
 import com.autodrive.headunit.navigation.GoogleMapsLauncher
 import com.autodrive.headunit.network.AutoDriveServer
+import com.autodrive.headunit.network.BluetoothSppCredentialServer
 import com.autodrive.headunit.network.LocalWifiHostManager
 import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.headunit.network.TabletProxyManager
@@ -27,6 +28,7 @@ class HeadunitRuntime private constructor(context: Context) {
 
     val preferences = HeadunitPreferences(appContext)
     val wifiHostManager = LocalWifiHostManager(appContext, preferences)
+    val btSppServer = BluetoothSppCredentialServer(appContext) { wifiHostManager.state.value }
     val server = AutoDriveServer(appVersion = resolveAppVersionTag(appContext))
     val btAudioManager = McuBluetoothAudioManager(appContext, preferences)
     val mediaRepository = HeadunitMediaRepository(appContext, server)

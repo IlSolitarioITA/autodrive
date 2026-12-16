@@ -126,6 +126,7 @@ fun CoolwalkDashboardScreen(
     val btState by btAudioStateFlow.collectAsState()
     val mediaState by mediaStateFlow.collectAsState()
     val notificationState by notificationStateFlow.collectAsState()
+    val proxyState by proxyStateFlow.collectAsState()
     val navState by navStateFlow.collectAsState()
     val places by placesFlow.collectAsState()
     val otaState by otaStateFlow.collectAsState()
@@ -198,6 +199,8 @@ fun CoolwalkDashboardScreen(
                                         navState = navState,
                                         places = places,
                                         expanded = false,
+                                        proxyActive = proxyState.internetViaPhoneActive,
+                                        proxyHost = proxyState.proxyHost,
                                         onNavigateQuery = onNavigateQuery,
                                         onSearchPoi = onSearchPoi,
                                         onNavigatePlace = onNavigatePlace,
@@ -244,6 +247,8 @@ fun CoolwalkDashboardScreen(
                                     navState = navState,
                                     places = places,
                                     expanded = true,
+                                    proxyActive = proxyState.internetViaPhoneActive,
+                                    proxyHost = proxyState.proxyHost,
                                     onNavigateQuery = onNavigateQuery,
                                     onSearchPoi = onSearchPoi,
                                     onNavigatePlace = onNavigatePlace,
@@ -646,9 +651,9 @@ private fun CoolwalkVoiceReadyCard(
                 OutlinedButton(onClick = { onToggleWakeWord(!voiceState.wakeWordEnabled) }) {
                     Text(
                         if (voiceState.wakeWordEnabled) {
-                            "Wake-word \"Ehi Auto\": ATTIVA"
+                            "Wake-word \"Ehi Jarvis\": ATTIVA"
                         } else {
-                            "Wake-word \"Ehi Auto\": DISATTIVA"
+                            "Wake-word \"Ehi Jarvis\": DISATTIVA"
                         },
                     )
                 }

@@ -103,6 +103,7 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.13.0@aar")
     implementation(libs.zxing.core)
     implementation(libs.maplibre.android)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)

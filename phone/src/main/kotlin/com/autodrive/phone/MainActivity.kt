@@ -15,9 +15,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.lifecycle.lifecycleScope
 import com.autodrive.phone.media.MediaBridgeListener
+import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.phone.ui.PhoneAutomotiveColorScheme
 import com.autodrive.phone.ui.PhonePhase1Screen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -38,18 +40,36 @@ class MainActivity : ComponentActivity() {
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
 
-        // Automatically start CompanionForegroundService on app launch if Wi-Fi credentials are saved.
-        lifecycleScope.launch {
+        // Automatically fetch fresh credentials via Bluetooth SPP (fallback to saved QR credentials)
+        // and start CompanionForegroundService on app launch.
+        lifecycleScope.launch(Dispatchers.IO) {
             if (!runtime.connector.state.value.serviceRunning) {
-                val saved = runtime.preferences.settings.first()
-                if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
+                val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
+                if (sppCreds != null) {
+                    runtime.preferences.saveWifiConfig(
+                        ssid = sppCreds.ssid,
+                        passphrase = sppCreds.pass,
+                        hostIpOverride = sppCreds.ip,
+                        useExistingWifi = false,
+                    )
                     CompanionForegroundService.start(
                         context = this@MainActivity,
-                        ssid = saved.wifiSsid,
-                        passphrase = saved.wifiPassphrase,
-                        hostOverride = saved.hostIpOverride,
-                        useExistingWifi = saved.useExistingWifi,
+                        ssid = sppCreds.ssid,
+                        passphrase = sppCreds.pass,
+                        hostOverride = sppCreds.ip,
+                        useExistingWifi = false,
                     )
+                } else {
+                    val saved = runtime.preferences.settings.first()
+                    if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
+                        CompanionForegroundService.start(
+                            context = this@MainActivity,
+                            ssid = saved.wifiSsid,
+                            passphrase = saved.wifiPassphrase,
+                            hostOverride = saved.hostIpOverride,
+                            useExistingWifi = saved.useExistingWifi,
+                        )
+                    }
                 }
             }
         }

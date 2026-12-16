@@ -46,6 +46,7 @@ data class ConnectionState(
     val port: Int = NetworkConfig.WS_PORT,
     val peerName: String? = null,
     val peerAppVersion: String? = null,
+    val peerIp: String? = null,
     val lastHeartbeatReceivedMs: Long? = null,
     val lastPingRttMs: Long? = null,
     val lastError: String? = null,
@@ -155,10 +156,14 @@ class AutoDriveServer(
         }
 
         val lastActivityMs = AtomicLong(System.currentTimeMillis())
+        val socketPeerIp = normalizePeerIp(
+            runCatching { session.call.request.local.remoteAddress }.getOrNull(),
+        )
 
         _connectionState.update {
             it.copy(
                 status = ServerStatus.CONNECTED,
+                peerIp = socketPeerIp ?: it.peerIp,
                 lastError = null,
             )
         }
@@ -183,11 +188,14 @@ class AutoDriveServer(
                 val message = ProtocolJson.decodeOrNull(frame.readText()) ?: continue
                 when (message) {
                     is AutoMessage.Handshake -> {
+                        val handshakeIp = normalizePeerIp(message.localIp)
+                        val resolvedPeerIp = socketPeerIp ?: handshakeIp
                         _connectionState.update {
                             it.copy(
                                 status = ServerStatus.CONNECTED,
                                 peerName = message.deviceName,
                                 peerAppVersion = message.appVersion,
+                                peerIp = resolvedPeerIp ?: it.peerIp,
                                 lastError = null,
                             )
                         }
@@ -228,6 +236,7 @@ class AutoDriveServer(
                             status = nextStatus,
                             peerName = null,
                             peerAppVersion = null,
+                            peerIp = null,
                             lastPingRttMs = null,
                         )
                     }
@@ -261,6 +270,21 @@ class AutoDriveServer(
                 break
             }
         }
+    }
+
+    private fun normalizePeerIp(raw: String?): String? {
+        val cleaned = raw
+            ?.trim()
+            ?.removePrefix("/")
+            ?.removePrefix("::ffff:")
+            ?.substringBefore('%')
+            ?.trim()
+            .orEmpty()
+        if (cleaned.isBlank()) return null
+        if (cleaned == "127.0.0.1" || cleaned == "0.0.0.0" || cleaned == "::1" || cleaned == "localhost") {
+            return null
+        }
+        return cleaned
     }
 
     companion object {

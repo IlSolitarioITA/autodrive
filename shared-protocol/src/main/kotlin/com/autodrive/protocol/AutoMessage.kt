@@ -62,6 +62,7 @@ sealed interface AutoMessage {
         val deviceName: String,
         val appVersion: String,
         val role: DeviceRole,
+        val localIp: String? = null,
     ) : AutoMessage
 
     @Serializable

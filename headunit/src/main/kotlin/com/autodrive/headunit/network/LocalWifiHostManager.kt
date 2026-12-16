@@ -18,7 +18,9 @@ import com.autodrive.headunit.data.HeadunitPreferences
 import com.autodrive.headunit.data.WifiHostMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +43,7 @@ data class WifiHostState(
     val ssid: String? = null,
     val passphrase: String? = null,
     val hostAddress: String = DEFAULT_P2P_HOST_IP,
+    val statusMessage: String? = null,
     val errorMessage: String? = null,
 ) {
     companion object {
@@ -65,6 +68,8 @@ class LocalWifiHostManager(
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var p2pReceiverRegistered: Boolean = false
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var p2pRetryJob: Job? = null
+    private var startSequenceJob: Job? = null
 
     private val _state = MutableStateFlow(WifiHostState(mode = getPreferredHostMode()))
     val state: StateFlow<WifiHostState> = _state.asStateFlow()
@@ -101,6 +106,7 @@ class LocalWifiHostManager(
     }
 
     fun start(mode: WifiHostMode = getPreferredHostMode()) {
+        val hadActiveHost = hotspotReservation != null || p2pChannel != null
         stop()
         savePreferredHostMode(mode)
         scope.launch { preferences.saveHostMode(mode) }
@@ -110,33 +116,60 @@ class LocalWifiHostManager(
                 it.copy(
                     status = WifiHostStatus.ERROR,
                     mode = mode,
+                    statusMessage = null,
                     errorMessage = "Missing Wi-Fi / Location permission required to start local host.",
                 )
             }
             return
         }
 
+        val initialMessage = if (mode == WifiHostMode.WIFI_DIRECT) {
+            "Avvio Wi-Fi Direct..."
+        } else {
+            "Avvio Hotspot locale..."
+        }
+
         _state.update {
             it.copy(
                 status = WifiHostStatus.STARTING,
                 mode = mode,
+                statusMessage = initialMessage,
                 errorMessage = null,
             )
         }
 
-        when (mode) {
-            WifiHostMode.WIFI_DIRECT -> startWifiDirectGroup()
-            WifiHostMode.LOCAL_ONLY_HOTSPOT -> startLocalOnlyHotspot()
+        startSequenceJob = scope.launch {
+            if (hadActiveHost) {
+                delay(MODE_SWITCH_SETTLE_MS)
+            }
+            mainHandler.post {
+                if (_state.value.status != WifiHostStatus.STARTING || _state.value.mode != mode) {
+                    return@post
+                }
+                when (mode) {
+                    WifiHostMode.WIFI_DIRECT -> startWifiDirectGroup()
+                    WifiHostMode.LOCAL_ONLY_HOTSPOT -> startLocalOnlyHotspot()
+                }
+            }
         }
     }
 
     fun stop() {
+        p2pRetryJob?.cancel()
+        p2pRetryJob = null
+        startSequenceJob?.cancel()
+        startSequenceJob = null
+
         hotspotReservation?.close()
         hotspotReservation = null
 
         val manager = wifiP2pManager
         val channel = p2pChannel
         if (manager != null && channel != null) {
+            try {
+                manager.cancelConnect(channel, null)
+            } catch (_: SecurityException) {
+            }
             try {
                 manager.removeGroup(channel, null)
             } catch (_: SecurityException) {
@@ -148,6 +181,7 @@ class LocalWifiHostManager(
         _state.update {
             it.copy(
                 status = WifiHostStatus.STOPPED,
+                statusMessage = null,
                 errorMessage = null,
             )
         }
@@ -199,16 +233,42 @@ class LocalWifiHostManager(
         p2pChannel = channel
         registerP2pReceiver()
 
-        manager.removeGroup(
+        cleanupAndCreateP2pGroup(manager, channel, attempt = 1)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun cleanupAndCreateP2pGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        attempt: Int,
+    ) {
+        if (p2pChannel !== channel || _state.value.mode != WifiHostMode.WIFI_DIRECT) return
+
+        val proceedToRemoveGroup = {
+            manager.removeGroup(
+                channel,
+                object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        createP2pGroupInternal(manager, channel, attempt)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        // No existing group or busy — proceed with creating a new group.
+                        createP2pGroupInternal(manager, channel, attempt)
+                    }
+                },
+            )
+        }
+
+        manager.cancelConnect(
             channel,
             object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    createP2pGroupInternal(manager, channel)
+                    proceedToRemoveGroup()
                 }
 
                 override fun onFailure(reason: Int) {
-                    // No existing group or busy — proceed with creating a new group.
-                    createP2pGroupInternal(manager, channel)
+                    proceedToRemoveGroup()
                 }
             },
         )
@@ -218,22 +278,51 @@ class LocalWifiHostManager(
     private fun createP2pGroupInternal(
         manager: WifiP2pManager,
         channel: WifiP2pManager.Channel,
+        attempt: Int,
     ) {
+        if (p2pChannel !== channel || _state.value.mode != WifiHostMode.WIFI_DIRECT) return
+
         manager.createGroup(
             channel,
             object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    p2pRetryJob?.cancel()
+                    p2pRetryJob = null
                     requestP2pGroupInfo()
                     // Some OEM tablets populate WifiP2pGroup asynchronously after onSuccess.
                     mainHandler.postDelayed({ requestP2pGroupInfo() }, 700L)
                 }
 
                 override fun onFailure(reason: Int) {
-                    _state.update {
-                        it.copy(
-                            status = WifiHostStatus.ERROR,
-                            errorMessage = "Wi-Fi Direct createGroup failed (code=$reason).",
-                        )
+                    val isRetryable = reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR
+                    if (isRetryable && attempt < MAX_P2P_RETRIES && p2pChannel === channel) {
+                        _state.update {
+                            it.copy(
+                                status = WifiHostStatus.STARTING,
+                                statusMessage = "Avvio Wi-Fi Direct... (tentativo ${attempt + 1}/$MAX_P2P_RETRIES)",
+                                errorMessage = null,
+                            )
+                        }
+                        p2pRetryJob?.cancel()
+                        p2pRetryJob = scope.launch {
+                            delay(P2P_RETRY_DELAY_MS)
+                            mainHandler.post {
+                                if (p2pChannel === channel &&
+                                    _state.value.mode == WifiHostMode.WIFI_DIRECT &&
+                                    _state.value.status == WifiHostStatus.STARTING
+                                ) {
+                                    cleanupAndCreateP2pGroup(manager, channel, attempt + 1)
+                                }
+                            }
+                        }
+                    } else {
+                        _state.update {
+                            it.copy(
+                                status = WifiHostStatus.ERROR,
+                                statusMessage = null,
+                                errorMessage = "Wi-Fi Direct createGroup failed (code=$reason).",
+                            )
+                        }
                     }
                 }
             },
@@ -259,6 +348,7 @@ class LocalWifiHostManager(
                     ssid = ssid,
                     passphrase = passphrase,
                     hostAddress = hostIp,
+                    statusMessage = null,
                     errorMessage = null,
                 )
             }
@@ -299,6 +389,7 @@ class LocalWifiHostManager(
                                 ssid = ssid,
                                 passphrase = passphrase,
                                 hostAddress = initialIp,
+                                statusMessage = null,
                                 errorMessage = null,
                             )
                         }
@@ -438,5 +529,8 @@ class LocalWifiHostManager(
     companion object {
         private const val PREFS_NAME: String = "headunit_network_prefs"
         private const val KEY_LAST_HOST_MODE: String = "last_wifi_host_mode"
+        private const val MAX_P2P_RETRIES: Int = 10
+        private const val P2P_RETRY_DELAY_MS: Long = 2_500L
+        private const val MODE_SWITCH_SETTLE_MS: Long = 300L
     }
 }
