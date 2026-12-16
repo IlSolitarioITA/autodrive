@@ -10,3 +10,4 @@
 .cxx
 *.jks
 *.keystore
+headunit/src/main/assets/vosk-model-small-it-0.22/

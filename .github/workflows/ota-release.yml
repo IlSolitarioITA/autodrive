@@ -58,6 +58,15 @@ jobs:
             echo "keystore_file=" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Download Vosk Italian voice model
+        shell: bash
+        run: |
+          mkdir -p headunit/src/main/assets
+          curl -fsSL "https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip" -o "${RUNNER_TEMP}/vosk-model-small-it-0.22.zip"
+          unzip -q -o "${RUNNER_TEMP}/vosk-model-small-it-0.22.zip" -d headunit/src/main/assets
+          rm -f "${RUNNER_TEMP}/vosk-model-small-it-0.22.zip"
+          test -d headunit/src/main/assets/vosk-model-small-it-0.22/am
+
       - name: Build :headunit and :phone release APKs
         env:
           KEYSTORE_FILE: ${{ steps.keystore.outputs.keystore_file }}
