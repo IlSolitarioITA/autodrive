@@ -6,6 +6,7 @@ import com.autodrive.phone.navigation.FavoritesRepository
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.LocalInternetProxyServer
 import com.autodrive.phone.ota.OtaManagerPhone
+import com.autodrive.phone.voice.PhoneRemoteMicStreamer
 
 class PhoneRuntime private constructor(context: Context) {
     private val appContext = context.applicationContext
@@ -19,6 +20,7 @@ class PhoneRuntime private constructor(context: Context) {
     )
     val favoritesRepository = FavoritesRepository(appContext, connector)
     val otaManager = OtaManagerPhone(appContext, preferences, connector)
+    val remoteMicStreamer = PhoneRemoteMicStreamer(appContext, connector)
 
     companion object {
         @Volatile

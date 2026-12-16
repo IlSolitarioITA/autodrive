@@ -171,7 +171,15 @@ class MediaBridgeListener :
             (activeController != null && pkg == activeController?.packageName && sbn.isOngoing)
         if (isMediaNotif) {
             pushCurrentMediaState(forceIncludeArtwork = false)
+            return
         }
+        val isSystemOrPersistent = pkg == "android" ||
+            pkg == "com.android.systemui" ||
+            notification.category == Notification.CATEGORY_TRANSPORT ||
+            notification.category == Notification.CATEGORY_SERVICE ||
+            notification.category == Notification.CATEGORY_PROGRESS ||
+            notification.category == Notification.CATEGORY_STATUS
+        if (isSystemOrPersistent) return
         if (sbn.isOngoing && !isCall) return
 
         val isAllowedApp = pkg in allowedPackages ||

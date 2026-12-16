@@ -29,13 +29,21 @@ class HeadunitRuntime private constructor(context: Context) {
     val preferences = HeadunitPreferences(appContext)
     val wifiHostManager = LocalWifiHostManager(appContext, preferences)
     val btSppServer = BluetoothSppCredentialServer(appContext) { wifiHostManager.state.value }
-    val server = AutoDriveServer(appVersion = resolveAppVersionTag(appContext))
+    val server = AutoDriveServer(
+        appVersion = BuildConfig.VERSION_NAME,
+        appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+    )
     val btAudioManager = McuBluetoothAudioManager(appContext, preferences)
     val mediaRepository = HeadunitMediaRepository(appContext, server)
     val notificationRepository = HeadunitNotificationRepository(server)
     val tabletProxyManager = TabletProxyManager(appContext)
     val favoritesRepository = FavoritesRepository(appContext, server)
-    val mapsLauncher = GoogleMapsLauncher(appContext, server, favoritesRepository)
+    val mapsLauncher = GoogleMapsLauncher(
+        context = appContext,
+        server = server,
+        favoritesRepository = favoritesRepository,
+        proxyHostProvider = { tabletProxyManager.state.value.proxyHost },
+    )
     val otaManager = OtaManagerHeadunit(appContext, server)
     val voiceAssistant = LocalVoiceAssistant(
         context = appContext,
@@ -43,6 +51,7 @@ class HeadunitRuntime private constructor(context: Context) {
         mediaRepository = mediaRepository,
         favoritesRepository = favoritesRepository,
         mapsLauncher = mapsLauncher,
+        server = server,
     )
 
     private var started = false

@@ -2,36 +2,99 @@ package com.autodrive.headunit.navigation
 
 import android.content.Context
 import android.content.Intent
+import android.location.Location
 import android.net.Uri
 import android.provider.Settings
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NavAction
+import com.autodrive.protocol.NetworkConfig
 import com.autodrive.protocol.SavedPlace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.min
+
+data class SearchResultPlace(
+    val name: String,
+    val subtitle: String,
+    val lat: Double,
+    val lon: Double,
+)
+
+data class RouteStep(
+    val instruction: String,
+    val roadName: String,
+    val maneuverType: String,
+    val maneuverModifier: String?,
+    val distanceMeters: Double,
+    val durationSeconds: Double,
+    val maneuverLat: Double,
+    val maneuverLon: Double,
+)
+
+data class ActiveRoute(
+    val destinationLabel: String,
+    val destinationLat: Double,
+    val destinationLon: Double,
+    val geometry: List<Pair<Double, Double>>, // (lat, lon)
+    val steps: List<RouteStep>,
+    val totalDistanceMeters: Double,
+    val totalDurationSeconds: Double,
+    val remainingDistanceMeters: Double,
+    val remainingDurationSeconds: Double,
+    val currentStepIndex: Int = 0,
+    val distanceToNextManeuverMeters: Double = 0.0,
+) {
+    val currentStep: RouteStep?
+        get() = steps.getOrNull(currentStepIndex) ?: steps.lastOrNull()
+}
 
 data class NavigationUiState(
     val activeDestinationLabel: String? = null,
-    val lastActionStatus: String = "Google Maps nativo pronto",
+    val lastActionStatus: String = "Navigazione MapLibre pronta",
     val overlayPermissionGranted: Boolean = false,
+    val isSearching: Boolean = false,
+    val searchQuery: String = "",
+    val searchResults: List<SearchResultPlace> = emptyList(),
+    val searchError: String? = null,
+    val isRouting: Boolean = false,
+    val activeRoute: ActiveRoute? = null,
+    val currentLat: Double? = null,
+    val currentLon: Double? = null,
 )
 
 class GoogleMapsLauncher(
     context: Context,
     private val server: AutoDriveServer,
     private val favoritesRepository: FavoritesRepository,
+    private val proxyHostProvider: () -> String = { "" },
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var returnActivityClass: Class<*>? = null
+    private var searchJob: Job? = null
+    private var routeJob: Job? = null
+    @Volatile
+    private var lastRerouteMs: Long = 0L
 
     private val _state = MutableStateFlow(
         NavigationUiState(overlayPermissionGranted = canDrawOverlays()),
@@ -69,20 +132,54 @@ class GoogleMapsLauncher(
         runCatching { appContext.startActivity(intent) }
     }
 
+    /**
+     * Secondary optional external Google Maps launcher (kept only for the discreet "Esterno" button).
+     */
     fun openMapsHome(preferSplitScreen: Boolean = true) {
-        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(GOOGLE_MAPS_PACKAGE)
-            ?: Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0")).setPackage(GOOGLE_MAPS_PACKAGE)
-        launchMapsIntent(launchIntent, preferSplitScreen, status = "Google Maps aperto")
+        val active = _state.value.activeRoute
+        val launchIntent = if (active != null) {
+            Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("google.navigation:q=${active.destinationLat},${active.destinationLon}&mode=d"),
+            ).setPackage(GOOGLE_MAPS_PACKAGE)
+        } else {
+            appContext.packageManager.getLaunchIntentForPackage(GOOGLE_MAPS_PACKAGE)
+                ?: Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0")).setPackage(GOOGLE_MAPS_PACKAGE)
+        }
+        launchExternalMapsIntent(launchIntent, preferSplitScreen, status = "Google Maps esterno aperto")
+    }
+
+    fun updateGpsLocation(lat: Double, lon: Double) {
+        _state.update { it.copy(currentLat = lat, currentLon = lon) }
+        val route = _state.value.activeRoute ?: return
+        evaluateRouteProgress(route, lat, lon)
+    }
+
+    fun clearSearchResults() {
+        searchJob?.cancel()
+        _state.update {
+            it.copy(
+                isSearching = false,
+                searchResults = emptyList(),
+                searchError = null,
+            )
+        }
     }
 
     fun navigateToPlace(place: SavedPlace, preferSplitScreen: Boolean = true) {
-        startNavigation(
-            query = place.address?.takeIf { it.isNotBlank() } ?: place.label,
-            lat = place.lat,
-            lon = place.lon,
-            label = place.label,
-            preferSplitScreen = preferSplitScreen,
-        )
+        if (place.lat != null && place.lon != null) {
+            selectSearchResult(
+                SearchResultPlace(
+                    name = place.label,
+                    subtitle = place.address.orEmpty(),
+                    lat = place.lat!!,
+                    lon = place.lon!!,
+                ),
+            )
+        } else {
+            val query = place.address?.takeIf { it.isNotBlank() } ?: place.label
+            searchAddressOrPoi(query)
+        }
     }
 
     fun startNavigation(
@@ -93,38 +190,21 @@ class GoogleMapsLauncher(
         preferSplitScreen: Boolean = true,
     ) {
         val cleanQuery = query?.trim()?.takeIf { it.isNotEmpty() }
-        val uri = when {
-            lat != null && lon != null -> {
-                Uri.parse("google.navigation:q=$lat,$lon&mode=d")
-            }
-
-            cleanQuery != null -> {
-                Uri.parse("google.navigation:q=${Uri.encode(cleanQuery)}&mode=d")
-            }
-
-            else -> {
-                Uri.parse("geo:0,0")
-            }
+        if (lat != null && lon != null) {
+            val displayLabel = label?.trim()?.takeIf { it.isNotEmpty() }
+                ?: cleanQuery
+                ?: "$lat, $lon"
+            selectSearchResult(
+                SearchResultPlace(
+                    name = displayLabel,
+                    subtitle = cleanQuery.orEmpty(),
+                    lat = lat,
+                    lon = lon,
+                ),
+            )
+        } else if (cleanQuery != null) {
+            searchAddressOrPoi(cleanQuery)
         }
-
-        val displayLabel = label?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cleanQuery
-            ?: if (lat != null && lon != null) "$lat, $lon" else "Google Maps"
-
-        favoritesRepository.recordRecent(
-            label = displayLabel,
-            address = cleanQuery,
-            lat = lat,
-            lon = lon,
-        )
-
-        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(GOOGLE_MAPS_PACKAGE)
-        _state.update { it.copy(activeDestinationLabel = displayLabel) }
-        launchMapsIntent(
-            intent = intent,
-            preferSplitScreen = preferSplitScreen,
-            status = "Navigazione avviata verso $displayLabel",
-        )
     }
 
     fun searchPoi(
@@ -133,34 +213,369 @@ class GoogleMapsLauncher(
     ) {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return
+        searchAddressOrPoi(cleanQuery)
+    }
 
-        val uri = Uri.parse("geo:0,0?q=${Uri.encode(cleanQuery)}")
-        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(GOOGLE_MAPS_PACKAGE)
-        _state.update { it.copy(activeDestinationLabel = cleanQuery) }
-        launchMapsIntent(
-            intent = intent,
-            preferSplitScreen = preferSplitScreen,
-            status = "Ricerca POI: $cleanQuery",
+    fun searchAddressOrPoi(query: String) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return
+
+        searchJob?.cancel()
+        _state.update {
+            it.copy(
+                isSearching = true,
+                searchQuery = cleanQuery,
+                searchResults = emptyList(),
+                searchError = null,
+                lastActionStatus = "Ricerca '$cleanQuery'...",
+            )
+        }
+
+        searchJob = scope.launch {
+            val results = queryPhoton(cleanQuery)
+            if (results.isEmpty()) {
+                _state.update {
+                    it.copy(
+                        isSearching = false,
+                        searchResults = emptyList(),
+                        searchError = "Nessun risultato trovato per \"$cleanQuery\"",
+                        lastActionStatus = "Nessun risultato per $cleanQuery",
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        isSearching = false,
+                        searchResults = results,
+                        searchError = null,
+                        lastActionStatus = "${results.size} risultati trovati per $cleanQuery",
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectSearchResult(place: SearchResultPlace) {
+        searchJob?.cancel()
+        favoritesRepository.recordRecent(
+            label = place.name,
+            address = place.subtitle.ifBlank { place.name },
+            lat = place.lat,
+            lon = place.lon,
         )
+        _state.update {
+            it.copy(
+                isSearching = false,
+                searchResults = emptyList(),
+                searchError = null,
+                activeDestinationLabel = place.name,
+                isRouting = true,
+                lastActionStatus = "Calcolo percorso verso ${place.name}...",
+            )
+        }
+        calculateRouteTo(place.name, place.lat, place.lon)
     }
 
     fun stopNavigationAndReturn() {
+        searchJob?.cancel()
+        routeJob?.cancel()
         QuickReturnOverlayService.hide(appContext)
         _state.update {
             it.copy(
                 activeDestinationLabel = null,
-                lastActionStatus = "Ritornato ad AutoDrive",
+                activeRoute = null,
+                isRouting = false,
+                isSearching = false,
+                searchResults = emptyList(),
+                searchError = null,
+                lastActionStatus = "Navigazione terminata",
             )
         }
-        val targetClass = returnActivityClass ?: return
-        val returnIntent = Intent(appContext, targetClass).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+    }
+
+    private fun calculateRouteTo(destLabel: String, destLat: Double, destLon: Double) {
+        routeJob?.cancel()
+        routeJob = scope.launch {
+            val startLat = _state.value.currentLat ?: DEFAULT_START_LAT
+            val startLon = _state.value.currentLon ?: DEFAULT_START_LON
+            val route = queryOsrmRoute(
+                startLat = startLat,
+                startLon = startLon,
+                destLat = destLat,
+                destLon = destLon,
+                destLabel = destLabel,
+            )
+            if (route != null) {
+                _state.update {
+                    it.copy(
+                        isRouting = false,
+                        activeRoute = route,
+                        activeDestinationLabel = destLabel,
+                        searchError = null,
+                        lastActionStatus = "In navigazione verso $destLabel",
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        isRouting = false,
+                        searchError = "Impossibile calcolare il percorso verso $destLabel (verifica connessione/proxy)",
+                        lastActionStatus = "Errore calcolo percorso",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun evaluateRouteProgress(route: ActiveRoute, lat: Double, lon: Double) {
+        val distToDest = haversineMeters(lat, lon, route.destinationLat, route.destinationLon)
+        if (distToDest <= ARRIVAL_THRESHOLD_METERS) {
+            stopNavigationAndReturn()
+            _state.update { it.copy(lastActionStatus = "Arrivato a ${route.destinationLabel}") }
+            return
+        }
+
+        // Check off-route distance (> 50m triggers automatic reroute with 8s cooldown).
+        val offRouteMeters = minDistanceToPolylineMeters(lat, lon, route.geometry)
+        val now = System.currentTimeMillis()
+        if (offRouteMeters > OFF_ROUTE_THRESHOLD_METERS &&
+            !_state.value.isRouting &&
+            now - lastRerouteMs > REROUTE_COOLDOWN_MS
+        ) {
+            lastRerouteMs = now
+            _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo percorso...") }
+            calculateRouteTo(route.destinationLabel, route.destinationLat, route.destinationLon)
+            return
+        }
+
+        // Advance current maneuver step and update remaining distance/duration.
+        var stepIdx = route.currentStepIndex.coerceIn(0, (route.steps.size - 1).coerceAtLeast(0))
+        while (stepIdx < route.steps.size - 1) {
+            val step = route.steps[stepIdx]
+            val distToManeuver = haversineMeters(lat, lon, step.maneuverLat, step.maneuverLon)
+            if (distToManeuver < STEP_ADVANCE_THRESHOLD_METERS) {
+                stepIdx++
+            } else {
+                break
+            }
+        }
+
+        val nextStep = route.steps.getOrNull(stepIdx)
+        val distToNext = if (nextStep != null) {
+            haversineMeters(lat, lon, nextStep.maneuverLat, nextStep.maneuverLon)
+        } else {
+            distToDest
+        }
+
+        val remainingFromFollowingSteps = if (stepIdx + 1 < route.steps.size) {
+            route.steps.subList(stepIdx + 1, route.steps.size).sumOf { it.distanceMeters }
+        } else {
+            0.0
+        }
+        val remainingDist = (distToNext + remainingFromFollowingSteps).coerceAtLeast(distToDest)
+        val remainingDur = if (route.totalDistanceMeters > 1.0) {
+            route.totalDurationSeconds * (remainingDist / route.totalDistanceMeters).coerceIn(0.0, 1.5)
+        } else {
+            route.totalDurationSeconds
+        }
+
+        _state.update { current ->
+            val currentRoute = current.activeRoute ?: return@update current
+            current.copy(
+                activeRoute = currentRoute.copy(
+                    currentStepIndex = stepIdx,
+                    distanceToNextManeuverMeters = distToNext,
+                    remainingDistanceMeters = remainingDist,
+                    remainingDurationSeconds = remainingDur,
+                ),
             )
         }
-        runCatching { appContext.startActivity(returnIntent) }
+    }
+
+    private fun buildHttpClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+        val proxyHost = proxyHostProvider().trim()
+        if (proxyHost.isNotBlank()) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, NetworkConfig.PROXY_PORT)))
+        }
+        return builder.build()
+    }
+
+    private suspend fun queryPhoton(query: String): List<SearchResultPlace> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val lat = _state.value.currentLat
+            val lon = _state.value.currentLon
+            val bias = if (lat != null && lon != null) "&lat=$lat&lon=$lon" else ""
+            val url = "https://photon.komoot.io/api/?q=$encoded&limit=5&lang=it$bias"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "AutoDriveHeadunit/1.0")
+                .build()
+            buildHttpClient().newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                val body = resp.body?.string().orEmpty()
+                val root = JSONObject(body)
+                val features = root.optJSONArray("features") ?: return@runCatching emptyList()
+                val results = mutableListOf<SearchResultPlace>()
+                for (i in 0 until features.length()) {
+                    val feat = features.optJSONObject(i) ?: continue
+                    val geom = feat.optJSONObject("geometry") ?: continue
+                    val coords = geom.optJSONArray("coordinates") ?: continue
+                    if (coords.length() < 2) continue
+                    val resLon = coords.optDouble(0, Double.NaN)
+                    val resLat = coords.optDouble(1, Double.NaN)
+                    if (resLat.isNaN() || resLon.isNaN()) continue
+
+                    val props = feat.optJSONObject("properties") ?: JSONObject()
+                    val name = props.optString("name").trim()
+                    val street = props.optString("street").trim()
+                    val house = props.optString("housenumber").trim()
+                    val city = props.optString("city").trim()
+                        .ifBlank { props.optString("town").trim() }
+                        .ifBlank { props.optString("village").trim() }
+                    val state = props.optString("state").trim()
+
+                    val streetFull = listOf(street, house).filter { it.isNotBlank() }.joinToString(" ")
+                    val title = name.ifBlank { streetFull }.ifBlank { city }.ifBlank { query }
+                    val subtitleParts = listOf(streetFull, city, state)
+                        .filter { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+                        .distinct()
+                    val subtitle = subtitleParts.joinToString(", ")
+
+                    results.add(
+                        SearchResultPlace(
+                            name = title,
+                            subtitle = subtitle,
+                            lat = resLat,
+                            lon = resLon,
+                        ),
+                    )
+                }
+                results
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun queryOsrmRoute(
+        startLat: Double,
+        startLon: Double,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+    ): ActiveRoute? = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "https://router.project-osrm.org/route/v1/driving/" +
+                "$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "AutoDriveHeadunit/1.0")
+                .build()
+            buildHttpClient().newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty()
+                val root = JSONObject(body)
+                val routes = root.optJSONArray("routes") ?: return@runCatching null
+                if (routes.length() == 0) return@runCatching null
+                val routeObj = routes.getJSONObject(0)
+
+                val totalDistance = routeObj.optDouble("distance", 0.0)
+                val totalDuration = routeObj.optDouble("duration", 0.0)
+
+                val geomCoords = routeObj.optJSONObject("geometry")?.optJSONArray("coordinates")
+                val geometry = mutableListOf<Pair<Double, Double>>()
+                if (geomCoords != null) {
+                    for (i in 0 until geomCoords.length()) {
+                        val pt = geomCoords.optJSONArray(i) ?: continue
+                        if (pt.length() >= 2) {
+                            geometry.add(pt.getDouble(1) to pt.getDouble(0))
+                        }
+                    }
+                }
+
+                val steps = mutableListOf<RouteStep>()
+                val legs = routeObj.optJSONArray("legs")
+                if (legs != null && legs.length() > 0) {
+                    val stepsArr = legs.getJSONObject(0).optJSONArray("steps")
+                    if (stepsArr != null) {
+                        for (i in 0 until stepsArr.length()) {
+                            val stepObj = stepsArr.optJSONObject(i) ?: continue
+                            val maneuver = stepObj.optJSONObject("maneuver") ?: JSONObject()
+                            val mType = maneuver.optString("type", "continue")
+                            val mMod = maneuver.optString("modifier", "").takeIf { it.isNotBlank() }
+                            val mLoc = maneuver.optJSONArray("location")
+                            val mLon = mLoc?.optDouble(0, destLon) ?: destLon
+                            val mLat = mLoc?.optDouble(1, destLat) ?: destLat
+                            val roadName = stepObj.optString("name", "").trim()
+                            val stepDist = stepObj.optDouble("distance", 0.0)
+                            val stepDur = stepObj.optDouble("duration", 0.0)
+
+                            steps.add(
+                                RouteStep(
+                                    instruction = formatItalianInstruction(mType, mMod, roadName),
+                                    roadName = roadName.ifBlank { destLabel },
+                                    maneuverType = mType,
+                                    maneuverModifier = mMod,
+                                    distanceMeters = stepDist,
+                                    durationSeconds = stepDur,
+                                    maneuverLat = mLat,
+                                    maneuverLon = mLon,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                // Skip the trivial "depart" step if a real next turn exists right away.
+                val initialIndex = if (steps.size > 1 && steps[0].maneuverType == "depart") 1 else 0
+                val initialDistToManeuver = steps.getOrNull(0)?.distanceMeters ?: totalDistance
+
+                ActiveRoute(
+                    destinationLabel = destLabel,
+                    destinationLat = destLat,
+                    destinationLon = destLon,
+                    geometry = geometry,
+                    steps = steps,
+                    totalDistanceMeters = totalDistance,
+                    totalDurationSeconds = totalDuration,
+                    remainingDistanceMeters = totalDistance,
+                    remainingDurationSeconds = totalDuration,
+                    currentStepIndex = initialIndex,
+                    distanceToNextManeuverMeters = initialDistToManeuver,
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun formatItalianInstruction(type: String, modifier: String?, roadName: String): String {
+        val dir = when (modifier) {
+            "left" -> "a sinistra"
+            "sharp left" -> "decisamente a sinistra"
+            "slight left" -> "leggermente a sinistra"
+            "right" -> "a destra"
+            "sharp right" -> "decisamente a destra"
+            "slight right" -> "leggermente a destra"
+            "uturn" -> "inversione a U"
+            "straight" -> "dritto"
+            else -> ""
+        }
+        val base = when (type) {
+            "depart" -> "Parti"
+            "arrive" -> "Arrivo a destinazione"
+            "roundabout", "rotary" -> "Alla rotonda prendi l'uscita"
+            "merge" -> "Immettiti"
+            "on ramp", "off ramp" -> "Prendi lo svincolo"
+            "fork" -> if (dir.isNotBlank()) "Mantieni la $dir" else "Segui il bivio"
+            "turn", "end of road", "new name", "continue" -> when {
+                modifier == "uturn" -> "Fai inversione a U"
+                dir.isNotBlank() && modifier != "straight" -> "Svolta $dir"
+                else -> "Prosegui dritto"
+            }
+            else -> if (dir.isNotBlank()) "Svolta $dir" else "Prosegui"
+        }
+        return if (roadName.isNotBlank() && type != "arrive") "$base su $roadName" else base
     }
 
     private fun handleIncomingNavCommand(command: AutoMessage.NavCommand) {
@@ -171,7 +586,6 @@ class GoogleMapsLauncher(
                     lat = command.lat,
                     lon = command.lon,
                     label = command.label,
-                    preferSplitScreen = true,
                 )
             }
 
@@ -179,7 +593,7 @@ class GoogleMapsLauncher(
                 val query = command.query?.takeIf { it.isNotBlank() }
                     ?: command.label?.takeIf { it.isNotBlank() }
                     ?: return
-                searchPoi(query = query, preferSplitScreen = true)
+                searchPoi(query = query)
             }
 
             NavAction.STOP_NAVIGATION -> {
@@ -188,7 +602,7 @@ class GoogleMapsLauncher(
         }
     }
 
-    private fun launchMapsIntent(
+    private fun launchExternalMapsIntent(
         intent: Intent,
         preferSplitScreen: Boolean,
         status: String,
@@ -202,7 +616,6 @@ class GoogleMapsLauncher(
             appContext.startActivity(intent)
             true
         }.getOrElse {
-            // Fallback without package restriction if Maps variant differs.
             runCatching {
                 intent.setPackage(null)
                 appContext.startActivity(intent)
@@ -225,7 +638,51 @@ class GoogleMapsLauncher(
         }
     }
 
+    private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val out = FloatArray(1)
+        Location.distanceBetween(lat1, lon1, lat2, lon2, out)
+        return out[0].toDouble()
+    }
+
+    private fun minDistanceToPolylineMeters(
+        lat: Double,
+        lon: Double,
+        polyline: List<Pair<Double, Double>>,
+    ): Double {
+        if (polyline.isEmpty()) return 0.0
+        if (polyline.size == 1) return haversineMeters(lat, lon, polyline[0].first, polyline[0].second)
+
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+        var best = Double.MAX_VALUE
+
+        for (i in 0 until polyline.size - 1) {
+            val (aLat, aLon) = polyline[i]
+            val (bLat, bLon) = polyline[i + 1]
+            val ax = (aLon - lon) * lonScale
+            val ay = (aLat - lat) * latScale
+            val bx = (bLon - lon) * lonScale
+            val by = (bLat - lat) * latScale
+
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq > 0.0) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+            val px = ax + t * dx
+            val py = ay + t * dy
+            val dist = hypot(px, py)
+            if (dist < best) best = dist
+        }
+        return best
+    }
+
     companion object {
         const val GOOGLE_MAPS_PACKAGE: String = "com.google.android.apps.maps"
+        private const val DEFAULT_START_LAT: Double = 45.4642
+        private const val DEFAULT_START_LON: Double = 9.1900
+        private const val OFF_ROUTE_THRESHOLD_METERS: Double = 50.0
+        private const val STEP_ADVANCE_THRESHOLD_METERS: Double = 30.0
+        private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
+        private const val REROUTE_COOLDOWN_MS: Long = 8_000L
     }
 }

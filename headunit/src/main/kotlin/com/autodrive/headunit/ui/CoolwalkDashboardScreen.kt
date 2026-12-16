@@ -44,9 +44,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.data.McuAudioUnlockMode
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.media.HeadunitMediaUiState
 import com.autodrive.headunit.navigation.NavigationUiState
+import com.autodrive.headunit.navigation.SearchResultPlace
 import com.autodrive.headunit.network.ConnectionState
 import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.headunit.network.TabletProxyState
@@ -90,12 +92,14 @@ fun CoolwalkDashboardScreen(
     onStopServer: () -> Unit,
     onSelectBtPackage: (String, String) -> Unit,
     onTestLaunchBtPackage: (String, String) -> Unit,
+    onSelectMcuUnlockMode: (McuAudioUnlockMode) -> Unit,
     onUnlockMcuAudio: () -> Unit,
     onApplyProxy: (String) -> Unit,
     onClearProxy: () -> Unit,
     onOpenWifiSettings: () -> Unit,
     onTestInternet: (String) -> Unit,
     onDismissNotification: (String) -> Unit,
+    onReadNotificationAloud: (appName: String, sender: String, text: String) -> Unit,
     onQuickReplyNotification: (String, String) -> Unit,
     onAcceptOta: () -> Unit,
     onDeclineOta: () -> Unit,
@@ -108,6 +112,10 @@ fun CoolwalkDashboardScreen(
     onNavigateQuery: (String) -> Unit,
     onSearchPoi: (String) -> Unit,
     onNavigatePlace: (SavedPlace) -> Unit,
+    onSelectSearchResult: (SearchResultPlace) -> Unit,
+    onClearSearchResults: () -> Unit,
+    onStopNavigation: () -> Unit,
+    onUpdateGpsLocation: (Double, Double) -> Unit,
     onSaveHome: (String) -> Unit,
     onSaveWork: (String) -> Unit,
     onSaveFavorite: (String, String) -> Unit,
@@ -204,6 +212,10 @@ fun CoolwalkDashboardScreen(
                                         onNavigateQuery = onNavigateQuery,
                                         onSearchPoi = onSearchPoi,
                                         onNavigatePlace = onNavigatePlace,
+                                        onSelectSearchResult = onSelectSearchResult,
+                                        onClearSearchResults = onClearSearchResults,
+                                        onStopNavigation = onStopNavigation,
+                                        onUpdateGpsLocation = onUpdateGpsLocation,
                                         onSaveHome = onSaveHome,
                                         onSaveWork = onSaveWork,
                                         onSaveFavorite = onSaveFavorite,
@@ -252,6 +264,10 @@ fun CoolwalkDashboardScreen(
                                     onNavigateQuery = onNavigateQuery,
                                     onSearchPoi = onSearchPoi,
                                     onNavigatePlace = onNavigatePlace,
+                                    onSelectSearchResult = onSelectSearchResult,
+                                    onClearSearchResults = onClearSearchResults,
+                                    onStopNavigation = onStopNavigation,
+                                    onUpdateGpsLocation = onUpdateGpsLocation,
                                     onSaveHome = onSaveHome,
                                     onSaveWork = onSaveWork,
                                     onSaveFavorite = onSaveFavorite,
@@ -326,6 +342,7 @@ fun CoolwalkDashboardScreen(
                                         onStopServer = onStopServer,
                                         onSelectBtPackage = onSelectBtPackage,
                                         onTestLaunchBtPackage = onTestLaunchBtPackage,
+                                        onSelectMcuUnlockMode = onSelectMcuUnlockMode,
                                         onUnlockMcuAudio = onUnlockMcuAudio,
                                         onApplyProxy = onApplyProxy,
                                         onClearProxy = onClearProxy,
@@ -343,6 +360,7 @@ fun CoolwalkDashboardScreen(
             CoolwalkNotificationBannerOverlay(
                 banner = notificationState.activeBanner,
                 onDismiss = onDismissNotification,
+                onReadAloud = onReadNotificationAloud,
                 onQuickReply = onQuickReplyNotification,
                 onVoiceReply = {
                     destination = CoolwalkDestination.VOICE_FULL

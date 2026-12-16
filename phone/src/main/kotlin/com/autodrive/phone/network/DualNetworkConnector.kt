@@ -131,6 +131,8 @@ class DualNetworkConnector(
 
     fun getCellularNetwork(): Network? = cellularNetwork
 
+    fun getLocalWifiIp(): String? = resolveLocalWifiIp(localWifiNetwork)
+
     fun connect(
         ssid: String,
         passphrase: String,
@@ -231,7 +233,50 @@ class DualNetworkConnector(
         wifiConnectTimeoutJob = null
         wsLoopJob?.cancel()
         wsLoopJob = null
+
+        val sessionToClose = activeSession
         activeSession = null
+        if (sessionToClose != null) {
+            scope.launch {
+                runCatching {
+                    sessionToClose.close(CloseReason(CloseReason.Codes.NORMAL, "Client disconnected"))
+                }
+            }
+        }
+
+        localWifiNetwork = null
+
+        wifiCallback?.let { cb ->
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        wifiCallback = null
+
+        cellularCallback?.let { cb ->
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        cellularCallback = null
+        cellularNetwork = null
+
+        _state.value = PhoneConnectionState(serviceRunning = false)
+    }
+
+    suspend fun disconnectCleanly() {
+        autoReconnectEnabled = false
+        reconnectSupervisorJob?.cancel()
+        reconnectSupervisorJob = null
+        wifiConnectTimeoutJob?.cancel()
+        wifiConnectTimeoutJob = null
+        wsLoopJob?.cancel()
+        wsLoopJob = null
+
+        val sessionToClose = activeSession
+        activeSession = null
+        if (sessionToClose != null) {
+            runCatching {
+                sessionToClose.close(CloseReason(CloseReason.Codes.NORMAL, "Clean disconnect"))
+            }
+        }
+
         localWifiNetwork = null
 
         wifiCallback?.let { cb ->
@@ -677,8 +722,8 @@ class DualNetworkConnector(
         const val DEFAULT_GATEWAY_IP: String = "192.168.49.1"
         const val WS_PATH: String = "/ws"
         private const val WIFI_CONNECT_TIMEOUT_MS: Long = 15_000L
-        private const val AUTO_RECONNECT_INTERVAL_MS: Long = 4_500L
-        private const val INITIAL_BACKOFF_MS: Long = 4_000L
-        private const val MAX_BACKOFF_MS: Long = 5_000L
+        private const val AUTO_RECONNECT_INTERVAL_MS: Long = 3_000L
+        private const val INITIAL_BACKOFF_MS: Long = 3_000L
+        private const val MAX_BACKOFF_MS: Long = 3_000L
     }
 }

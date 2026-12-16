@@ -112,10 +112,9 @@ class HeadunitNotificationRepository(
     companion object {
         const val AUTO_DISMISS_MS: Long = 10_000L
         private const val MAX_HISTORY: Int = 20
+        const val DEFAULT_QUICK_REPLY: String = "Sto guidando, ti scrivo appena arrivo"
         val QUICK_REPLIES: List<String> = listOf(
-            "Sto guidando",
-            "Arrivo tra poco",
-            "Ok",
+            DEFAULT_QUICK_REPLY,
         )
     }
 }

@@ -11,7 +11,10 @@ val otaVersionCode: Int = (findProperty("APP_VERSION_CODE") as? String)?.toIntOr
     ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
     ?: (findProperty("headunitVersionCode") as? String)?.toIntOrNull()
     ?: 1
-val otaVersionName: String = (findProperty("headunitVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val otaVersionName: String = (findProperty("APP_VERSION_NAME") as? String)?.takeIf { it.isNotBlank() }
+    ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: (findProperty("headunitVersionName") as? String)?.takeIf { it.isNotBlank() }
+    ?: "0.1.0"
 
 android {
     namespace = "com.autodrive.headunit"
@@ -65,6 +68,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

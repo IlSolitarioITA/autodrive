@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.data.McuAudioUnlockMode
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.network.ConnectionState
 import com.autodrive.headunit.network.ServerStatus
@@ -69,6 +71,7 @@ fun HeadunitPhase1Screen(
     onStopServer: () -> Unit,
     onSelectBtPackage: (packageName: String, activityName: String) -> Unit,
     onTestLaunchBtPackage: (packageName: String, activityName: String) -> Unit,
+    onSelectMcuUnlockMode: (McuAudioUnlockMode) -> Unit,
     onUnlockMcuAudio: () -> Unit,
     onApplyProxy: (String) -> Unit,
     onClearProxy: () -> Unit,
@@ -146,6 +149,7 @@ fun HeadunitPhase1Screen(
                 McuBluetoothCard(
                     state = btState,
                     onOpenPicker = { showAppPicker = true },
+                    onSelectUnlockMode = onSelectMcuUnlockMode,
                     onUnlockNow = onUnlockMcuAudio,
                     modifier = Modifier
                         .weight(1f)
@@ -341,6 +345,7 @@ private fun WebSocketServerCard(
 private fun McuBluetoothCard(
     state: BluetoothAudioState,
     onOpenPicker: () -> Unit,
+    onSelectUnlockMode: (McuAudioUnlockMode) -> Unit,
     onUnlockNow: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -348,20 +353,69 @@ private fun McuBluetoothCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text("MCU Bluetooth Audio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("A2DP: ${if (state.a2dpConnected) "CONNECTED" else "DISCONNECTED"}")
-            Text("HFP: ${if (state.hfpConnected) "CONNECTED" else "DISCONNECTED"}")
+            Text("A2DP: ${if (state.a2dpConnected) "CONNECTED" else "DISCONNECTED"}", style = MaterialTheme.typography.bodySmall)
+            Text("HFP: ${if (state.hfpConnected) "CONNECTED" else "DISCONNECTED"}", style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
             Text(
-                text = "BT Music App: ${state.configuredPackage.ifBlank { "Not configured" }}",
+                text = "Modalità Sblocco MCU:",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val modes = listOf(
+                    McuAudioUnlockMode.AUTO to "Auto",
+                    McuAudioUnlockMode.ALWAYS to "Sempre",
+                    McuAudioUnlockMode.DISABLED to "Disattivato",
+                )
+                for ((mode, label) in modes) {
+                    val selected = state.unlockMode == mode
+                    if (selected) {
+                        Button(
+                            onClick = { onSelectUnlockMode(mode) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { onSelectUnlockMode(mode) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = "BT Music: ${state.effectivePackage.ifBlank { "Non configurata" }}",
                 style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = state.statusMessage,
                 style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(modifier = Modifier.weight(1f))
             OutlinedButton(onClick = onOpenPicker, modifier = Modifier.fillMaxWidth()) {
@@ -369,10 +423,10 @@ private fun McuBluetoothCard(
             }
             Button(
                 onClick = onUnlockNow,
-                enabled = state.configuredPackage.isNotBlank(),
+                enabled = state.effectivePackage.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Unlock MCU Audio (600ms)")
+                Text("Unlock MCU Audio (800ms)")
             }
         }
     }

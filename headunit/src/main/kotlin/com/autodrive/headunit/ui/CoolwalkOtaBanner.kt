@@ -72,12 +72,17 @@ fun CoolwalkOtaBannerOverlay(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             val title = when (otaState.status) {
+                                HeadunitOtaStatus.READY_TO_INSTALL -> {
+                                    val ver = otaState.readyUpdate?.versionName ?: otaState.offer?.versionName ?: ""
+                                    "Nuovo aggiornamento v$ver pronto — Installa ora"
+                                }
+
                                 HeadunitOtaStatus.OFFER_AVAILABLE -> {
                                     val ver = otaState.offer?.versionName ?: ""
                                     "Aggiornamento AutoDrive disponibile (v$ver)"
                                 }
 
-                                HeadunitOtaStatus.RECEIVING -> "Trasferimento OTA dal telefono..."
+                                HeadunitOtaStatus.RECEIVING -> "Download aggiornamento dal telefono..."
                                 HeadunitOtaStatus.VERIFYING -> "Verifica integrità APK..."
                                 HeadunitOtaStatus.INSTALLING -> "Installazione aggiornamento..."
                                 HeadunitOtaStatus.INSTALLED -> "Aggiornamento completato"
@@ -100,7 +105,9 @@ fun CoolwalkOtaBannerOverlay(
                         }
 
                         when (otaState.status) {
-                            HeadunitOtaStatus.OFFER_AVAILABLE -> {
+                            HeadunitOtaStatus.OFFER_AVAILABLE,
+                            HeadunitOtaStatus.READY_TO_INSTALL,
+                            -> {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(onClick = onDecline) {
                                         Text("Dopo")

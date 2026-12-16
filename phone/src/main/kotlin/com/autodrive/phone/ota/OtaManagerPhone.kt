@@ -1,13 +1,20 @@
 package com.autodrive.phone.ota
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
 import android.util.Base64
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.autodrive.phone.BuildConfig
+import com.autodrive.phone.MainActivity
 import com.autodrive.phone.data.PhonePreferences
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
@@ -25,6 +32,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -33,10 +41,21 @@ import kotlinx.serialization.json.jsonObject
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -103,6 +122,8 @@ class OtaManagerPhone(
     private val connector: DualNetworkConnector,
 ) {
     private val appContext = context.applicationContext
+    private val connectivityManager =
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val otaCacheDir = File(appContext.cacheDir, "ota").apply { mkdirs() }
@@ -112,44 +133,42 @@ class OtaManagerPhone(
     @Volatile
     private var verifiedHeadunitManifest: RemoteOtaManifest? = null
 
+    @Volatile
+    private var localApkServerSocket: ServerSocket? = null
+    private var localApkServerJob: Job? = null
+
     private var checkJob: Job? = null
     private var transferJob: Job? = null
     private var phoneUpdateJob: Job? = null
 
-    private val _state = MutableStateFlow(PhoneOtaState())
+    private val _state = MutableStateFlow(PhoneOtaState(repoUrl = DEFAULT_OWNER_REPO))
     val state: StateFlow<PhoneOtaState> = _state.asStateFlow()
 
     init {
         observePreferences()
         observeConnectionAndMessages()
+        // Automatically check for updates on app launch over cellular 4G/5G.
+        checkForUpdates()
     }
 
     fun checkForUpdates(explicitRepoUrl: String? = null) {
         if (checkJob?.isActive == true) return
         checkJob = scope.launch {
             val rawRepo = explicitRepoUrl?.trim()?.takeIf { it.isNotEmpty() }
-                ?: preferences.settings.first().otaRepoUrl.trim()
-            val ownerRepo = normalizeOwnerRepo(rawRepo)
-            if (ownerRepo == null) {
-                _state.update {
-                    it.copy(
-                        status = PhoneOtaStatus.ERROR,
-                        statusMessage = "Repository GitHub non valido (usa owner/repo o https://github.com/owner/repo)",
-                    )
-                }
-                return@launch
-            }
+                ?: preferences.settings.first().otaRepoUrl.trim().takeIf { it.isNotEmpty() }
+                ?: DEFAULT_OWNER_REPO
+            val ownerRepo = normalizeOwnerRepo(rawRepo) ?: DEFAULT_OWNER_REPO
 
             _state.update {
                 it.copy(
                     status = PhoneOtaStatus.CHECKING,
                     repoUrl = ownerRepo,
                     downloadProgress = 0f,
-                    statusMessage = "Controllo GitHub Releases per $ownerRepo...",
+                    statusMessage = "Controllo aggiornamenti su GitHub Releases ($ownerRepo)...",
                 )
             }
 
-            val client = buildOutboundHttpClient(connector.getCellularNetwork())
+            val client = buildOutboundHttpClient(resolveCellularNetwork())
 
             try {
                 val bundle = fetchLatestReleaseBundle(client, ownerRepo)
@@ -173,6 +192,7 @@ class OtaManagerPhone(
                             phoneUpdateMessage = "Nuova versione app telefono disponibile: v${phoneManifest.versionName}",
                         )
                     }
+                    showPhoneUpdateNotification(phoneManifest)
                 } else {
                     _state.update {
                         it.copy(
@@ -186,7 +206,7 @@ class OtaManagerPhone(
                     }
                 }
 
-                // 2. Evaluate Headunit OTA transfer (unchanged behavior)
+                // 2. Evaluate Headunit OTA auto-download over 4G/5G + local HTTP :8767 server
                 val headunitManifest = bundle.headunit
                 if (headunitManifest == null) {
                     _state.update {
@@ -216,45 +236,50 @@ class OtaManagerPhone(
                     return@launch
                 }
 
+                val hasSha = headunitManifest.sha256.isNotBlank()
                 val alreadyValid = cachedHeadunitApkFile.exists() &&
-                    computeSha256(cachedHeadunitApkFile).equals(headunitManifest.sha256, ignoreCase = true)
+                    cachedHeadunitApkFile.length() > 0L &&
+                    (!hasSha || computeSha256(cachedHeadunitApkFile).equals(headunitManifest.sha256, ignoreCase = true))
 
                 if (!alreadyValid) {
                     _state.update {
                         it.copy(
                             status = PhoneOtaStatus.DOWNLOADING,
                             downloadProgress = 0f,
-                            statusMessage = "Download APK tablet v${headunitManifest.versionName} su 4G/5G...",
+                            statusMessage = "Download automatico APK tablet v${headunitManifest.versionName} su 4G/5G...",
                         )
                     }
                     downloadApk(client, headunitManifest.apkUrl, cachedHeadunitApkFile) { fraction ->
                         _state.update { it.copy(downloadProgress = fraction) }
                     }
 
-                    val actualHash = computeSha256(cachedHeadunitApkFile)
-                    if (!actualHash.equals(headunitManifest.sha256, ignoreCase = true)) {
-                        cachedHeadunitApkFile.delete()
-                        verifiedHeadunitManifest = null
-                        _state.update {
-                            it.copy(
-                                status = PhoneOtaStatus.ERROR,
-                                statusMessage = "SHA-256 non valido per headunit-release.apk. File scartato.",
-                            )
+                    if (hasSha) {
+                        val actualHash = computeSha256(cachedHeadunitApkFile)
+                        if (!actualHash.equals(headunitManifest.sha256, ignoreCase = true)) {
+                            cachedHeadunitApkFile.delete()
+                            verifiedHeadunitManifest = null
+                            _state.update {
+                                it.copy(
+                                    status = PhoneOtaStatus.ERROR,
+                                    statusMessage = "SHA-256 non valido per headunit-release.apk. File scartato.",
+                                )
+                            }
+                            return@launch
                         }
-                        return@launch
                     }
                 }
 
                 verifiedHeadunitManifest = headunitManifest
+                startLocalApkHttpServer()
                 _state.update {
                     it.copy(
                         status = PhoneOtaStatus.READY_TO_OFFER,
                         downloadProgress = 1f,
-                        statusMessage = "APK tablet v${headunitManifest.versionName} pronto e verificato (${cachedHeadunitApkFile.length() / 1024} KB).",
+                        statusMessage = "APK tablet v${headunitManifest.versionName} pronto sul telefono (${cachedHeadunitApkFile.length() / 1024} KB).",
                     )
                 }
 
-                sendOfferIfConnected()
+                sendUpdateReadyIfConnected()
             } catch (t: Throwable) {
                 _state.update {
                     it.copy(
@@ -295,27 +320,31 @@ class OtaManagerPhone(
                 )
             }
 
-            val client = buildOutboundHttpClient(connector.getCellularNetwork())
+            val client = buildOutboundHttpClient(resolveCellularNetwork())
 
             try {
+                val hasSha = manifest.sha256.isNotBlank()
                 val alreadyValid = cachedPhoneApkFile.exists() &&
-                    computeSha256(cachedPhoneApkFile).equals(manifest.sha256, ignoreCase = true)
+                    cachedPhoneApkFile.length() > 0L &&
+                    (!hasSha || computeSha256(cachedPhoneApkFile).equals(manifest.sha256, ignoreCase = true))
 
                 if (!alreadyValid) {
                     downloadApk(client, manifest.apkUrl, cachedPhoneApkFile) { fraction ->
                         _state.update { it.copy(phoneUpdateProgress = fraction) }
                     }
-                    val actualHash = computeSha256(cachedPhoneApkFile)
-                    if (!actualHash.equals(manifest.sha256, ignoreCase = true)) {
-                        cachedPhoneApkFile.delete()
-                        _state.update {
-                            it.copy(
-                                phoneUpdateDownloading = false,
-                                phoneUpdateProgress = 0f,
-                                phoneUpdateMessage = "Verifica SHA-256 fallita per phone-release.apk.",
-                            )
+                    if (hasSha) {
+                        val actualHash = computeSha256(cachedPhoneApkFile)
+                        if (!actualHash.equals(manifest.sha256, ignoreCase = true)) {
+                            cachedPhoneApkFile.delete()
+                            _state.update {
+                                it.copy(
+                                    phoneUpdateDownloading = false,
+                                    phoneUpdateProgress = 0f,
+                                    phoneUpdateMessage = "Verifica SHA-256 fallita per phone-release.apk.",
+                                )
+                            }
+                            return@launch
                         }
-                        return@launch
                     }
                 }
 
@@ -381,10 +410,9 @@ class OtaManagerPhone(
 
                     if (wsStatus == WsClientStatus.CONNECTED) {
                         if (verifiedHeadunitManifest != null) {
-                            sendOfferIfConnected()
-                        } else if (cellularActive && _state.value.repoUrl.isNotBlank()) {
-                            checkForUpdates()
+                            sendUpdateReadyIfConnected()
                         }
+                        checkForUpdates()
                     }
                 }
         }
@@ -393,7 +421,7 @@ class OtaManagerPhone(
             connector.incomingMessages.collect { message ->
                 when (message) {
                     is AutoMessage.Handshake -> {
-                        val parsedCode = parseVersionCode(message.appVersion)
+                        val parsedCode = message.versionCode ?: parseVersionCode(message.appVersion)
                         _state.update {
                             it.copy(
                                 tabletVersionRaw = message.appVersion,
@@ -401,7 +429,9 @@ class OtaManagerPhone(
                             )
                         }
                         if (verifiedHeadunitManifest != null) {
-                            sendOfferIfConnected()
+                            sendUpdateReadyIfConnected()
+                        } else {
+                            checkForUpdates()
                         }
                     }
 
@@ -424,9 +454,9 @@ class OtaManagerPhone(
         }
     }
 
-    private suspend fun sendOfferIfConnected() {
+    private suspend fun sendUpdateReadyIfConnected() {
         val manifest = verifiedHeadunitManifest ?: return
-        if (!cachedHeadunitApkFile.exists()) return
+        if (!cachedHeadunitApkFile.exists() || cachedHeadunitApkFile.length() <= 0L) return
         if (connector.state.value.wsStatus != WsClientStatus.CONNECTED) return
 
         val tabletCode = _state.value.tabletVersionCode
@@ -440,6 +470,35 @@ class OtaManagerPhone(
             return
         }
 
+        startLocalApkHttpServer()
+        val phoneWifiIp = resolvePhoneLocalWifiIp()
+        if (phoneWifiIp.isNullOrBlank()) {
+            // Fallback to legacy chunk offer if Wi-Fi IP could not be resolved.
+            sendLegacyOfferIfConnected(manifest)
+            return
+        }
+
+        val localUrl = "http://$phoneWifiIp:${NetworkConfig.OTA_HTTP_PORT}$OTA_APK_ENDPOINT"
+        val sent = connector.send(
+            AutoMessage.OtaUpdateReady(
+                versionCode = manifest.versionCode,
+                versionName = manifest.versionName,
+                localUrl = localUrl,
+                sizeBytes = cachedHeadunitApkFile.length(),
+                sha256 = manifest.sha256.takeIf { it.isNotBlank() },
+            ),
+        )
+        if (sent) {
+            _state.update {
+                it.copy(
+                    status = PhoneOtaStatus.OFFERED,
+                    statusMessage = "Aggiornamento v${manifest.versionName} notificato al tablet via Wi-Fi locale (:8767).",
+                )
+            }
+        }
+    }
+
+    private suspend fun sendLegacyOfferIfConnected(manifest: RemoteOtaManifest) {
         val sent = connector.send(
             AutoMessage.OtaOffer(
                 versionCode = manifest.versionCode,
@@ -455,6 +514,157 @@ class OtaManagerPhone(
                     statusMessage = "Offerta OTA v${manifest.versionName} inviata al tablet.",
                 )
             }
+        }
+    }
+
+    private fun startLocalApkHttpServer() {
+        if (localApkServerJob?.isActive == true) return
+        localApkServerJob = scope.launch {
+            var server: ServerSocket? = null
+            try {
+                server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), NetworkConfig.OTA_HTTP_PORT), 16)
+                }
+                localApkServerSocket = server
+                while (isActive && !server.isClosed) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: SocketException) {
+                        break
+                    }
+                    launch { serveApkHttpClient(client) }
+                }
+            } catch (_: Throwable) {
+                // Port unavailable or server stopped.
+            } finally {
+                runCatching { server?.close() }
+                if (localApkServerSocket === server) {
+                    localApkServerSocket = null
+                }
+            }
+        }
+    }
+
+    private fun serveApkHttpClient(client: Socket) {
+        try {
+            client.soTimeout = 15_000
+            val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.US_ASCII))
+            val requestLine = reader.readLine().orEmpty()
+            while (true) {
+                val header = reader.readLine()
+                if (header.isNullOrEmpty()) break
+            }
+
+            val out = BufferedOutputStream(client.getOutputStream(), 32 * 1024)
+            val apkFile = cachedHeadunitApkFile
+            if (!requestLine.startsWith("GET $OTA_APK_ENDPOINT") || !apkFile.exists()) {
+                val notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                out.write(notFound.toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+
+            val totalBytes = apkFile.length()
+            val headers = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: application/vnd.android.package-archive\r\n")
+                append("Content-Length: $totalBytes\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headers.toByteArray(Charsets.US_ASCII))
+
+            _state.update {
+                it.copy(
+                    status = PhoneOtaStatus.TRANSFERRING,
+                    transferProgress = 0f,
+                    statusMessage = "Invio APK al tablet tramite Wi-Fi Direct (:8767)...",
+                )
+            }
+
+            var sentBytes = 0L
+            BufferedInputStream(FileInputStream(apkFile), 32 * 1024).use { input ->
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    sentBytes += read
+                    if (totalBytes > 0L) {
+                        val frac = (sentBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                        _state.update { it.copy(transferProgress = frac) }
+                    }
+                }
+            }
+            out.flush()
+            _state.update {
+                it.copy(
+                    status = PhoneOtaStatus.COMPLETED,
+                    transferProgress = 1f,
+                    statusMessage = "APK inviato al tablet con successo.",
+                )
+            }
+        } catch (_: Throwable) {
+            // Client disconnected.
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+
+    private fun resolvePhoneLocalWifiIp(): String? {
+        connector.getLocalWifiIp()?.let { return it }
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveCellularNetwork(): Network? {
+        connector.getCellularNetwork()?.let { return it }
+        return runCatching {
+            connectivityManager.allNetworks.firstOrNull { network ->
+                val caps = connectivityManager.getNetworkCapabilities(network)
+                caps != null &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        }.getOrNull()
+    }
+
+    private fun showPhoneUpdateNotification(manifest: RemoteOtaManifest) {
+        runCatching {
+            val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                OTA_NOTIFICATION_CHANNEL_ID,
+                "Aggiornamenti AutoDrive",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            manager.createNotificationChannel(channel)
+
+            val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                appContext,
+                OTA_NOTIFICATION_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val notification = NotificationCompat.Builder(appContext, OTA_NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Aggiornamento AutoDrive v${manifest.versionName} disponibile")
+                .setContentText("Tocca per aggiornare AutoDrive Telefono.")
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            manager.notify(OTA_NOTIFICATION_ID, notification)
         }
     }
 
@@ -533,37 +743,85 @@ class OtaManagerPhone(
         client: OkHttpClient,
         ownerRepo: String,
     ): RemoteOtaReleaseBundle? {
-        val releaseRequest = Request.Builder()
-            .url("https://api.github.com/repos/$ownerRepo/releases/latest")
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "AutoDrive-Phone-OTA")
-            .build()
-
-        val releaseBody = client.newCall(releaseRequest).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("GitHub API HTTP ${response.code}")
+        // Primary direct fetch: https://github.com/<owner/repo>/releases/latest/download/version.json
+        val directUrl = "https://github.com/$ownerRepo/releases/latest/download/version.json"
+        val directBody = runCatching {
+            val req = Request.Builder()
+                .url(directUrl)
+                .header("User-Agent", "AutoDrive-Phone-OTA")
+                .build()
+            client.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                response.body?.string()?.takeIf { it.isNotBlank() }
             }
-            response.body?.string().orEmpty()
+        }.getOrNull()
+
+        val manifestBody = directBody ?: run {
+            val releaseRequest = Request.Builder()
+                .url("https://api.github.com/repos/$ownerRepo/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "AutoDrive-Phone-OTA")
+                .build()
+
+            val releaseBody = client.newCall(releaseRequest).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("GitHub API HTTP ${response.code}")
+                }
+                response.body?.string().orEmpty()
+            }
+
+            val release = ProtocolJson.json.decodeFromString(
+                GitHubReleaseResponse.serializer(),
+                releaseBody,
+            )
+            val versionAsset = release.assets.firstOrNull {
+                it.name.equals("version.json", ignoreCase = true)
+            } ?: return null
+
+            val manifestRequest = Request.Builder()
+                .url(versionAsset.browserDownloadUrl)
+                .header("User-Agent", "AutoDrive-Phone-OTA")
+                .build()
+
+            client.newCall(manifestRequest).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("version.json HTTP ${response.code}")
+                }
+                response.body?.string().orEmpty()
+            }
         }
 
-        val release = ProtocolJson.json.decodeFromString(
-            GitHubReleaseResponse.serializer(),
-            releaseBody,
-        )
-        val versionAsset = release.assets.firstOrNull {
-            it.name.equals("version.json", ignoreCase = true)
-        } ?: return null
+        val jsonObj = JSONObject(manifestBody)
+        val topVersionCode = jsonObj.optLong("versionCode", 0L)
+        val topVersionName = jsonObj.optString("versionName", "").trim()
+        val topPhoneUrl = jsonObj.optString("phoneApkUrl", "").trim()
+        val topHeadunitUrl = jsonObj.optString("headunitApkUrl", "").trim()
 
-        val manifestRequest = Request.Builder()
-            .url(versionAsset.browserDownloadUrl)
-            .header("User-Agent", "AutoDrive-Phone-OTA")
-            .build()
-
-        val manifestBody = client.newCall(manifestRequest).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("version.json HTTP ${response.code}")
-            }
-            response.body?.string().orEmpty()
+        if (topVersionCode > 0L && (topPhoneUrl.isNotBlank() || topHeadunitUrl.isNotBlank())) {
+            val phoneSha = jsonObj.optString("phoneSha256", "").trim()
+            val headunitSha = jsonObj.optString("headunitSha256", "").trim()
+            return RemoteOtaReleaseBundle(
+                phone = if (topPhoneUrl.isNotBlank()) {
+                    RemoteOtaManifest(
+                        versionCode = topVersionCode,
+                        versionName = topVersionName.ifBlank { topVersionCode.toString() },
+                        sha256 = phoneSha,
+                        apkUrl = topPhoneUrl,
+                    )
+                } else {
+                    null
+                },
+                headunit = if (topHeadunitUrl.isNotBlank()) {
+                    RemoteOtaManifest(
+                        versionCode = topVersionCode,
+                        versionName = topVersionName.ifBlank { topVersionCode.toString() },
+                        sha256 = headunitSha,
+                        apkUrl = topHeadunitUrl,
+                    )
+                } else {
+                    null
+                },
+            )
         }
 
         val root = ProtocolJson.json.parseToJsonElement(manifestBody).jsonObject
@@ -679,5 +937,12 @@ class OtaManagerPhone(
             return maj * 10_000L + min * 100L + pat
         }
         return appVersion.trim().toLongOrNull()
+    }
+
+    companion object {
+        const val DEFAULT_OWNER_REPO: String = "IlSolitarioITA/autodrive"
+        const val OTA_APK_ENDPOINT: String = "/headunit-release.apk"
+        private const val OTA_NOTIFICATION_CHANNEL_ID: String = "autodrive_ota_updates"
+        private const val OTA_NOTIFICATION_ID: Int = 3001
     }
 }

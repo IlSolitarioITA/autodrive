@@ -63,6 +63,7 @@ sealed interface AutoMessage {
         val appVersion: String,
         val role: DeviceRole,
         val localIp: String? = null,
+        val versionCode: Long? = null,
     ) : AutoMessage
 
     @Serializable
@@ -150,5 +151,27 @@ sealed interface AutoMessage {
         val offset: Long,
         val dataBase64: String,
         val isLast: Boolean,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("ota_update_ready")
+    data class OtaUpdateReady(
+        val versionCode: Long,
+        val versionName: String,
+        val localUrl: String,
+        val sizeBytes: Long,
+        val sha256: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_mic_control")
+    data class VoiceMicControl(
+        val active: Boolean,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_audio_chunk")
+    data class VoiceAudioChunk(
+        val pcmBase64: String,
     ) : AutoMessage
 }

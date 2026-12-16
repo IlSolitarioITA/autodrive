@@ -11,7 +11,10 @@ val otaPhoneVersionCode: Int = (findProperty("APP_VERSION_CODE") as? String)?.to
     ?: System.getenv("APP_VERSION_CODE")?.toIntOrNull()
     ?: (findProperty("phoneVersionCode") as? String)?.toIntOrNull()
     ?: 1
-val otaPhoneVersionName: String = (findProperty("phoneVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val otaPhoneVersionName: String = (findProperty("APP_VERSION_NAME") as? String)?.takeIf { it.isNotBlank() }
+    ?: System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: (findProperty("phoneVersionName") as? String)?.takeIf { it.isNotBlank() }
+    ?: "0.1.0"
 
 android {
     namespace = "com.autodrive.phone"

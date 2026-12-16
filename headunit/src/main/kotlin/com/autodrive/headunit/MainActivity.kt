@@ -1,8 +1,11 @@
 package com.autodrive.headunit
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,6 +36,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (::runtime.isInitialized) {
+            runtime.btAudioManager.updateMainTaskId(taskId)
             runtime.mapsLauncher.refreshOverlayPermission()
             QuickReturnOverlayService.hide(applicationContext)
         }
@@ -51,6 +55,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runtime = HeadunitRuntime.getInstance(applicationContext)
+        runtime.btAudioManager.updateMainTaskId(taskId)
         runtime.ensureStarted(MainActivity::class.java)
 
         setContent {
@@ -96,6 +101,9 @@ class MainActivity : ComponentActivity() {
                             returnToActivity = MainActivity::class.java,
                         )
                     },
+                    onSelectMcuUnlockMode = { mode ->
+                        runtime.btAudioManager.setUnlockMode(mode)
+                    },
                     onUnlockMcuAudio = {
                         runtime.btAudioManager.unlockMcuAudioChannel(
                             returnToActivity = MainActivity::class.java,
@@ -112,6 +120,9 @@ class MainActivity : ComponentActivity() {
                     onOpenWifiSettings = { runtime.tabletProxyManager.openWifiSettings() },
                     onTestInternet = { host -> runtime.tabletProxyManager.checkInternetReachability(host) },
                     onDismissNotification = { id -> runtime.notificationRepository.dismissBanner(id) },
+                    onReadNotificationAloud = { appName, sender, text ->
+                        runtime.voiceAssistant.speakNotification(appName, sender, text)
+                    },
                     onQuickReplyNotification = { id, text ->
                         runtime.notificationRepository.sendQuickReply(id, text)
                     },
@@ -126,6 +137,10 @@ class MainActivity : ComponentActivity() {
                     onNavigateQuery = { query -> runtime.mapsLauncher.startNavigation(query = query) },
                     onSearchPoi = { poi -> runtime.mapsLauncher.searchPoi(poi) },
                     onNavigatePlace = { place -> runtime.mapsLauncher.navigateToPlace(place) },
+                    onSelectSearchResult = { place -> runtime.mapsLauncher.selectSearchResult(place) },
+                    onClearSearchResults = { runtime.mapsLauncher.clearSearchResults() },
+                    onStopNavigation = { runtime.mapsLauncher.stopNavigationAndReturn() },
+                    onUpdateGpsLocation = { lat, lon -> runtime.mapsLauncher.updateGpsLocation(lat, lon) },
                     onSaveHome = { address -> runtime.favoritesRepository.saveHome(address) },
                     onSaveWork = { address -> runtime.favoritesRepository.saveWork(address) },
                     onSaveFavorite = { label, address ->
@@ -162,6 +177,13 @@ class MainActivity : ComponentActivity() {
         }
         if (perms.isNotEmpty()) {
             permissionLauncher.launch(perms.toTypedArray())
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            val overlayIntent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName"),
+            )
+            runCatching { startActivity(overlayIntent) }
         }
     }
 }

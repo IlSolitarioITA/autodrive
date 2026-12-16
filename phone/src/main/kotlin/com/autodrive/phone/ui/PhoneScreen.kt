@@ -214,6 +214,66 @@ fun PhonePhase1Screen(
                 }
             }
 
+            // Top OTA update banner for Phone app when a newer GitHub Release is available
+            val phoneUpdate = otaState.phoneUpdateAvailable
+            if (phoneUpdate != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = PhoneAutomotivePalette.CardShape,
+                    color = Color(0xFF132A45),
+                    border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.65f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Nuovo aggiornamento disponibile: v${phoneUpdate.versionName}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                        otaState.phoneUpdateMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PhoneAutomotivePalette.TextSecondary,
+                            )
+                        }
+                        if (otaState.phoneUpdateDownloading) {
+                            LinearProgressIndicator(
+                                progress = { otaState.phoneUpdateProgress },
+                                color = PhoneAutomotivePalette.AccentCyan,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp),
+                            )
+                        }
+                        Button(
+                            onClick = onInstallPhoneUpdate,
+                            enabled = !otaState.phoneUpdateDownloading,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PhoneAutomotivePalette.AccentBlue,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(
+                                text = if (otaState.phoneUpdateDownloading) {
+                                    "Download in corso..."
+                                } else {
+                                    "Aggiorna AutoDrive Telefono"
+                                },
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+
             // 2. Hero Card: Live Connection Status + QR Scan + Connect/Disconnect
             ConnectionHeroCard(
                 state = state,

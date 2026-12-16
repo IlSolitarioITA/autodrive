@@ -66,12 +66,12 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
           chmod +x ./gradlew
           ./gradlew :headunit:assembleRelease :phone:assembleRelease \
             -PAPP_VERSION_CODE="${{ steps.version.outputs.version_code }}" \
-            -PheadunitVersionName="${{ steps.version.outputs.version_name }}" \
-            -PphoneVersionName="${{ steps.version.outputs.version_name }}" \
+            -PAPP_VERSION_NAME="${{ steps.version.outputs.version_name }}" \
             --no-daemon --stacktrace
 
       - name: Package APKs, compute SHA-256, and generate version.json
@@ -93,12 +93,18 @@ jobs:
           HEADUNIT_SHA256="$(sha256sum dist/headunit-release.apk | awk '{print $1}')"
           PHONE_SHA256="$(sha256sum dist/phone-release.apk | awk '{print $1}')"
 
-          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.version.outputs.tag }}"
+          BASE_URL="https://github.com/IlSolitarioITA/autodrive/releases/latest/download"
           HEADUNIT_URL="${BASE_URL}/headunit-release.apk"
           PHONE_URL="${BASE_URL}/phone-release.apk"
 
           cat > dist/version.json <<EOF
           {
+            "versionCode": ${{ steps.version.outputs.version_code }},
+            "versionName": "${{ steps.version.outputs.version_name }}",
+            "phoneApkUrl": "${PHONE_URL}",
+            "headunitApkUrl": "${HEADUNIT_URL}",
+            "phoneSha256": "${PHONE_SHA256}",
+            "headunitSha256": "${HEADUNIT_SHA256}",
             "headunit": {
               "versionCode": ${{ steps.version.outputs.version_code }},
               "versionName": "${{ steps.version.outputs.version_name }}",

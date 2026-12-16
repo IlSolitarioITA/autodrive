@@ -11,11 +11,15 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.autodrive.headunit.data.HeadunitPreferences
 import com.autodrive.headunit.media.HeadunitMediaRepository
 import com.autodrive.headunit.navigation.FavoritesRepository
 import com.autodrive.headunit.navigation.GoogleMapsLauncher
+import com.autodrive.headunit.network.AutoDriveServer
+import com.autodrive.headunit.network.ServerStatus
+import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.PlaceCategory
@@ -27,9 +31,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -37,8 +43,12 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 enum class VoiceStatus {
     IDLE,
@@ -73,6 +83,7 @@ class LocalVoiceAssistant(
     private val mediaRepository: HeadunitMediaRepository,
     private val favoritesRepository: FavoritesRepository,
     private val mapsLauncher: GoogleMapsLauncher,
+    private val server: AutoDriveServer,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -84,8 +95,29 @@ class LocalVoiceAssistant(
 
     @Volatile
     private var ttsReady: Boolean = false
+    @Volatile
+    private var usePhoneMicFallback: Boolean = false
     private var textToSpeech: TextToSpeech? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        // Restart wake-word stream cleanly whenever audio focus changes (e.g. music starts/stops).
+        if (focusChange == AudioManager.AUDIOFOCUS_GAIN ||
+            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
+            focusChange == AudioManager.AUDIOFOCUS_LOSS
+        ) {
+            if (_state.value.wakeWordEnabled && commandListenJob?.isActive != true) {
+                scope.launch {
+                    delay(400L)
+                    if (_state.value.wakeWordEnabled && commandListenJob?.isActive != true) {
+                        wakeWordJob?.cancel()
+                        wakeWordJob = null
+                        startWakeWordLoopIfReady()
+                    }
+                }
+            }
+        }
+    }
 
     private var commandListenJob: Job? = null
     private var wakeWordJob: Job? = null
@@ -98,6 +130,17 @@ class LocalVoiceAssistant(
         initTts()
         observeWakeWordPreference()
         scope.launch { ensureModelLoaded() }
+    }
+
+    fun speakNotification(appName: String, sender: String, text: String) {
+        val spoken = buildString {
+            if (appName.isNotBlank()) append("Messaggio $appName ")
+            if (sender.isNotBlank()) append("da $sender. ")
+            if (text.isNotBlank()) append(text)
+        }.trim()
+        if (spoken.isNotBlank()) {
+            speakItalian(spoken)
+        }
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
@@ -163,6 +206,7 @@ class LocalVoiceAssistant(
         commandListenJob?.cancel()
         wakeWordJob?.cancel()
         autoHideJob?.cancel()
+        scope.launch { server.send(AutoMessage.VoiceMicControl(active = false)) }
         abandonAudioFocus()
         runCatching { voskModel?.close() }
         voskModel = null
@@ -212,70 +256,151 @@ class LocalVoiceAssistant(
 
     @SuppressLint("MissingPermission")
     private suspend fun runWakeWordLoop(model: Model) {
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(4096)
-
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2,
-        )
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            return
-        }
-
-        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
-        val buffer = ShortArray(2048)
-
-        _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
-
-        var triggeredInlineCommand: String? = null
-        try {
-            recorder.startRecording()
-            while (scope.isActive && _state.value.wakeWordEnabled) {
-                val read = recorder.read(buffer, 0, buffer.size)
-                if (read <= 0) continue
-
-                val isFinal = recognizer.acceptWaveForm(buffer, read)
-                val text = if (isFinal) {
-                    extractVoskField(recognizer.result, "text")
-                } else {
-                    extractVoskField(recognizer.partialResult, "partial")
-                }
-
-                if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
-                    val remainder = VoiceCommandParser.stripWakeWord(text)
-                    triggeredInlineCommand = if (isFinal && remainder.isNotBlank()) remainder else ""
-                    break
-                }
-            }
-        } catch (_: Throwable) {
-            // AudioRecord interrupted or released.
-        } finally {
-            runCatching {
-                recorder.stop()
-                recorder.release()
-            }
-            runCatching { recognizer.close() }
-        }
-
-        val trigger = triggeredInlineCommand
-        if (trigger != null) {
-            if (trigger.isNotBlank()) {
-                val intent = VoiceCommandParser.parse(trigger)
-                if (intent !is VoiceIntent.Unknown) {
-                    executeIntent(trigger, intent, pausedMusicBefore = false)
+        while (scope.isActive && _state.value.wakeWordEnabled) {
+            if (usePhoneMicFallback && server.connectionState.value.status == ServerStatus.CONNECTED) {
+                val triggered = runPhoneMicWakeWordLoop(model)
+                if (triggered != null) {
+                    handleWakeWordTrigger(triggered)
                     return
                 }
+                delay(1_000L)
+                continue
             }
-            startCommandListening()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(4096)
+
+            val recorder = createAudioRecordWithFallback(minBuf * 2)
+            if (recorder == null) {
+                if (server.connectionState.value.status == ServerStatus.CONNECTED) {
+                    usePhoneMicFallback = true
+                    continue
+                }
+                delay(1_500L)
+                continue
+            }
+
+            val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+            val buffer = ShortArray(2048)
+
+            _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
+
+            var triggeredInlineCommand: String? = null
+            var zeroAmpStartMs = 0L
+            var switchedToPhoneMic = false
+
+            try {
+                recorder.startRecording()
+                while (scope.isActive && _state.value.wakeWordEnabled) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read <= 0) {
+                        delay(50L)
+                        break
+                    }
+
+                    // Detect MCU-blocked microphone (3s of consecutive zero amplitude).
+                    val now = System.currentTimeMillis()
+                    if (isZeroAmplitude(buffer, read)) {
+                        if (zeroAmpStartMs == 0L) {
+                            zeroAmpStartMs = now
+                        } else if (now - zeroAmpStartMs >= ZERO_AMP_FALLBACK_MS &&
+                            server.connectionState.value.status == ServerStatus.CONNECTED
+                        ) {
+                            usePhoneMicFallback = true
+                            switchedToPhoneMic = true
+                            break
+                        }
+                    } else {
+                        zeroAmpStartMs = 0L
+                    }
+
+                    // Software 2.5x pre-amplification with anti-clipping limiter.
+                    applyPreampWithLimiter(buffer, read, PCM_PREAMP_GAIN)
+
+                    val isFinal = recognizer.acceptWaveForm(buffer, read)
+                    val text = if (isFinal) {
+                        extractVoskField(recognizer.result, "text")
+                    } else {
+                        extractVoskField(recognizer.partialResult, "partial")
+                    }
+
+                    if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
+                        val remainder = VoiceCommandParser.stripWakeWord(text)
+                        triggeredInlineCommand = if (isFinal && remainder.isNotBlank()) remainder else ""
+                        break
+                    }
+                }
+            } catch (_: Throwable) {
+                // AudioRecord interrupted (e.g. audio focus change) — outer loop will restart cleanly.
+            } finally {
+                runCatching {
+                    recorder.stop()
+                    recorder.release()
+                }
+                runCatching { recognizer.close() }
+            }
+
+            if (triggeredInlineCommand != null) {
+                handleWakeWordTrigger(triggeredInlineCommand)
+                return
+            }
+
+            if (!switchedToPhoneMic && scope.isActive && _state.value.wakeWordEnabled) {
+                delay(600L)
+            }
         }
+    }
+
+    private suspend fun runPhoneMicWakeWordLoop(model: Model): String? {
+        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+        _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
+        server.send(AutoMessage.VoiceMicControl(active = true))
+        var triggered: String? = null
+        try {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.VoiceAudioChunk>()
+                .collect { chunk ->
+                    if (!scope.isActive || !_state.value.wakeWordEnabled ||
+                        server.connectionState.value.status != ServerStatus.CONNECTED
+                    ) {
+                        throw kotlinx.coroutines.CancellationException("Stop phone mic wake-word")
+                    }
+                    val samples = decodePcm16Base64(chunk.pcmBase64)
+                    if (samples.isEmpty()) return@collect
+                    applyPreampWithLimiter(samples, samples.size, PHONE_MIC_GAIN)
+                    val isFinal = recognizer.acceptWaveForm(samples, samples.size)
+                    val text = if (isFinal) {
+                        extractVoskField(recognizer.result, "text")
+                    } else {
+                        extractVoskField(recognizer.partialResult, "partial")
+                    }
+                    if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
+                        val remainder = VoiceCommandParser.stripWakeWord(text)
+                        triggered = if (isFinal && remainder.isNotBlank()) remainder else ""
+                        throw kotlinx.coroutines.CancellationException("Wake word matched")
+                    }
+                }
+        } catch (_: Throwable) {
+            // Cancelled on match or disconnect.
+        } finally {
+            server.send(AutoMessage.VoiceMicControl(active = false))
+            runCatching { recognizer.close() }
+        }
+        return triggered
+    }
+
+    private fun handleWakeWordTrigger(trigger: String) {
+        if (trigger.isNotBlank()) {
+            val intent = VoiceCommandParser.parse(trigger)
+            if (intent !is VoiceIntent.Unknown) {
+                executeIntent(trigger, intent, pausedMusicBefore = false)
+                return
+            }
+        }
+        startCommandListening()
     }
 
     @SuppressLint("MissingPermission")
@@ -286,21 +411,24 @@ class LocalVoiceAssistant(
             mediaRepository.togglePlayPause()
         }
 
+        if (usePhoneMicFallback && server.connectionState.value.status == ServerStatus.CONNECTED) {
+            runPhoneMicCommandCapture(model, wasPlayingMusic)
+            return
+        }
+
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4096)
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2,
-        )
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        val recorder = createAudioRecordWithFallback(minBuf * 2)
+        if (recorder == null) {
+            if (server.connectionState.value.status == ServerStatus.CONNECTED) {
+                usePhoneMicFallback = true
+                runPhoneMicCommandCapture(model, wasPlayingMusic)
+                return
+            }
             restoreAudioAfterCapture(wasPlayingMusic, shouldResumeMusic = true)
             _state.update {
                 it.copy(
@@ -328,6 +456,8 @@ class LocalVoiceAssistant(
         var finalTranscript = ""
         val startMs = System.currentTimeMillis()
         var lastSpeechMs = startMs
+        var zeroAmpStartMs = 0L
+        var fallbackToPhone = false
 
         try {
             recorder.startRecording()
@@ -335,9 +465,27 @@ class LocalVoiceAssistant(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read <= 0) continue
 
+                val now = System.currentTimeMillis()
+                if (isZeroAmplitude(buffer, read)) {
+                    if (zeroAmpStartMs == 0L) {
+                        zeroAmpStartMs = now
+                    } else if (now - zeroAmpStartMs >= ZERO_AMP_FALLBACK_MS &&
+                        server.connectionState.value.status == ServerStatus.CONNECTED
+                    ) {
+                        usePhoneMicFallback = true
+                        fallbackToPhone = true
+                        break
+                    }
+                } else {
+                    zeroAmpStartMs = 0L
+                }
+
+                // Software 2.5x pre-amplification with anti-clipping limiter.
+                applyPreampWithLimiter(buffer, read, PCM_PREAMP_GAIN)
+
                 val amp = computeNormalizedRms(buffer, read)
                 if (amp > SPEECH_ACTIVITY_THRESHOLD) {
-                    lastSpeechMs = System.currentTimeMillis()
+                    lastSpeechMs = now
                 }
 
                 val isFinal = recognizer.acceptWaveForm(buffer, read)
@@ -358,18 +506,13 @@ class LocalVoiceAssistant(
                     }
                 }
 
-                val now = System.currentTimeMillis()
                 val elapsed = now - startMs
                 val silenceDuration = now - lastSpeechMs
                 if (elapsed >= MAX_LISTEN_MS ||
                     (elapsed >= MIN_LISTEN_MS && silenceDuration >= SILENCE_TIMEOUT_MS)
                 ) {
                     val fallback = extractVoskField(recognizer.finalResult, "text")
-                    if (fallback.isNotBlank()) {
-                        finalTranscript = fallback
-                    } else {
-                        finalTranscript = _state.value.liveTranscript
-                    }
+                    finalTranscript = if (fallback.isNotBlank()) fallback else _state.value.liveTranscript
                     break
                 }
             }
@@ -383,10 +526,145 @@ class LocalVoiceAssistant(
             runCatching { recognizer.close() }
         }
 
+        if (fallbackToPhone) {
+            runPhoneMicCommandCapture(model, wasPlayingMusic)
+            return
+        }
+
         _state.update { it.copy(status = VoiceStatus.PROCESSING, amplitude = 0f) }
 
         val intent = VoiceCommandParser.parse(finalTranscript)
         executeIntent(finalTranscript, intent, pausedMusicBefore = wasPlayingMusic)
+    }
+
+    private suspend fun runPhoneMicCommandCapture(model: Model, wasPlayingMusic: Boolean) {
+        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+        _state.update {
+            it.copy(
+                status = VoiceStatus.LISTENING,
+                liveTranscript = "",
+                lastConfirmation = "",
+                amplitude = 0f,
+                errorMessage = null,
+            )
+        }
+
+        server.send(AutoMessage.VoiceMicControl(active = true))
+        var finalTranscript = ""
+        val startMs = System.currentTimeMillis()
+        var lastSpeechMs = startMs
+
+        try {
+            withTimeoutOrNull(MAX_LISTEN_MS) {
+                server.incomingMessages
+                    .filterIsInstance<AutoMessage.VoiceAudioChunk>()
+                    .collect { chunk ->
+                        val samples = decodePcm16Base64(chunk.pcmBase64)
+                        if (samples.isEmpty()) return@collect
+                        applyPreampWithLimiter(samples, samples.size, PHONE_MIC_GAIN)
+                        val amp = computeNormalizedRms(samples, samples.size)
+                        val now = System.currentTimeMillis()
+                        if (amp > SPEECH_ACTIVITY_THRESHOLD) {
+                            lastSpeechMs = now
+                        }
+                        val isFinal = recognizer.acceptWaveForm(samples, samples.size)
+                        if (isFinal) {
+                            val resultText = extractVoskField(recognizer.result, "text")
+                            if (resultText.isNotBlank()) {
+                                finalTranscript = resultText
+                                _state.update { it.copy(liveTranscript = resultText, amplitude = amp) }
+                                throw kotlinx.coroutines.CancellationException("Final command received")
+                            }
+                        } else {
+                            val partial = extractVoskField(recognizer.partialResult, "partial")
+                            _state.update {
+                                it.copy(
+                                    liveTranscript = partial.ifBlank { it.liveTranscript },
+                                    amplitude = amp,
+                                )
+                            }
+                        }
+                        if (now - startMs >= MIN_LISTEN_MS && now - lastSpeechMs >= SILENCE_TIMEOUT_MS) {
+                            val fallback = extractVoskField(recognizer.finalResult, "text")
+                            finalTranscript = if (fallback.isNotBlank()) fallback else _state.value.liveTranscript
+                            throw kotlinx.coroutines.CancellationException("Silence timeout")
+                        }
+                    }
+            }
+        } catch (_: Throwable) {
+            // Finished or timed out.
+        } finally {
+            server.send(AutoMessage.VoiceMicControl(active = false))
+            if (finalTranscript.isBlank()) {
+                val fallback = runCatching { extractVoskField(recognizer.finalResult, "text") }.getOrDefault("")
+                finalTranscript = fallback.ifBlank { _state.value.liveTranscript }
+            }
+            runCatching { recognizer.close() }
+        }
+
+        _state.update { it.copy(status = VoiceStatus.PROCESSING, amplitude = 0f) }
+        val intent = VoiceCommandParser.parse(finalTranscript)
+        executeIntent(finalTranscript, intent, pausedMusicBefore = wasPlayingMusic)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecordWithFallback(bufferBytes: Int): AudioRecord? {
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes,
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            runCatching { candidate?.release() }
+        }
+        return null
+    }
+
+    private fun isZeroAmplitude(samples: ShortArray, count: Int): Boolean {
+        for (i in 0 until count) {
+            if (samples[i].toInt() != 0) return false
+        }
+        return true
+    }
+
+    private fun applyPreampWithLimiter(samples: ShortArray, count: Int, gain: Float) {
+        val softKnee = 27_852.0 // ~85% of Short.MAX_VALUE
+        val headroom = 32_767.0 - softKnee
+        for (i in 0 until count) {
+            val boosted = samples[i].toDouble() * gain
+            val absVal = abs(boosted)
+            val limited = if (absVal <= softKnee) {
+                boosted
+            } else {
+                val sign = if (boosted >= 0.0) 1.0 else -1.0
+                sign * (softKnee + headroom * tanh((absVal - softKnee) / headroom))
+            }
+            samples[i] = limited.toInt().coerceIn(-32_768, 32_767).toShort()
+        }
+    }
+
+    private fun decodePcm16Base64(base64: String): ShortArray {
+        return runCatching {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            val shortCount = bytes.size / 2
+            val shorts = ShortArray(shortCount)
+            ByteBuffer.wrap(bytes, 0, shortCount * 2)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .asShortBuffer()
+                .get(shorts)
+            shorts
+        }.getOrDefault(ShortArray(0))
     }
 
     private fun executeIntent(
@@ -611,6 +889,7 @@ class LocalVoiceAssistant(
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
+            .setOnAudioFocusChangeListener(focusChangeListener)
             .build()
         audioFocusRequest = request
         runCatching { audioManager.requestAudioFocus(request) }
@@ -637,5 +916,8 @@ class LocalVoiceAssistant(
         private const val SILENCE_TIMEOUT_MS: Long = 1_600L
         private const val MAX_LISTEN_MS: Long = 7_000L
         private const val SPEECH_ACTIVITY_THRESHOLD: Float = 0.08f
+        private const val PCM_PREAMP_GAIN: Float = 2.5f
+        private const val PHONE_MIC_GAIN: Float = 1.6f
+        private const val ZERO_AMP_FALLBACK_MS: Long = 3_000L
     }
 }

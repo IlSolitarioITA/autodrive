@@ -8,10 +8,13 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
+import androidx.core.content.FileProvider
+import com.autodrive.headunit.BuildConfig
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.protocol.AutoMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,16 +23,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.net.Proxy
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 enum class HeadunitOtaStatus {
     IDLE,
     OFFER_AVAILABLE,
     RECEIVING,
     VERIFYING,
+    READY_TO_INSTALL,
     INSTALLING,
     INSTALLED,
     ERROR,
@@ -38,6 +48,7 @@ enum class HeadunitOtaStatus {
 data class HeadunitOtaState(
     val status: HeadunitOtaStatus = HeadunitOtaStatus.IDLE,
     val offer: AutoMessage.OtaOffer? = null,
+    val readyUpdate: AutoMessage.OtaUpdateReady? = null,
     val bytesReceived: Long = 0L,
     val progress: Float = 0f,
     val statusMessage: String = "",
@@ -53,6 +64,7 @@ class OtaManagerHeadunit(
 
     private val otaDir = File(appContext.cacheDir, "ota").apply { mkdirs() }
     private val incomingApkFile = File(otaDir, "incoming-headunit-update.apk")
+    private var localDownloadJob: Job? = null
 
     private val _state = MutableStateFlow(HeadunitOtaState())
     val state: StateFlow<HeadunitOtaState> = _state.asStateFlow()
@@ -61,6 +73,7 @@ class OtaManagerHeadunit(
         scope.launch {
             server.incomingMessages.collect { message ->
                 when (message) {
+                    is AutoMessage.OtaUpdateReady -> handleUpdateReady(message)
                     is AutoMessage.OtaOffer -> handleOffer(message)
                     is AutoMessage.OtaChunk -> handleChunk(message)
                     else -> Unit
@@ -70,7 +83,23 @@ class OtaManagerHeadunit(
     }
 
     fun acceptOffer() {
-        val offer = _state.value.offer ?: return
+        val currentState = _state.value
+        val ready = currentState.readyUpdate
+        if (ready != null && currentState.status == HeadunitOtaStatus.READY_TO_INSTALL) {
+            if (!appContext.packageManager.canRequestPackageInstalls()) {
+                openUnknownSourcesSettings()
+                _state.update {
+                    it.copy(
+                        statusMessage = "Abilita 'Installa app sconosciute' per AutoDrive e ripremi Installa ora.",
+                    )
+                }
+                return
+            }
+            launchNativeFileProviderInstaller(ready.versionName)
+            return
+        }
+
+        val offer = currentState.offer ?: return
         if (!appContext.packageManager.canRequestPackageInstalls()) {
             openUnknownSourcesSettings()
             _state.update {
@@ -95,6 +124,149 @@ class OtaManagerHeadunit(
                 )
             }
             server.send(AutoMessage.OtaRequest(accept = true))
+        }
+    }
+
+    private fun handleUpdateReady(update: AutoMessage.OtaUpdateReady) {
+        val currentVersionCode = readLocalVersionCode()
+        if (update.versionCode <= currentVersionCode) {
+            return
+        }
+        if (localDownloadJob?.isActive == true) return
+
+        localDownloadJob = scope.launch {
+            _state.value = HeadunitOtaState(
+                status = HeadunitOtaStatus.RECEIVING,
+                readyUpdate = update,
+                bytesReceived = 0L,
+                progress = 0f,
+                statusMessage = "Download v${update.versionName} dal telefono via Wi-Fi Direct...",
+            )
+
+            val directClient = OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .build()
+
+            try {
+                val tempFile = File(otaDir, "incoming-headunit-update.apk.part")
+                val req = Request.Builder().url(update.localUrl).build()
+                directClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("HTTP ${resp.code} su ${update.localUrl}")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Risposta APK vuota")
+                    val total = (body.contentLength().takeIf { it > 0L } ?: update.sizeBytes).coerceAtLeast(1L)
+                    var received = 0L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            val buffer = ByteArray(32 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                received += read
+                                val frac = (received.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                _state.update {
+                                    it.copy(bytesReceived = received, progress = frac)
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                }
+
+                fileMutex.withLock {
+                    if (incomingApkFile.exists()) incomingApkFile.delete()
+                    if (!tempFile.renameTo(incomingApkFile)) {
+                        tempFile.copyTo(incomingApkFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                }
+
+                val expectedSha = update.sha256?.trim().orEmpty()
+                if (expectedSha.isNotBlank()) {
+                    _state.update {
+                        it.copy(
+                            status = HeadunitOtaStatus.VERIFYING,
+                            progress = 1f,
+                            statusMessage = "Verifica integrità APK v${update.versionName}...",
+                        )
+                    }
+                    val actualSha = fileMutex.withLock { computeSha256(incomingApkFile) }
+                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                        incomingApkFile.delete()
+                        _state.update {
+                            it.copy(
+                                status = HeadunitOtaStatus.ERROR,
+                                statusMessage = "SHA-256 non valido per v${update.versionName}.",
+                            )
+                        }
+                        return@launch
+                    }
+                }
+
+                _state.update {
+                    it.copy(
+                        status = HeadunitOtaStatus.READY_TO_INSTALL,
+                        progress = 1f,
+                        statusMessage = "Nuovo aggiornamento v${update.versionName} pronto — Installa ora",
+                    )
+                }
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(
+                        status = HeadunitOtaStatus.ERROR,
+                        statusMessage = "Errore download locale OTA: ${t.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchNativeFileProviderInstaller(versionName: String) {
+        if (!incomingApkFile.exists()) {
+            _state.update {
+                it.copy(
+                    status = HeadunitOtaStatus.ERROR,
+                    statusMessage = "File APK non trovato in cache.",
+                )
+            }
+            return
+        }
+        scope.launch {
+            runCatching {
+                val apkUri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    incomingApkFile,
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_ACTIVITY_NEW_TASK,
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    appContext.startActivity(installIntent)
+                }
+                _state.update {
+                    it.copy(
+                        status = HeadunitOtaStatus.INSTALLING,
+                        statusMessage = "Installer Android avviato per v$versionName...",
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        status = HeadunitOtaStatus.ERROR,
+                        statusMessage = "Errore avvio installer: ${err.message}",
+                    )
+                }
+            }
         }
     }
 
@@ -285,15 +457,7 @@ class OtaManagerHeadunit(
     }
 
     private fun readLocalVersionCode(): Long {
-        return runCatching {
-            val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                info.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                info.versionCode.toLong()
-            }
-        }.getOrDefault(1L)
+        return BuildConfig.VERSION_CODE.toLong()
     }
 
     private fun computeSha256(file: File): String {

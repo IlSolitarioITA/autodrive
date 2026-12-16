@@ -46,6 +46,7 @@ import com.autodrive.headunit.notifications.HeadunitNotificationRepository
 fun CoolwalkNotificationBannerOverlay(
     banner: ActiveNotificationBanner?,
     onDismiss: (String) -> Unit,
+    onReadAloud: (appName: String, sender: String, text: String) -> Unit,
     onQuickReply: (id: String, replyText: String) -> Unit,
     onVoiceReply: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -153,17 +154,30 @@ fun CoolwalkNotificationBannerOverlay(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            for (reply in HeadunitNotificationRepository.QUICK_REPLIES) {
-                                FilledTonalButton(
-                                    onClick = { onQuickReply(event.id, reply) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = Color(0xFF28354B),
-                                        contentColor = Color.White,
-                                    ),
-                                ) {
-                                    Text(reply, maxLines = 1)
-                                }
+                            FilledTonalButton(
+                                onClick = { onReadAloud(event.appName, event.title, event.text) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF1E3A5F),
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Text("Leggi", maxLines = 1)
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    onQuickReply(
+                                        event.id,
+                                        HeadunitNotificationRepository.DEFAULT_QUICK_REPLY,
+                                    )
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF28354B),
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Text("Risposta rapida", maxLines = 1)
                             }
                             Spacer(modifier = Modifier.weight(1f))
                             FilledTonalButton(

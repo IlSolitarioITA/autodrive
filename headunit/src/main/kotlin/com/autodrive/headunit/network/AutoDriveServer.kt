@@ -55,6 +55,7 @@ data class ConnectionState(
 class AutoDriveServer(
     private val deviceName: String = Build.MODEL ?: "AutoDrive Headunit",
     private val appVersion: String = "0.1.0",
+    private val appVersionCode: Long = 1L,
     private val port: Int = NetworkConfig.WS_PORT,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -174,6 +175,7 @@ class AutoDriveServer(
                 deviceName = deviceName,
                 appVersion = appVersion,
                 role = DeviceRole.HEADUNIT,
+                versionCode = appVersionCode,
             ),
         )
 

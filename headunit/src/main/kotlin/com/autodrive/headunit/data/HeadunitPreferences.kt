@@ -19,11 +19,18 @@ enum class WifiHostMode {
     LOCAL_ONLY_HOTSPOT,
 }
 
+enum class McuAudioUnlockMode {
+    AUTO,
+    ALWAYS,
+    DISABLED,
+}
+
 data class HeadunitSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
     val btMusicPackage: String = "",
     val btMusicActivity: String = "",
+    val mcuUnlockMode: McuAudioUnlockMode = McuAudioUnlockMode.AUTO,
     val hostMode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
     val wakeWordEnabled: Boolean = false,
 )
@@ -35,6 +42,7 @@ class HeadunitPreferences(private val context: Context) {
         val WIFI_PASSPHRASE = stringPreferencesKey("wifi_passphrase")
         val BT_MUSIC_PACKAGE = stringPreferencesKey("bt_music_package")
         val BT_MUSIC_ACTIVITY = stringPreferencesKey("bt_music_activity")
+        val MCU_UNLOCK_MODE = stringPreferencesKey("mcu_unlock_mode")
         val HOST_MODE = stringPreferencesKey("host_mode")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
     }
@@ -43,11 +51,15 @@ class HeadunitPreferences(private val context: Context) {
         val modeName = prefs[Keys.HOST_MODE]
         val hostMode = WifiHostMode.entries.firstOrNull { it.name == modeName }
             ?: WifiHostMode.WIFI_DIRECT
+        val mcuModeName = prefs[Keys.MCU_UNLOCK_MODE]
+        val mcuUnlockMode = McuAudioUnlockMode.entries.firstOrNull { it.name == mcuModeName }
+            ?: McuAudioUnlockMode.AUTO
         HeadunitSettings(
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
             btMusicPackage = prefs[Keys.BT_MUSIC_PACKAGE].orEmpty(),
             btMusicActivity = prefs[Keys.BT_MUSIC_ACTIVITY].orEmpty(),
+            mcuUnlockMode = mcuUnlockMode,
             hostMode = hostMode,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
         )
@@ -64,6 +76,12 @@ class HeadunitPreferences(private val context: Context) {
         context.headunitDataStore.edit { prefs ->
             prefs[Keys.BT_MUSIC_PACKAGE] = packageName.trim()
             prefs[Keys.BT_MUSIC_ACTIVITY] = activityName.trim()
+        }
+    }
+
+    suspend fun saveMcuUnlockMode(mode: McuAudioUnlockMode) {
+        context.headunitDataStore.edit { prefs ->
+            prefs[Keys.MCU_UNLOCK_MODE] = mode.name
         }
     }
 

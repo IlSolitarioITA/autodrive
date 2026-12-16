@@ -2,6 +2,7 @@ package com.autodrive.headunit.audio
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothHeadset
@@ -20,6 +21,7 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.autodrive.headunit.data.HeadunitPreferences
+import com.autodrive.headunit.data.McuAudioUnlockMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +47,8 @@ data class InstalledApp(
 data class BluetoothAudioState(
     val configuredPackage: String = "",
     val configuredActivity: String = "",
+    val unlockMode: McuAudioUnlockMode = McuAudioUnlockMode.AUTO,
+    val detectedKnownMcuPackage: String? = null,
     val a2dpConnected: Boolean = false,
     val hfpConnected: Boolean = false,
     val lastUnlockTimestampMs: Long? = null,
@@ -52,6 +56,9 @@ data class BluetoothAudioState(
 ) {
     val configuredComponentKey: String
         get() = if (configuredActivity.isNotBlank()) "$configuredPackage/$configuredActivity" else configuredPackage
+
+    val effectivePackage: String
+        get() = configuredPackage.ifBlank { detectedKnownMcuPackage.orEmpty() }
 }
 
 class McuBluetoothAudioManager(
@@ -70,20 +77,49 @@ class McuBluetoothAudioManager(
     private var headsetProxy: BluetoothHeadset? = null
     private var receiverRegistered: Boolean = false
     private var returnActivityClass: Class<*>? = null
+    @Volatile
+    private var mainTaskId: Int = -1
     private val lastUnlockAttemptMs = AtomicLong(0L)
 
-    private val _state = MutableStateFlow(BluetoothAudioState())
+    private val _state = MutableStateFlow(
+        BluetoothAudioState(detectedKnownMcuPackage = detectInstalledKnownMcuPackage()),
+    )
     val state: StateFlow<BluetoothAudioState> = _state.asStateFlow()
 
     init {
         scope.launch {
             preferences.settings.collect { settings ->
+                val detected = detectInstalledKnownMcuPackage()
                 _state.update {
                     it.copy(
                         configuredPackage = settings.btMusicPackage,
                         configuredActivity = settings.btMusicActivity,
+                        unlockMode = settings.mcuUnlockMode,
+                        detectedKnownMcuPackage = detected,
                     )
                 }
+            }
+        }
+    }
+
+    fun updateMainTaskId(taskId: Int) {
+        if (taskId > 0) {
+            mainTaskId = taskId
+        }
+    }
+
+    fun setUnlockMode(mode: McuAudioUnlockMode) {
+        scope.launch {
+            preferences.saveMcuUnlockMode(mode)
+            _state.update {
+                it.copy(
+                    unlockMode = mode,
+                    statusMessage = when (mode) {
+                        McuAudioUnlockMode.AUTO -> "Modalità MCU: Auto"
+                        McuAudioUnlockMode.ALWAYS -> "Modalità MCU: Sempre"
+                        McuAudioUnlockMode.DISABLED -> "Modalità MCU: Disattivato"
+                    },
+                )
             }
         }
     }
@@ -274,10 +310,36 @@ class McuBluetoothAudioManager(
         returnToActivity: Class<*>? = returnActivityClass,
         force: Boolean = false,
     ) {
-        val pkg = _state.value.configuredPackage
-        val act = _state.value.configuredActivity
-        if (pkg.isBlank()) {
-            _state.update { it.copy(statusMessage = "Nessuna app Musica Bluetooth configurata") }
+        val currentState = _state.value
+        val mode = currentState.unlockMode
+
+        if (!force && mode == McuAudioUnlockMode.DISABLED) {
+            _state.update { it.copy(statusMessage = "Sblocco MCU disattivato (audio BT nativo)") }
+            return
+        }
+
+        val configuredPkg = currentState.configuredPackage.trim()
+        val configuredAct = currentState.configuredActivity.trim()
+        val detectedMcuPkg = currentState.detectedKnownMcuPackage ?: detectInstalledKnownMcuPackage()
+
+        val targetPkg: String
+        val targetAct: String
+        if (configuredPkg.isNotBlank()) {
+            targetPkg = configuredPkg
+            targetAct = configuredAct
+        } else if (!detectedMcuPkg.isNullOrBlank()) {
+            targetPkg = detectedMcuPkg
+            targetAct = ""
+        } else {
+            _state.update {
+                it.copy(
+                    statusMessage = if (mode == McuAudioUnlockMode.AUTO) {
+                        "Auto: nessuna app MCU rilevata, audio BT nativo"
+                    } else {
+                        "Nessuna app Musica Bluetooth configurata"
+                    },
+                )
+            }
             return
         }
 
@@ -287,7 +349,7 @@ class McuBluetoothAudioManager(
         lastUnlockAttemptMs.set(now)
 
         scope.launch {
-            launchComponentAndReturn(pkg, act, returnToActivity)
+            launchComponentAndReturn(targetPkg, targetAct, returnToActivity)
         }
     }
 
@@ -326,16 +388,10 @@ class McuBluetoothAudioManager(
         delay(MCU_RETURN_DELAY_MS)
 
         if (returnToActivity != null) {
-            withContext(Dispatchers.Main) {
-                val bringBackIntent = Intent(appContext, returnToActivity).apply {
-                    addFlags(
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                            Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                    )
-                }
-                runCatching { appContext.startActivity(bringBackIntent) }
-            }
+            bringAutoDriveToFront(returnToActivity)
+            // Second check after 500ms to guarantee AutoDrive returns to foreground on slow MCU headunits.
+            delay(MCU_SECOND_RETURN_CHECK_MS)
+            bringAutoDriveToFront(returnToActivity)
         }
 
         _state.update {
@@ -343,6 +399,51 @@ class McuBluetoothAudioManager(
                 lastUnlockTimestampMs = System.currentTimeMillis(),
                 statusMessage = "MCU audio sbloccato tramite $targetDesc",
             )
+        }
+    }
+
+    private suspend fun bringAutoDriveToFront(returnToActivity: Class<*>) {
+        withContext(Dispatchers.Main) {
+            val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (activityManager != null) {
+                val resolvedTaskId = mainTaskId.takeIf { it > 0 }
+                    ?: runCatching {
+                        activityManager.appTasks.firstOrNull()?.taskInfo?.let { info ->
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                info.taskId
+                            } else {
+                                @Suppress("DEPRECATION")
+                                info.id
+                            }
+                        }
+                    }.getOrNull()
+                    ?: -1
+
+                if (resolvedTaskId > 0) {
+                    runCatching {
+                        activityManager.moveTaskToFront(
+                            resolvedTaskId,
+                            ActivityManager.MOVE_TASK_WITH_HOME,
+                        )
+                    }
+                }
+            }
+
+            val bringBackIntent = Intent(appContext, returnToActivity).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
+            }
+            runCatching { appContext.startActivity(bringBackIntent) }
+        }
+    }
+
+    private fun detectInstalledKnownMcuPackage(): String? {
+        val pm = appContext.packageManager
+        return KNOWN_MCU_PACKAGES.firstOrNull { pkg ->
+            runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
         }
     }
 
@@ -380,9 +481,16 @@ class McuBluetoothAudioManager(
     }
 
     companion object {
-        const val MCU_RETURN_DELAY_MS: Long = 900L
+        const val MCU_RETURN_DELAY_MS: Long = 800L
+        private const val MCU_SECOND_RETURN_CHECK_MS: Long = 500L
         private const val UNLOCK_COOLDOWN_MS: Long = 15_000L
         private const val ICON_SIZE_PX: Int = 48
+        private val KNOWN_MCU_PACKAGES: List<String> = listOf(
+            "com.qf.bluetooth",
+            "com.syu.bt",
+            "com.tw.bt",
+            "com.microntek.bluetooth",
+        )
         private val PRIORITY_BT_KEYWORDS: List<String> = listOf(
             "bt",
             "bluetooth",

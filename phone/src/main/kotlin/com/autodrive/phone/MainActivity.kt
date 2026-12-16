@@ -16,10 +16,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.lifecycle.lifecycleScope
 import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.network.BluetoothSppCredentialClient
+import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.phone.ui.PhoneAutomotiveColorScheme
 import com.autodrive.phone.ui.PhonePhase1Screen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -40,10 +42,14 @@ class MainActivity : ComponentActivity() {
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
 
-        // Automatically fetch fresh credentials via Bluetooth SPP (fallback to saved QR credentials)
-        // and start CompanionForegroundService on app launch.
+        // Automatically clean stale sessions, wait 400ms, fetch fresh credentials via Bluetooth SPP
+        // (with immediate fallback to saved QR credentials) and start CompanionForegroundService on launch.
         lifecycleScope.launch(Dispatchers.IO) {
-            if (!runtime.connector.state.value.serviceRunning) {
+            if (runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
+                runtime.proxyServer.stop()
+                runtime.connector.disconnectCleanly()
+                delay(400L)
+
                 val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
                 if (sppCreds != null) {
                     runtime.preferences.saveWifiConfig(
@@ -232,6 +238,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestPhase1Permissions() {
         val perms = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }

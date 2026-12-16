@@ -9,24 +9,25 @@ import android.content.Intent
 import android.os.Build
 import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.network.BluetoothSppCredentialClient
-import com.autodrive.phone.network.WsClientStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Automatically starts [CompanionForegroundService] and reconnects the WebSocket
- * when the phone connects to the car's Bluetooth (ACL or A2DP).
- * Attempts to read fresh Wi-Fi credentials over Bluetooth SPP from the paired headunit first,
- * falling back to previously saved QR credentials.
+ * Automatically starts [CompanionForegroundService] when the phone connects to the car's
+ * Bluetooth (ACL or A2DP) and cleanly disconnects within 1-2s when the car's Bluetooth disconnects.
+ * On connect, always runs disconnectCleanly() -> 400ms settle -> RFCOMM credential fetch
+ * (with immediate fallback to last saved credentials) -> auto-retry every 3s.
  */
 class BluetoothAutoConnectReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        val shouldTrigger = when (action) {
+
+        val isConnectedEvent = when (action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> true
             BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                 val state = intent.getIntExtra(
@@ -38,9 +39,23 @@ class BluetoothAutoConnectReceiver : BroadcastReceiver() {
 
             else -> false
         }
-        if (!shouldTrigger) return
 
-        val connectedDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val isDisconnectedEvent = when (action) {
+            BluetoothDevice.ACTION_ACL_DISCONNECTED -> true
+            BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                val state = intent.getIntExtra(
+                    BluetoothProfile.EXTRA_STATE,
+                    BluetoothProfile.STATE_DISCONNECTED,
+                )
+                state == BluetoothProfile.STATE_DISCONNECTED
+            }
+
+            else -> false
+        }
+
+        if (!isConnectedEvent && !isDisconnectedEvent) return
+
+        val btDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
         } else {
             @Suppress("DEPRECATION")
@@ -52,15 +67,23 @@ class BluetoothAutoConnectReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val runtime = PhoneRuntime.getInstance(appContext)
-                val currentState = runtime.connector.state.value
-                if (currentState.serviceRunning && currentState.wsStatus == WsClientStatus.CONNECTED) {
+
+                if (isDisconnectedEvent) {
+                    runtime.proxyServer.stop()
+                    runtime.connector.disconnectCleanly()
+                    runCatching { CompanionForegroundService.stop(appContext) }
                     return@launch
                 }
+
+                // Always clean up any stale socket/network callback before reconnecting.
+                runtime.proxyServer.stop()
+                runtime.connector.disconnectCleanly()
+                delay(400L)
 
                 // 1. Try fetching fresh credentials from the tablet via Bluetooth SPP RFCOMM.
                 val sppCreds = BluetoothSppCredentialClient.fetchCredentials(
                     context = appContext,
-                    preferredDevice = connectedDevice,
+                    preferredDevice = btDevice,
                 )
                 if (sppCreds != null) {
                     runtime.preferences.saveWifiConfig(
@@ -81,7 +104,7 @@ class BluetoothAutoConnectReceiver : BroadcastReceiver() {
                     return@launch
                 }
 
-                // 2. Fallback to saved QR credentials.
+                // 2. Immediate fallback to last saved QR credentials.
                 val saved = runtime.preferences.settings.first()
                 if (saved.wifiSsid.isBlank() && !saved.useExistingWifi) {
                     return@launch
