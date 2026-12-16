@@ -6,10 +6,12 @@ import android.location.Location
 import android.net.Uri
 import android.provider.Settings
 import com.autodrive.headunit.network.AutoDriveServer
+import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.NetworkConfig
 import com.autodrive.protocol.SavedPlace
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,12 +22,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.cos
@@ -96,6 +101,9 @@ class GoogleMapsLauncher(
     @Volatile
     private var lastRerouteMs: Long = 0L
 
+    private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.SearchResponse>>()
+    private val pendingRoutes = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.RouteResponse>>()
+
     private val _state = MutableStateFlow(
         NavigationUiState(overlayPermissionGranted = canDrawOverlays()),
     )
@@ -104,8 +112,17 @@ class GoogleMapsLauncher(
     init {
         scope.launch {
             server.incomingMessages.collect { message ->
-                if (message is AutoMessage.NavCommand) {
-                    handleIncomingNavCommand(message)
+                when (message) {
+                    is AutoMessage.NavCommand -> handleIncomingNavCommand(message)
+                    is AutoMessage.SearchResponse -> {
+                        pendingSearches.remove(message.requestId)?.complete(message)
+                    }
+
+                    is AutoMessage.RouteResponse -> {
+                        pendingRoutes.remove(message.requestId)?.complete(message)
+                    }
+
+                    else -> Unit
                 }
             }
         }
@@ -404,10 +421,37 @@ class GoogleMapsLauncher(
     }
 
     private suspend fun queryPhoton(query: String): List<SearchResultPlace> = withContext(Dispatchers.IO) {
+        val lat = _state.value.currentLat
+        val lon = _state.value.currentLon
+
+        // 1. Primary path: ask :phone over WebSocket (executes directly on 4G/5G in <1s).
+        if (server.connectionState.value.status == ServerStatus.CONNECTED) {
+            val reqId = UUID.randomUUID().toString()
+            val deferred = CompletableDeferred<AutoMessage.SearchResponse>()
+            pendingSearches[reqId] = deferred
+            try {
+                val sent = server.send(
+                    AutoMessage.SearchQuery(
+                        requestId = reqId,
+                        query = query,
+                        biasLat = lat,
+                        biasLon = lon,
+                    ),
+                )
+                if (sent) {
+                    val response = withTimeoutOrNull(12_000L) { deferred.await() }
+                    if (response != null && response.rawJson.isNotBlank()) {
+                        return@withContext parsePhotonJson(response.rawJson, query)
+                    }
+                }
+            } finally {
+                pendingSearches.remove(reqId)
+            }
+        }
+
+        // 2. Fallback: direct HTTP/proxy call from tablet.
         runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            val lat = _state.value.currentLat
-            val lon = _state.value.currentLon
             val bias = if (lat != null && lon != null) "&lat=$lat&lon=$lon" else ""
             val url = "https://photon.komoot.io/api/?q=$encoded&limit=5&lang=it$bias"
             val req = Request.Builder()
@@ -416,46 +460,51 @@ class GoogleMapsLauncher(
                 .build()
             buildHttpClient().newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching emptyList()
-                val body = resp.body?.string().orEmpty()
-                val root = JSONObject(body)
-                val features = root.optJSONArray("features") ?: return@runCatching emptyList()
-                val results = mutableListOf<SearchResultPlace>()
-                for (i in 0 until features.length()) {
-                    val feat = features.optJSONObject(i) ?: continue
-                    val geom = feat.optJSONObject("geometry") ?: continue
-                    val coords = geom.optJSONArray("coordinates") ?: continue
-                    if (coords.length() < 2) continue
-                    val resLon = coords.optDouble(0, Double.NaN)
-                    val resLat = coords.optDouble(1, Double.NaN)
-                    if (resLat.isNaN() || resLon.isNaN()) continue
-
-                    val props = feat.optJSONObject("properties") ?: JSONObject()
-                    val name = props.optString("name").trim()
-                    val street = props.optString("street").trim()
-                    val house = props.optString("housenumber").trim()
-                    val city = props.optString("city").trim()
-                        .ifBlank { props.optString("town").trim() }
-                        .ifBlank { props.optString("village").trim() }
-                    val state = props.optString("state").trim()
-
-                    val streetFull = listOf(street, house).filter { it.isNotBlank() }.joinToString(" ")
-                    val title = name.ifBlank { streetFull }.ifBlank { city }.ifBlank { query }
-                    val subtitleParts = listOf(streetFull, city, state)
-                        .filter { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
-                        .distinct()
-                    val subtitle = subtitleParts.joinToString(", ")
-
-                    results.add(
-                        SearchResultPlace(
-                            name = title,
-                            subtitle = subtitle,
-                            lat = resLat,
-                            lon = resLon,
-                        ),
-                    )
-                }
-                results
+                parsePhotonJson(resp.body?.string().orEmpty(), query)
             }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parsePhotonJson(body: String, fallbackQuery: String): List<SearchResultPlace> {
+        return runCatching {
+            val root = JSONObject(body)
+            val features = root.optJSONArray("features") ?: return@runCatching emptyList()
+            val results = mutableListOf<SearchResultPlace>()
+            for (i in 0 until features.length()) {
+                val feat = features.optJSONObject(i) ?: continue
+                val geom = feat.optJSONObject("geometry") ?: continue
+                val coords = geom.optJSONArray("coordinates") ?: continue
+                if (coords.length() < 2) continue
+                val resLon = coords.optDouble(0, Double.NaN)
+                val resLat = coords.optDouble(1, Double.NaN)
+                if (resLat.isNaN() || resLon.isNaN()) continue
+
+                val props = feat.optJSONObject("properties") ?: JSONObject()
+                val name = props.optString("name").trim()
+                val street = props.optString("street").trim()
+                val house = props.optString("housenumber").trim()
+                val city = props.optString("city").trim()
+                    .ifBlank { props.optString("town").trim() }
+                    .ifBlank { props.optString("village").trim() }
+                val state = props.optString("state").trim()
+
+                val streetFull = listOf(street, house).filter { it.isNotBlank() }.joinToString(" ")
+                val title = name.ifBlank { streetFull }.ifBlank { city }.ifBlank { fallbackQuery }
+                val subtitleParts = listOf(streetFull, city, state)
+                    .filter { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+                    .distinct()
+                val subtitle = subtitleParts.joinToString(", ")
+
+                results.add(
+                    SearchResultPlace(
+                        name = title,
+                        subtitle = subtitle,
+                        lat = resLat,
+                        lon = resLon,
+                    ),
+                )
+            }
+            results
         }.getOrDefault(emptyList())
     }
 
@@ -466,6 +515,33 @@ class GoogleMapsLauncher(
         destLon: Double,
         destLabel: String,
     ): ActiveRoute? = withContext(Dispatchers.IO) {
+        // 1. Primary path: ask :phone over WebSocket (executes directly on 4G/5G in <1s).
+        if (server.connectionState.value.status == ServerStatus.CONNECTED) {
+            val reqId = UUID.randomUUID().toString()
+            val deferred = CompletableDeferred<AutoMessage.RouteResponse>()
+            pendingRoutes[reqId] = deferred
+            try {
+                val sent = server.send(
+                    AutoMessage.RouteRequest(
+                        requestId = reqId,
+                        fromLat = startLat,
+                        fromLon = startLon,
+                        toLat = destLat,
+                        toLon = destLon,
+                    ),
+                )
+                if (sent) {
+                    val response = withTimeoutOrNull(15_000L) { deferred.await() }
+                    if (response != null && response.rawJson.isNotBlank()) {
+                        return@withContext parseOsrmJson(response.rawJson, destLat, destLon, destLabel)
+                    }
+                }
+            } finally {
+                pendingRoutes.remove(reqId)
+            }
+        }
+
+        // 2. Fallback: direct HTTP/proxy call from tablet.
         runCatching {
             val url = "https://router.project-osrm.org/route/v1/driving/" +
                 "$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true"
@@ -475,77 +551,86 @@ class GoogleMapsLauncher(
                 .build()
             buildHttpClient().newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
-                val body = resp.body?.string().orEmpty()
-                val root = JSONObject(body)
-                val routes = root.optJSONArray("routes") ?: return@runCatching null
-                if (routes.length() == 0) return@runCatching null
-                val routeObj = routes.getJSONObject(0)
-
-                val totalDistance = routeObj.optDouble("distance", 0.0)
-                val totalDuration = routeObj.optDouble("duration", 0.0)
-
-                val geomCoords = routeObj.optJSONObject("geometry")?.optJSONArray("coordinates")
-                val geometry = mutableListOf<Pair<Double, Double>>()
-                if (geomCoords != null) {
-                    for (i in 0 until geomCoords.length()) {
-                        val pt = geomCoords.optJSONArray(i) ?: continue
-                        if (pt.length() >= 2) {
-                            geometry.add(pt.getDouble(1) to pt.getDouble(0))
-                        }
-                    }
-                }
-
-                val steps = mutableListOf<RouteStep>()
-                val legs = routeObj.optJSONArray("legs")
-                if (legs != null && legs.length() > 0) {
-                    val stepsArr = legs.getJSONObject(0).optJSONArray("steps")
-                    if (stepsArr != null) {
-                        for (i in 0 until stepsArr.length()) {
-                            val stepObj = stepsArr.optJSONObject(i) ?: continue
-                            val maneuver = stepObj.optJSONObject("maneuver") ?: JSONObject()
-                            val mType = maneuver.optString("type", "continue")
-                            val mMod = maneuver.optString("modifier", "").takeIf { it.isNotBlank() }
-                            val mLoc = maneuver.optJSONArray("location")
-                            val mLon = mLoc?.optDouble(0, destLon) ?: destLon
-                            val mLat = mLoc?.optDouble(1, destLat) ?: destLat
-                            val roadName = stepObj.optString("name", "").trim()
-                            val stepDist = stepObj.optDouble("distance", 0.0)
-                            val stepDur = stepObj.optDouble("duration", 0.0)
-
-                            steps.add(
-                                RouteStep(
-                                    instruction = formatItalianInstruction(mType, mMod, roadName),
-                                    roadName = roadName.ifBlank { destLabel },
-                                    maneuverType = mType,
-                                    maneuverModifier = mMod,
-                                    distanceMeters = stepDist,
-                                    durationSeconds = stepDur,
-                                    maneuverLat = mLat,
-                                    maneuverLon = mLon,
-                                ),
-                            )
-                        }
-                    }
-                }
-
-                // Skip the trivial "depart" step if a real next turn exists right away.
-                val initialIndex = if (steps.size > 1 && steps[0].maneuverType == "depart") 1 else 0
-                val initialDistToManeuver = steps.getOrNull(0)?.distanceMeters ?: totalDistance
-
-                ActiveRoute(
-                    destinationLabel = destLabel,
-                    destinationLat = destLat,
-                    destinationLon = destLon,
-                    geometry = geometry,
-                    steps = steps,
-                    totalDistanceMeters = totalDistance,
-                    totalDurationSeconds = totalDuration,
-                    remainingDistanceMeters = totalDistance,
-                    remainingDurationSeconds = totalDuration,
-                    currentStepIndex = initialIndex,
-                    distanceToNextManeuverMeters = initialDistToManeuver,
-                )
+                parseOsrmJson(resp.body?.string().orEmpty(), destLat, destLon, destLabel)
             }
+        }.getOrNull()
+    }
+
+    private fun parseOsrmJson(
+        body: String,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+    ): ActiveRoute? {
+        return runCatching {
+            val root = JSONObject(body)
+            val routes = root.optJSONArray("routes") ?: return@runCatching null
+            if (routes.length() == 0) return@runCatching null
+            val routeObj = routes.getJSONObject(0)
+
+            val totalDistance = routeObj.optDouble("distance", 0.0)
+            val totalDuration = routeObj.optDouble("duration", 0.0)
+
+            val geomCoords = routeObj.optJSONObject("geometry")?.optJSONArray("coordinates")
+            val geometry = mutableListOf<Pair<Double, Double>>()
+            if (geomCoords != null) {
+                for (i in 0 until geomCoords.length()) {
+                    val pt = geomCoords.optJSONArray(i) ?: continue
+                    if (pt.length() >= 2) {
+                        geometry.add(pt.getDouble(1) to pt.getDouble(0))
+                    }
+                }
+            }
+
+            val steps = mutableListOf<RouteStep>()
+            val legs = routeObj.optJSONArray("legs")
+            if (legs != null && legs.length() > 0) {
+                val stepsArr = legs.getJSONObject(0).optJSONArray("steps")
+                if (stepsArr != null) {
+                    for (i in 0 until stepsArr.length()) {
+                        val stepObj = stepsArr.optJSONObject(i) ?: continue
+                        val maneuver = stepObj.optJSONObject("maneuver") ?: JSONObject()
+                        val mType = maneuver.optString("type", "continue")
+                        val mMod = maneuver.optString("modifier", "").takeIf { it.isNotBlank() }
+                        val mLoc = maneuver.optJSONArray("location")
+                        val mLon = mLoc?.optDouble(0, destLon) ?: destLon
+                        val mLat = mLoc?.optDouble(1, destLat) ?: destLat
+                        val roadName = stepObj.optString("name", "").trim()
+                        val stepDist = stepObj.optDouble("distance", 0.0)
+                        val stepDur = stepObj.optDouble("duration", 0.0)
+
+                        steps.add(
+                            RouteStep(
+                                instruction = formatItalianInstruction(mType, mMod, roadName),
+                                roadName = roadName.ifBlank { destLabel },
+                                maneuverType = mType,
+                                maneuverModifier = mMod,
+                                distanceMeters = stepDist,
+                                durationSeconds = stepDur,
+                                maneuverLat = mLat,
+                                maneuverLon = mLon,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val initialIndex = if (steps.size > 1 && steps[0].maneuverType == "depart") 1 else 0
+            val initialDistToManeuver = steps.getOrNull(0)?.distanceMeters ?: totalDistance
+
+            ActiveRoute(
+                destinationLabel = destLabel,
+                destinationLat = destLat,
+                destinationLon = destLon,
+                geometry = geometry,
+                steps = steps,
+                totalDistanceMeters = totalDistance,
+                totalDurationSeconds = totalDuration,
+                remainingDistanceMeters = totalDistance,
+                remainingDurationSeconds = totalDuration,
+                currentStepIndex = initialIndex,
+                distanceToNextManeuverMeters = initialDistToManeuver,
+            )
         }.getOrNull()
     }
 

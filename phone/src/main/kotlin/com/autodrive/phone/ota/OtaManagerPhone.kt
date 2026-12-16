@@ -21,6 +21,7 @@ import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NetworkConfig
 import com.autodrive.protocol.ProtocolJson
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -124,7 +125,8 @@ class OtaManagerPhone(
     private val appContext = context.applicationContext
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     private val otaCacheDir = File(appContext.cacheDir, "ota").apply { mkdirs() }
     private val cachedHeadunitApkFile = File(otaCacheDir, "headunit-release.apk")

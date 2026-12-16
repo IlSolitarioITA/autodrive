@@ -48,7 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.data.McuAudioUnlockMode
+import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.network.ConnectionState
 import com.autodrive.headunit.network.ServerStatus
@@ -64,7 +66,11 @@ fun HeadunitPhase1Screen(
     serverStateFlow: StateFlow<ConnectionState>,
     btAudioStateFlow: StateFlow<BluetoothAudioState>,
     proxyStateFlow: StateFlow<TabletProxyState>,
+    mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
+    volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH,
     installedApps: List<InstalledApp>,
+    onSelectMapThemeMode: (MapThemePreference) -> Unit = {},
+    onSelectVolumeControlTarget: (VolumeControlTarget) -> Unit = {},
     onStartWifiHost: (WifiHostMode) -> Unit,
     onStopWifiHost: () -> Unit,
     onStartServer: () -> Unit,
@@ -77,6 +83,8 @@ fun HeadunitPhase1Screen(
     onClearProxy: () -> Unit,
     onOpenWifiSettings: () -> Unit,
     onTestInternet: (String) -> Unit,
+    overlayPermissionGranted: Boolean = true,
+    onRequestOverlayPermission: () -> Unit = {},
     onRequestPermissions: () -> Unit,
 ) {
     val wifiState by wifiStateFlow.collectAsState()
@@ -112,6 +120,126 @@ fun HeadunitPhase1Screen(
                 )
                 OutlinedButton(onClick = onRequestPermissions) {
                     Text("Permissions")
+                }
+            }
+
+            if (!overlayPermissionGranted) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF3A1E1E),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Permesso 'Mostra sopra altre app' mancante: necessario per tornare automaticamente ad AutoDrive dopo Musica Bluetooth.",
+                            color = Color(0xFFFCA5A5),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        )
+                        Button(onClick = onRequestOverlayPermission) {
+                            Text("Abilita ora")
+                        }
+                    }
+                }
+            }
+
+            // Compact Preferences Bar: Map Theme (Auto/Giorno/Notte) + Volume Slider Control Target
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Tema Mappa:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val mapModes = listOf(
+                            MapThemePreference.AUTO to "Auto",
+                            MapThemePreference.DAY to "Giorno",
+                            MapThemePreference.NIGHT to "Notte",
+                        )
+                        for ((mode, label) in mapModes) {
+                            if (mapThemeMode == mode) {
+                                Button(
+                                    onClick = { onSelectMapThemeMode(mode) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSelectMapThemeMode(mode) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.weight(1.35f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Controllo Slider Volume:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val volModes = listOf(
+                            VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
+                            VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
+                        )
+                        for ((target, label) in volModes) {
+                            if (volumeControlTarget == target) {
+                                Button(
+                                    onClick = { onSelectVolumeControlTarget(target) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSelectVolumeControlTarget(target) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import com.autodrive.protocol.NetworkConfig
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,7 +54,8 @@ class LocalInternetProxyServer(
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val connectionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
     private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val activeCount = AtomicInteger(0)
@@ -348,15 +350,20 @@ class LocalInternetProxyServer(
 
     private fun openCellularSocket(host: String, port: Int): Socket? {
         val cellular = resolveCellularNetwork() ?: return null
-        return runCatching {
-            val addresses = cellular.getAllByName(host)
-            val targetAddress = addresses.firstOrNull { it is Inet4Address } ?: addresses.first()
-            val socket = cellular.socketFactory.createSocket()
-            socket.connect(InetSocketAddress(targetAddress, port), UPSTREAM_CONNECT_TIMEOUT_MS)
-            socket
-        }.onFailure { err ->
+        return try {
+            val addresses = runCatching { cellular.getAllByName(host) }.getOrNull()
+            val targetAddress = addresses?.firstOrNull { it is Inet4Address } ?: addresses?.firstOrNull()
+            if (targetAddress != null) {
+                val socket = cellular.socketFactory.createSocket()
+                socket.connect(InetSocketAddress(targetAddress, port), UPSTREAM_CONNECT_TIMEOUT_MS)
+                socket
+            } else {
+                cellular.socketFactory.createSocket(host, port)
+            }
+        } catch (err: Throwable) {
             _state.update { it.copy(lastError = "Upstream $host:$port failed: ${err.message}") }
-        }.getOrNull()
+            null
+        }
     }
 
     private fun resolveLocalWifiBindAddress(): InetAddress? {

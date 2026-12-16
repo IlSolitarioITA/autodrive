@@ -13,6 +13,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Base64
+import com.autodrive.headunit.data.HeadunitPreferences
+import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
@@ -47,6 +49,7 @@ data class HeadunitMediaUiState(
 class HeadunitMediaRepository(
     context: Context,
     private val server: AutoDriveServer,
+    private val preferences: HeadunitPreferences,
 ) {
     private val appContext = context.applicationContext
     private val audioManager =
@@ -54,6 +57,15 @@ class HeadunitMediaRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var lastTrackKey: String = ""
+
+    @Volatile
+    private var volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH
+
+    @Volatile
+    private var phoneVolume: Int = 8
+
+    @Volatile
+    private var phoneMaxVolume: Int = 15
 
     private val _mediaState = MutableStateFlow(
         HeadunitMediaUiState(
@@ -82,9 +94,21 @@ class HeadunitMediaRepository(
         registerLocalVolumeObservers()
 
         scope.launch {
+            preferences.settings.collect { settings ->
+                val changed = volumeControlTarget != settings.volumeControlTarget
+                volumeControlTarget = settings.volumeControlTarget
+                if (changed) {
+                    syncActiveVolumeToState()
+                }
+            }
+        }
+
+        scope.launch {
             server.incomingMessages.collect { message ->
-                if (message is AutoMessage.MediaState) {
-                    applyIncomingMediaState(message)
+                when (message) {
+                    is AutoMessage.MediaState -> applyIncomingMediaState(message)
+                    is AutoMessage.VolumeState -> applyIncomingVolumeState(message)
+                    else -> Unit
                 }
             }
         }
@@ -122,6 +146,7 @@ class HeadunitMediaRepository(
     }
 
     private fun syncLocalVolumeToState() {
+        if (volumeControlTarget != VolumeControlTarget.LOCAL_TABLET) return
         val currentVol = readLocalVolume()
         val maxVol = readLocalMaxVolume()
         _mediaState.update { state ->
@@ -129,6 +154,37 @@ class HeadunitMediaRepository(
                 state
             } else {
                 state.copy(volume = currentVol, maxVolume = maxVol)
+            }
+        }
+    }
+
+    private fun syncActiveVolumeToState() {
+        val (vol, max) = if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            phoneVolume.coerceIn(0, phoneMaxVolume) to phoneMaxVolume.coerceAtLeast(1)
+        } else {
+            readLocalVolume() to readLocalMaxVolume()
+        }
+        _mediaState.update { state ->
+            if (state.volume == vol && state.maxVolume == max) {
+                state
+            } else {
+                state.copy(volume = vol, maxVolume = max)
+            }
+        }
+    }
+
+    private fun applyIncomingVolumeState(incoming: AutoMessage.VolumeState) {
+        val max = incoming.max.coerceAtLeast(1)
+        val level = incoming.level.coerceIn(0, max)
+        phoneMaxVolume = max
+        phoneVolume = level
+        if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            _mediaState.update { state ->
+                if (state.volume == level && state.maxVolume == max) {
+                    state
+                } else {
+                    state.copy(volume = level, maxVolume = max)
+                }
             }
         }
     }
@@ -155,8 +211,16 @@ class HeadunitMediaRepository(
 
         lastTrackKey = trackKey
 
-        val localVol = readLocalVolume()
-        val localMaxVol = readLocalMaxVolume()
+        if (incoming.maxVolume > 0) {
+            phoneMaxVolume = incoming.maxVolume.coerceAtLeast(1)
+            phoneVolume = incoming.volume.coerceIn(0, phoneMaxVolume)
+        }
+
+        val (activeVol, activeMaxVol) = if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            phoneVolume to phoneMaxVolume
+        } else {
+            readLocalVolume() to readLocalMaxVolume()
+        }
 
         _mediaState.update {
             HeadunitMediaUiState(
@@ -166,8 +230,8 @@ class HeadunitMediaRepository(
                 isPlaying = incoming.isPlaying,
                 positionMs = incoming.positionMs,
                 durationMs = incoming.durationMs,
-                volume = localVol,
-                maxVolume = localMaxVol,
+                volume = activeVol,
+                maxVolume = activeMaxVol,
                 isFavorite = incoming.isFavorite,
                 artworkBitmap = nextBitmap,
                 palette = nextPalette,
@@ -190,6 +254,23 @@ class HeadunitMediaRepository(
     fun skipPrevious() = sendCommand(MediaAction.PREV)
 
     fun setVolume(level: Int) {
+        if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            val maxVol = phoneMaxVolume.coerceAtLeast(1)
+            val clamped = level.coerceIn(0, maxVol)
+            phoneVolume = clamped
+            _mediaState.update { state ->
+                if (state.volume == clamped && state.maxVolume == maxVol) {
+                    state
+                } else {
+                    state.copy(volume = clamped, maxVolume = maxVol)
+                }
+            }
+            scope.launch {
+                server.send(AutoMessage.SetVolume(level = clamped))
+            }
+            return
+        }
+
         val maxVol = readLocalMaxVolume()
         val clamped = level.coerceIn(0, maxVol)
         val before = readLocalVolume()
@@ -230,11 +311,21 @@ class HeadunitMediaRepository(
     }
 
     fun volumeUp() {
-        setVolume(readLocalVolume() + 1)
+        val current = if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            phoneVolume
+        } else {
+            readLocalVolume()
+        }
+        setVolume(current + 1)
     }
 
     fun volumeDown() {
-        setVolume(readLocalVolume() - 1)
+        val current = if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
+            phoneVolume
+        } else {
+            readLocalVolume()
+        }
+        setVolume(current - 1)
     }
 
     fun toggleFavorite() {

@@ -22,6 +22,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.autodrive.headunit.data.HeadunitPreferences
 import com.autodrive.headunit.data.McuAudioUnlockMode
+import com.autodrive.headunit.service.HeadunitCoreService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -385,13 +386,18 @@ class McuBluetoothAudioManager(
                 }
         }
 
-        delay(MCU_RETURN_DELAY_MS)
-
         if (returnToActivity != null) {
-            bringAutoDriveToFront(returnToActivity)
-            // Second check after 500ms to guarantee AutoDrive returns to foreground on slow MCU headunits.
-            delay(MCU_SECOND_RETURN_CHECK_MS)
-            bringAutoDriveToFront(returnToActivity)
+            // Check at 1200ms, 2200ms and 3200ms after launching BT Music; if AutoDrive is not
+            // in foreground yet, force MainActivity back to front.
+            val checkOffsetsMs = listOf(1_200L, 1_000L, 1_000L)
+            for (waitMs in checkOffsetsMs) {
+                delay(waitMs)
+                if (!HeadunitCoreService.isMainActivityResumed) {
+                    bringAutoDriveToFront(returnToActivity)
+                } else {
+                    break
+                }
+            }
         }
 
         _state.update {

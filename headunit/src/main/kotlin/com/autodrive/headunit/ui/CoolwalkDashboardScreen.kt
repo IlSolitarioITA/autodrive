@@ -44,7 +44,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.data.McuAudioUnlockMode
+import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.media.HeadunitMediaUiState
 import com.autodrive.headunit.navigation.NavigationUiState
@@ -85,7 +87,11 @@ fun CoolwalkDashboardScreen(
     placesFlow: StateFlow<List<SavedPlace>>,
     otaStateFlow: StateFlow<HeadunitOtaState>,
     voiceStateFlow: StateFlow<VoiceAssistantState>,
+    mapThemeMode: MapThemePreference,
+    volumeControlTarget: VolumeControlTarget,
     installedApps: List<InstalledApp>,
+    onSelectMapThemeMode: (MapThemePreference) -> Unit,
+    onSelectVolumeControlTarget: (VolumeControlTarget) -> Unit,
     onStartWifiHost: (WifiHostMode) -> Unit,
     onStopWifiHost: () -> Unit,
     onStartServer: () -> Unit,
@@ -207,6 +213,12 @@ fun CoolwalkDashboardScreen(
                                         navState = navState,
                                         places = places,
                                         expanded = false,
+                                        mapThemeMode = mapThemeMode,
+                                        onQuickToggleDayNight = { night ->
+                                            onSelectMapThemeMode(
+                                                if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
+                                            )
+                                        },
                                         proxyActive = proxyState.internetViaPhoneActive,
                                         proxyHost = proxyState.proxyHost,
                                         onNavigateQuery = onNavigateQuery,
@@ -259,6 +271,12 @@ fun CoolwalkDashboardScreen(
                                     navState = navState,
                                     places = places,
                                     expanded = true,
+                                    mapThemeMode = mapThemeMode,
+                                    onQuickToggleDayNight = { night ->
+                                        onSelectMapThemeMode(
+                                            if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
+                                        )
+                                    },
                                     proxyActive = proxyState.internetViaPhoneActive,
                                     proxyHost = proxyState.proxyHost,
                                     onNavigateQuery = onNavigateQuery,
@@ -335,7 +353,11 @@ fun CoolwalkDashboardScreen(
                                         serverStateFlow = serverStateFlow,
                                         btAudioStateFlow = btAudioStateFlow,
                                         proxyStateFlow = proxyStateFlow,
+                                        mapThemeMode = mapThemeMode,
+                                        volumeControlTarget = volumeControlTarget,
                                         installedApps = installedApps,
+                                        onSelectMapThemeMode = onSelectMapThemeMode,
+                                        onSelectVolumeControlTarget = onSelectVolumeControlTarget,
                                         onStartWifiHost = onStartWifiHost,
                                         onStopWifiHost = onStopWifiHost,
                                         onStartServer = onStartServer,
@@ -348,6 +370,8 @@ fun CoolwalkDashboardScreen(
                                         onClearProxy = onClearProxy,
                                         onOpenWifiSettings = onOpenWifiSettings,
                                         onTestInternet = onTestInternet,
+                                        overlayPermissionGranted = navState.overlayPermissionGranted,
+                                        onRequestOverlayPermission = onRequestOverlayPermission,
                                         onRequestPermissions = onRequestPermissions,
                                     )
                                 }

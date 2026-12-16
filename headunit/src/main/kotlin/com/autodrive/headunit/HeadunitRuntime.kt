@@ -34,7 +34,7 @@ class HeadunitRuntime private constructor(context: Context) {
         appVersionCode = BuildConfig.VERSION_CODE.toLong(),
     )
     val btAudioManager = McuBluetoothAudioManager(appContext, preferences)
-    val mediaRepository = HeadunitMediaRepository(appContext, server)
+    val mediaRepository = HeadunitMediaRepository(appContext, server, preferences)
     val notificationRepository = HeadunitNotificationRepository(server)
     val tabletProxyManager = TabletProxyManager(appContext)
     val favoritesRepository = FavoritesRepository(appContext, server)

@@ -2,7 +2,9 @@ package com.autodrive.phone
 
 import android.content.Context
 import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.media.PhoneVolumeController
 import com.autodrive.phone.navigation.FavoritesRepository
+import com.autodrive.phone.navigation.PhoneMapBridge
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.LocalInternetProxyServer
 import com.autodrive.phone.ota.OtaManagerPhone
@@ -19,6 +21,8 @@ class PhoneRuntime private constructor(context: Context) {
         cellularNetworkProvider = { connector.getCellularNetwork() },
     )
     val favoritesRepository = FavoritesRepository(appContext, connector)
+    val mapBridge = PhoneMapBridge(appContext, connector)
+    val volumeController = PhoneVolumeController(appContext, connector)
     val otaManager = OtaManagerPhone(appContext, preferences, connector)
     val remoteMicStreamer = PhoneRemoteMicStreamer(appContext, connector)
 

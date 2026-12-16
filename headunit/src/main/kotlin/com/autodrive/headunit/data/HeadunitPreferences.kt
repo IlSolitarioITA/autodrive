@@ -25,12 +25,25 @@ enum class McuAudioUnlockMode {
     DISABLED,
 }
 
+enum class MapThemePreference {
+    AUTO,
+    DAY,
+    NIGHT,
+}
+
+enum class VolumeControlTarget {
+    PHONE_BLUETOOTH,
+    LOCAL_TABLET,
+}
+
 data class HeadunitSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
     val btMusicPackage: String = "",
     val btMusicActivity: String = "",
     val mcuUnlockMode: McuAudioUnlockMode = McuAudioUnlockMode.AUTO,
+    val mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
+    val volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH,
     val hostMode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
     val wakeWordEnabled: Boolean = false,
 )
@@ -43,6 +56,8 @@ class HeadunitPreferences(private val context: Context) {
         val BT_MUSIC_PACKAGE = stringPreferencesKey("bt_music_package")
         val BT_MUSIC_ACTIVITY = stringPreferencesKey("bt_music_activity")
         val MCU_UNLOCK_MODE = stringPreferencesKey("mcu_unlock_mode")
+        val MAP_THEME_MODE = stringPreferencesKey("map_theme_mode")
+        val VOLUME_CONTROL_TARGET = stringPreferencesKey("volume_control_target")
         val HOST_MODE = stringPreferencesKey("host_mode")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
     }
@@ -54,12 +69,20 @@ class HeadunitPreferences(private val context: Context) {
         val mcuModeName = prefs[Keys.MCU_UNLOCK_MODE]
         val mcuUnlockMode = McuAudioUnlockMode.entries.firstOrNull { it.name == mcuModeName }
             ?: McuAudioUnlockMode.AUTO
+        val mapThemeName = prefs[Keys.MAP_THEME_MODE]
+        val mapThemeMode = MapThemePreference.entries.firstOrNull { it.name == mapThemeName }
+            ?: MapThemePreference.AUTO
+        val volumeTargetName = prefs[Keys.VOLUME_CONTROL_TARGET]
+        val volumeControlTarget = VolumeControlTarget.entries.firstOrNull { it.name == volumeTargetName }
+            ?: VolumeControlTarget.PHONE_BLUETOOTH
         HeadunitSettings(
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
             btMusicPackage = prefs[Keys.BT_MUSIC_PACKAGE].orEmpty(),
             btMusicActivity = prefs[Keys.BT_MUSIC_ACTIVITY].orEmpty(),
             mcuUnlockMode = mcuUnlockMode,
+            mapThemeMode = mapThemeMode,
+            volumeControlTarget = volumeControlTarget,
             hostMode = hostMode,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
         )
@@ -82,6 +105,18 @@ class HeadunitPreferences(private val context: Context) {
     suspend fun saveMcuUnlockMode(mode: McuAudioUnlockMode) {
         context.headunitDataStore.edit { prefs ->
             prefs[Keys.MCU_UNLOCK_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveMapThemeMode(mode: MapThemePreference) {
+        context.headunitDataStore.edit { prefs ->
+            prefs[Keys.MAP_THEME_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveVolumeControlTarget(target: VolumeControlTarget) {
+        context.headunitDataStore.edit { prefs ->
+            prefs[Keys.VOLUME_CONTROL_TARGET] = target.name
         }
     }
 

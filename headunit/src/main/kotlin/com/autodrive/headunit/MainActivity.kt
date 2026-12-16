@@ -13,14 +13,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
 import com.autodrive.headunit.audio.InstalledApp
+import com.autodrive.headunit.data.HeadunitSettings
+import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.navigation.QuickReturnOverlayService
 import com.autodrive.headunit.ui.AutomotiveDarkColorScheme
 import com.autodrive.headunit.ui.CoolwalkDashboardScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -35,11 +40,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.autodrive.headunit.service.HeadunitCoreService.setMainActivityResumed(true)
         if (::runtime.isInitialized) {
             runtime.btAudioManager.updateMainTaskId(taskId)
             runtime.mapsLauncher.refreshOverlayPermission()
             QuickReturnOverlayService.hide(applicationContext)
         }
+    }
+
+    override fun onPause() {
+        com.autodrive.headunit.service.HeadunitCoreService.setMainActivityResumed(false)
+        super.onPause()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -60,6 +71,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             var installedApps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
+            val settings by runtime.preferences.settings.collectAsState(initial = HeadunitSettings())
 
             LaunchedEffect(Unit) {
                 installedApps = runtime.btAudioManager.loadInstalledApps()
@@ -78,7 +90,15 @@ class MainActivity : ComponentActivity() {
                     placesFlow = runtime.favoritesRepository.places,
                     otaStateFlow = runtime.otaManager.state,
                     voiceStateFlow = runtime.voiceAssistant.state,
+                    mapThemeMode = settings.mapThemeMode,
+                    volumeControlTarget = settings.volumeControlTarget,
                     installedApps = installedApps,
+                    onSelectMapThemeMode = { mode ->
+                        lifecycleScope.launch { runtime.preferences.saveMapThemeMode(mode) }
+                    },
+                    onSelectVolumeControlTarget = { target ->
+                        lifecycleScope.launch { runtime.preferences.saveVolumeControlTarget(target) }
+                    },
                     onStartWifiHost = { mode ->
                         com.autodrive.headunit.service.HeadunitCoreService.startWifiHost(applicationContext, mode)
                     },

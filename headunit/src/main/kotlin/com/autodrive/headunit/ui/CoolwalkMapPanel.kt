@@ -61,6 +61,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.navigation.ActiveRoute
 import com.autodrive.headunit.navigation.NavigationUiState
 import com.autodrive.headunit.navigation.SearchResultPlace
@@ -90,8 +91,6 @@ private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/libe
 private const val MAP_NIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
 private const val ROUTE_SOURCE_ID = "autodrive-route-source"
 private const val ROUTE_LAYER_ID = "autodrive-route-layer"
-private const val MAP_PREFS_NAME = "headunit_map_prefs"
-private const val KEY_MAP_THEME_MODE = "map_theme_mode"
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
   "version": 8,
@@ -107,12 +106,6 @@ private const val FALLBACK_DARK_STYLE_JSON = """
 }
 """
 
-enum class MapThemeMode {
-    AUTO,
-    DAY,
-    NIGHT,
-}
-
 private enum class MapPlaceDialogMode {
     HOME,
     WORK,
@@ -124,6 +117,8 @@ fun CoolwalkMapPanel(
     navState: NavigationUiState,
     places: List<SavedPlace>,
     expanded: Boolean,
+    mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
+    onQuickToggleDayNight: (nightMode: Boolean) -> Unit = {},
     proxyActive: Boolean = false,
     proxyHost: String = "",
     onNavigateQuery: (String) -> Unit,
@@ -144,28 +139,20 @@ fun CoolwalkMapPanel(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val mapPrefs = remember(context) {
-        context.applicationContext.getSharedPreferences(MAP_PREFS_NAME, Context.MODE_PRIVATE)
-    }
 
     var searchQuery by remember { mutableStateOf("") }
     var dialogMode by remember { mutableStateOf<MapPlaceDialogMode?>(null) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapTilesLoaded by remember { mutableStateOf(false) }
-
-    var themeMode by remember {
-        val savedName = mapPrefs.getString(KEY_MAP_THEME_MODE, MapThemeMode.AUTO.name)
-        val initial = MapThemeMode.entries.firstOrNull { it.name == savedName } ?: MapThemeMode.AUTO
-        mutableStateOf(initial)
-    }
+    var usingFallbackStyle by remember { mutableStateOf(false) }
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
     }
 
     // Periodically recompute astronomical sunrise/sunset in AUTO mode (every 60s or on GPS update).
-    LaunchedEffect(themeMode, navState.currentLat, navState.currentLon) {
-        if (themeMode == MapThemeMode.AUTO) {
+    LaunchedEffect(mapThemeMode, navState.currentLat, navState.currentLon) {
+        if (mapThemeMode == MapThemePreference.AUTO) {
             while (true) {
                 autoIsNight = !SolarCalculator.isDaytime(navState.currentLat, navState.currentLon)
                 delay(60_000L)
@@ -173,10 +160,10 @@ fun CoolwalkMapPanel(
         }
     }
 
-    val effectiveNightMode = when (themeMode) {
-        MapThemeMode.AUTO -> autoIsNight
-        MapThemeMode.DAY -> false
-        MapThemeMode.NIGHT -> true
+    val effectiveNightMode = when (mapThemeMode) {
+        MapThemePreference.AUTO -> autoIsNight
+        MapThemePreference.DAY -> false
+        MapThemePreference.NIGHT -> true
     }
 
     val homePlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.HOME } }
@@ -188,8 +175,10 @@ fun CoolwalkMapPanel(
     }
 
     fun applyMapStyle(map: MapLibreMap, nightMode: Boolean, activeRoute: ActiveRoute?) {
+        usingFallbackStyle = false
         val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
         map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
+            mapTilesLoaded = true
             if (nightMode) {
                 enhanceNightRoadContrast(style)
             }
@@ -255,7 +244,9 @@ fun CoolwalkMapPanel(
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             onCreate(null)
             addOnDidFinishLoadingMapListener {
-                mapTilesLoaded = true
+                if (!usingFallbackStyle) {
+                    mapTilesLoaded = true
+                }
             }
             getMapAsync { map ->
                 mapRef = map
@@ -282,6 +273,7 @@ fun CoolwalkMapPanel(
 
                 addOnDidFailLoadingMapListener {
                     mapTilesLoaded = false
+                    usingFallbackStyle = true
                     map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                         enableGpsTrackingIfPermitted(context, map, style)
                         renderRouteOnStyle(style, navState.activeRoute)
@@ -301,10 +293,10 @@ fun CoolwalkMapPanel(
         lastAppliedNightMode = effectiveNightMode
     }
 
-    // Reload tiles when proxy becomes available.
-    LaunchedEffect(proxyHost, proxyActive) {
+    // Force real MapLibre style reload whenever phoneIp/proxy becomes available and tiles are not yet loaded.
+    LaunchedEffect(mapRef, proxyHost, proxyActive) {
         val map = mapRef
-        if (map != null && proxyHost.isNotBlank() && !mapTilesLoaded) {
+        if (map != null && proxyHost.isNotBlank() && (!mapTilesLoaded || usingFallbackStyle)) {
             applyMapStyle(map, effectiveNightMode, navState.activeRoute)
         }
     }
@@ -560,7 +552,7 @@ fun CoolwalkMapPanel(
                 }
             }
 
-            // Right-edge 3-state Auto/Giorno/Notte selector + GPS Recenter + discreet "Esterno" button
+            // Right-edge discrete Sun/Moon toggle + GPS Recenter + discreet "Esterno" button
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -568,17 +560,25 @@ fun CoolwalkMapPanel(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                MapThemeSelectorPill(
-                    selectedMode = themeMode,
-                    effectiveNightMode = effectiveNightMode,
-                    onSelectMode = { nextMode ->
-                        themeMode = nextMode
-                        mapPrefs.edit().putString(KEY_MAP_THEME_MODE, nextMode.name).apply()
-                        if (nextMode == MapThemeMode.AUTO) {
-                            autoIsNight = !SolarCalculator.isDaytime(navState.currentLat, navState.currentLon)
-                        }
-                    },
-                )
+                Surface(
+                    onClick = { onQuickToggleDayNight(!effectiveNightMode) },
+                    shape = CircleShape,
+                    color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                    border = BorderStroke(
+                        1.dp,
+                        if (effectiveNightMode) CoolwalkPalette.AccentCyan.copy(alpha = 0.55f) else Color(0x99FFB74D),
+                    ),
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (effectiveNightMode) CoolwalkIcons.Moon else CoolwalkIcons.Sun,
+                            contentDescription = if (effectiveNightMode) "Modalità Notte" else "Modalità Giorno",
+                            tint = if (effectiveNightMode) CoolwalkPalette.AccentCyan else Color(0xFFFFD54F),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
 
                 Surface(
                     onClick = { recenterOnGps(context, mapRef) },
@@ -843,50 +843,6 @@ private fun SearchResultsOverlayCard(
                         }
                         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MapThemeSelectorPill(
-    selectedMode: MapThemeMode,
-    effectiveNightMode: Boolean,
-    onSelectMode: (MapThemeMode) -> Unit,
-) {
-    Surface(
-        shape = CoolwalkPalette.PillShape,
-        color = CoolwalkPalette.ElevatedSurfaceTranslucent,
-        border = BorderStroke(
-            1.dp,
-            if (effectiveNightMode) CoolwalkPalette.AccentCyan.copy(alpha = 0.55f) else Color(0x99FFB74D),
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val options = listOf(
-                MapThemeMode.AUTO to "Auto",
-                MapThemeMode.DAY to "Giorno",
-                MapThemeMode.NIGHT to "Notte",
-            )
-            for ((mode, label) in options) {
-                val isSelected = selectedMode == mode
-                Surface(
-                    onClick = { onSelectMode(mode) },
-                    shape = CoolwalkPalette.PillShape,
-                    color = if (isSelected) CoolwalkPalette.AccentBlue else Color.Transparent,
-                ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) Color.White else CoolwalkPalette.TextSecondary,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    )
                 }
             }
         }

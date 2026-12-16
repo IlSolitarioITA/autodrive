@@ -174,4 +174,52 @@ sealed interface AutoMessage {
     data class VoiceAudioChunk(
         val pcmBase64: String,
     ) : AutoMessage
+
+    @Serializable
+    @SerialName("search_query")
+    data class SearchQuery(
+        val requestId: String,
+        val query: String,
+        val biasLat: Double? = null,
+        val biasLon: Double? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("search_response")
+    data class SearchResponse(
+        val requestId: String,
+        val rawJson: String,
+        val error: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("route_request")
+    data class RouteRequest(
+        val requestId: String,
+        val fromLat: Double,
+        val fromLon: Double,
+        val toLat: Double,
+        val toLon: Double,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("route_response")
+    data class RouteResponse(
+        val requestId: String,
+        val rawJson: String,
+        val error: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("volume_state")
+    data class VolumeState(
+        val level: Int,
+        val max: Int,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("set_volume")
+    data class SetVolume(
+        val level: Int,
+    ) : AutoMessage
 }

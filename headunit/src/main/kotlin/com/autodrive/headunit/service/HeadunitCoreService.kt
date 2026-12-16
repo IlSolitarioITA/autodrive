@@ -265,6 +265,14 @@ class HeadunitCoreService : Service() {
     }
 
     companion object {
+        @Volatile
+        var isMainActivityResumed: Boolean = false
+            private set
+
+        fun setMainActivityResumed(resumed: Boolean) {
+            isMainActivityResumed = resumed
+        }
+
         const val ACTION_START: String = "com.autodrive.headunit.action.START_CORE"
         const val ACTION_STOP: String = "com.autodrive.headunit.action.STOP_CORE"
         const val ACTION_START_WIFI: String = "com.autodrive.headunit.action.START_WIFI"

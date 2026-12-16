@@ -16,6 +16,7 @@ import com.autodrive.phone.MainActivity
 import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.WsClientStatus
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,7 +26,8 @@ import kotlinx.coroutines.launch
 
 class CompanionForegroundService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
     private lateinit var runtime: PhoneRuntime
 
     override fun onCreate() {
@@ -52,9 +54,9 @@ class CompanionForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                runtime.proxyServer.stop()
-                runtime.connector.disconnect()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { runtime.proxyServer.stop() }
+                runCatching { runtime.connector.disconnect() }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -86,8 +88,8 @@ class CompanionForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        runtime.proxyServer.stop()
-        runtime.connector.disconnect()
+        runCatching { runtime.proxyServer.stop() }
+        runCatching { runtime.connector.disconnect() }
         serviceScope.cancel()
         super.onDestroy()
     }
