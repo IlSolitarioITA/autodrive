@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -38,6 +39,30 @@ class HeadunitCoreService : Service() {
 
     private val needsPlayUnlockAfterDisconnect = AtomicBoolean(true)
     private var observersAttached = false
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    @Suppress("DEPRECATION")
+    private fun acquireHeadunitWifiLock() {
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AutoDrive:HeadunitWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseHeadunitWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -49,6 +74,7 @@ class HeadunitCoreService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                releaseHeadunitWifiLock()
                 runtime.btSppServer.stop()
                 runtime.wifiHostManager.stop()
                 runtime.server.stop()
@@ -112,6 +138,7 @@ class HeadunitCoreService : Service() {
                     ),
                 )
                 runtime.btAudioManager.startMonitoring(MainActivity::class.java)
+                acquireHeadunitWifiLock()
                 runtime.server.start()
                 runtime.btSppServer.start()
                 if (runtime.wifiHostManager.hasRequiredPermissions() &&
@@ -125,6 +152,7 @@ class HeadunitCoreService : Service() {
     }
 
     override fun onDestroy() {
+        releaseHeadunitWifiLock()
         runtime.btSppServer.stop()
         runtime.wifiHostManager.stop()
         runtime.server.stop()

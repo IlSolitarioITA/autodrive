@@ -13,7 +13,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
+import com.autodrive.phone.data.BondedBtDevice
 import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.WsClientStatus
@@ -42,12 +48,17 @@ class MainActivity : ComponentActivity() {
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
 
-        // Automatically clean stale sessions, wait 400ms, fetch fresh credentials via Bluetooth SPP
-        // (with immediate fallback to saved QR credentials) and start CompanionForegroundService on launch.
+        // Strict Bluetooth-driven auto-connect on manual app launch:
+        // Only auto-start searching/connecting if target car Bluetooth is currently connected.
+        // Otherwise stay idle in "In attesa del Bluetooth auto (...)" while keeping "Collega ora" available.
         lifecycleScope.launch(Dispatchers.IO) {
-            if (runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
-                runtime.proxyServer.stop()
-                runtime.connector.disconnectCleanly()
+            val carBtPrefs = runtime.carBluetoothPrefs
+            val autoBtEnabled = carBtPrefs.state.value.autoTriggerEnabled
+            val targetBtConnected = carBtPrefs.isAnyTargetBluetoothConnected()
+
+            if (autoBtEnabled && targetBtConnected && runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
+                runCatching { runtime.proxyServer.stop() }
+                runCatching { runtime.connector.disconnectCleanly() }
                 delay(400L)
 
                 val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
@@ -81,14 +92,36 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            var bondedBtDevices by remember { mutableStateOf<List<BondedBtDevice>>(emptyList()) }
+            var carBtConnected by remember { mutableStateOf(false) }
+
+            LaunchedEffect(Unit) {
+                bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
+                carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+            }
+
             MaterialTheme(colorScheme = PhoneAutomotiveColorScheme) {
                 PhonePhase1Screen(
                     settingsFlow = runtime.preferences.settings,
+                    carBluetoothFlow = runtime.carBluetoothPrefs.state,
+                    bondedBtDevices = bondedBtDevices,
+                    carBtConnected = carBtConnected,
                     connectionStateFlow = runtime.connector.state,
                     proxyStateFlow = runtime.proxyServer.state,
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
                     placesFlow = runtime.favoritesRepository.places,
                     otaStateFlow = runtime.otaManager.state,
+                    onToggleAutoCarBt = { enabled ->
+                        runtime.carBluetoothPrefs.setAutoTriggerEnabled(enabled)
+                    },
+                    onToggleTargetCarBtDevice = { dev ->
+                        runtime.carBluetoothPrefs.toggleTargetDevice(dev)
+                        carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+                    },
+                    onRefreshBondedBtDevices = {
+                        bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
+                        carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+                    },
                     onSaveConfig = { ssid, passphrase, hostOverride, useExistingWifi ->
                         lifecycleScope.launch {
                             runtime.preferences.saveWifiConfig(

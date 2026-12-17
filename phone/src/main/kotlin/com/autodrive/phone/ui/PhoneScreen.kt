@@ -15,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -62,6 +64,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.autodrive.phone.data.BondedBtDevice
+import com.autodrive.phone.data.CarBluetoothSettings
 import com.autodrive.phone.data.PhoneSettings
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.ProxyServerState
@@ -75,14 +79,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PhonePhase1Screen(
     settingsFlow: Flow<PhoneSettings>,
+    carBluetoothFlow: StateFlow<CarBluetoothSettings>,
+    bondedBtDevices: List<BondedBtDevice>,
+    carBtConnected: Boolean,
     connectionStateFlow: StateFlow<PhoneConnectionState>,
     proxyStateFlow: StateFlow<ProxyServerState>,
     mediaBridgeActiveFlow: StateFlow<Boolean>,
     placesFlow: StateFlow<List<SavedPlace>>,
     otaStateFlow: StateFlow<PhoneOtaState>,
+    onToggleAutoCarBt: (Boolean) -> Unit,
+    onToggleTargetCarBtDevice: (BondedBtDevice) -> Unit,
+    onRefreshBondedBtDevices: () -> Unit,
     onSaveConfig: (ssid: String, passphrase: String, hostOverride: String, useExistingWifi: Boolean) -> Unit,
     onStartService: (ssid: String, passphrase: String, hostOverride: String, useExistingWifi: Boolean) -> Unit,
     onStopService: () -> Unit,
@@ -98,6 +109,7 @@ fun PhonePhase1Screen(
     onOpenNotificationAccess: () -> Unit,
 ) {
     val savedSettings by settingsFlow.collectAsState(initial = PhoneSettings())
+    val carBtSettings by carBluetoothFlow.collectAsState()
     val state by connectionStateFlow.collectAsState()
     val proxyState by proxyStateFlow.collectAsState()
     val mediaBridgeActive by mediaBridgeActiveFlow.collectAsState()
@@ -287,6 +299,128 @@ fun PhonePhase1Screen(
                 },
                 onDisconnect = onStopService,
             )
+
+            // 2b. Compact Target Car Bluetooth Auto-Start/Stop Section
+            DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Bluetooth Auto per avvio automatico",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PhoneAutomotivePalette.TextPrimary,
+                            )
+                            val btStatusLine = when {
+                                !carBtSettings.autoTriggerEnabled ->
+                                    "Avvio automatico BT disattivato (usa Collega ora)"
+                                state.serviceRunning ->
+                                    "Bluetooth auto attivo (${carBtSettings.targetDisplayLabel})"
+                                carBtConnected ->
+                                    "Bluetooth auto rilevato (${carBtSettings.targetDisplayLabel})"
+                                else ->
+                                    "In attesa del Bluetooth auto (${carBtSettings.targetDisplayLabel})"
+                            }
+                            Text(
+                                text = btStatusLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (carBtConnected || state.serviceRunning) {
+                                    PhoneAutomotivePalette.AccentCyan
+                                } else {
+                                    PhoneAutomotivePalette.TextSecondary
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Surface(
+                            onClick = onRefreshBondedBtDevices,
+                            shape = PhoneAutomotivePalette.PillShape,
+                            color = Color.White.copy(alpha = 0.06f),
+                        ) {
+                            Text(
+                                text = "Aggiorna",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PhoneAutomotivePalette.AccentCyan,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Avvia e ferma ricerca automaticamente col Bluetooth auto",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PhoneAutomotivePalette.TextPrimary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                        )
+                        Switch(
+                            checked = carBtSettings.autoTriggerEnabled,
+                            onCheckedChange = onToggleAutoCarBt,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = PhoneAutomotivePalette.AccentBlue,
+                            ),
+                        )
+                    }
+
+                    if (bondedBtDevices.isEmpty()) {
+                        Text(
+                            text = "Nessun dispositivo Bluetooth abbinato visibile. Concedi il permesso Bluetooth o abbina l'auto dalle Impostazioni.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PhoneAutomotivePalette.TextMuted,
+                        )
+                    } else {
+                        val selectedAddrs = carBtSettings.selectedDevices.map { it.address.uppercase() }.toSet()
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (dev in bondedBtDevices) {
+                                val isSelected = dev.address.uppercase() in selectedAddrs
+                                Surface(
+                                    onClick = { onToggleTargetCarBtDevice(dev) },
+                                    shape = PhoneAutomotivePalette.PillShape,
+                                    color = if (isSelected) {
+                                        PhoneAutomotivePalette.AccentBlue
+                                    } else {
+                                        Color.White.copy(alpha = 0.06f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) {
+                                            PhoneAutomotivePalette.AccentCyan
+                                        } else {
+                                            PhoneAutomotivePalette.GlassBorderColor
+                                        },
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (isSelected) "✓ ${dev.name}" else dev.name,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // 3. Collapsible Wi-Fi Credentials Card
             DarkAutomotiveCard(

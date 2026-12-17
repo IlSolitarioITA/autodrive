@@ -1,6 +1,7 @@
 package com.autodrive.phone
 
 import android.content.Context
+import com.autodrive.phone.data.CarBluetoothPreferences
 import com.autodrive.phone.data.PhonePreferences
 import com.autodrive.phone.media.PhoneVolumeController
 import com.autodrive.phone.navigation.FavoritesRepository
@@ -14,6 +15,7 @@ class PhoneRuntime private constructor(context: Context) {
     private val appContext = context.applicationContext
 
     val preferences = PhonePreferences(appContext)
+    val carBluetoothPrefs = CarBluetoothPreferences(appContext)
     val connector = DualNetworkConnector(appContext)
     val proxyServer = LocalInternetProxyServer(
         context = appContext,

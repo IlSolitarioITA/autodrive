@@ -67,17 +67,27 @@ class BluetoothAutoConnectReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val runtime = PhoneRuntime.getInstance(appContext)
+                val carBtPrefs = runtime.carBluetoothPrefs
+
+                // Respect the user's auto-start/stop toggle and target car Bluetooth filter.
+                if (!carBtPrefs.state.value.autoTriggerEnabled) {
+                    return@launch
+                }
+                if (!carBtPrefs.matchesTargetDevice(btDevice)) {
+                    return@launch
+                }
 
                 if (isDisconnectedEvent) {
-                    runtime.proxyServer.stop()
-                    runtime.connector.disconnectCleanly()
+                    // Car turned off / target BT disconnected: immediately kill search loop, WS, proxy, and service.
+                    runCatching { runtime.proxyServer.stop() }
+                    runCatching { runtime.connector.disconnectCleanly() }
                     runCatching { CompanionForegroundService.stop(appContext) }
                     return@launch
                 }
 
-                // Always clean up any stale socket/network callback before reconnecting.
-                runtime.proxyServer.stop()
-                runtime.connector.disconnectCleanly()
+                // Car turned on / target BT connected: clean up stale sockets, settle 400ms, then connect.
+                runCatching { runtime.proxyServer.stop() }
+                runCatching { runtime.connector.disconnectCleanly() }
                 delay(400L)
 
                 // 1. Try fetching fresh credentials from the tablet via Bluetooth SPP RFCOMM.

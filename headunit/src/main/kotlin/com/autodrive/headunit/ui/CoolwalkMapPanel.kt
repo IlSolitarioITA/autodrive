@@ -8,7 +8,10 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -42,13 +45,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -88,7 +94,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
-private const val MAP_NIGHT_STYLE_URL = "https://tiles.openfreemap.org/styles/dark"
+private const val MAP_NIGHT_STYLE_URL = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
+private const val DRIVING_ZOOM = 16.8
+private const val DRIVING_TILT = 45.0
 private const val ROUTE_SOURCE_ID = "autodrive-route-source"
 private const val ROUTE_LAYER_ID = "autodrive-route-layer"
 private const val FALLBACK_DARK_STYLE_JSON = """
@@ -105,6 +113,11 @@ private const val FALLBACK_DARK_STYLE_JSON = """
   ]
 }
 """
+
+private enum class MapOrientationMode {
+    HEADING_UP,
+    NORTH_UP,
+}
 
 private enum class MapPlaceDialogMode {
     HOME,
@@ -144,7 +157,13 @@ fun CoolwalkMapPanel(
     var dialogMode by remember { mutableStateOf<MapPlaceDialogMode?>(null) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapTilesLoaded by remember { mutableStateOf(false) }
-    var usingFallbackStyle by remember { mutableStateOf(false) }
+    var styleLoadFailed by remember { mutableStateOf(false) }
+
+    var isTrackingGps by remember { mutableStateOf(true) }
+    var orientationMode by remember { mutableStateOf(MapOrientationMode.HEADING_UP) }
+    var currentBearing by remember { mutableFloatStateOf(0f) }
+    var lastGpsLat by remember { mutableStateOf(navState.currentLat) }
+    var lastGpsLon by remember { mutableStateOf(navState.currentLon) }
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
@@ -174,11 +193,36 @@ fun CoolwalkMapPanel(
             .take(5)
     }
 
+    fun animateToDrivingCamera(
+        map: MapLibreMap?,
+        lat: Double?,
+        lon: Double?,
+        mode: MapOrientationMode,
+        bearingDeg: Float,
+        durationMs: Int = 550,
+    ) {
+        if (map == null || lat == null || lon == null) return
+        val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+        val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+        map.animateCamera(
+            CameraUpdateFactory.newCameraPosition(
+                CameraPosition.Builder()
+                    .target(LatLng(lat, lon))
+                    .zoom(DRIVING_ZOOM)
+                    .tilt(targetTilt)
+                    .bearing(targetBearing)
+                    .build(),
+            ),
+            durationMs,
+        )
+    }
+
     fun applyMapStyle(map: MapLibreMap, nightMode: Boolean, activeRoute: ActiveRoute?) {
-        usingFallbackStyle = false
+        styleLoadFailed = false
         val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
         map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
             mapTilesLoaded = true
+            styleLoadFailed = false
             if (nightMode) {
                 enhanceNightRoadContrast(style)
             }
@@ -187,7 +231,7 @@ fun CoolwalkMapPanel(
         }
     }
 
-    // Track real GPS updates for turn-by-turn progress, rerouting (>50m), and NOAA solar calculation.
+    // Track real GPS updates for turn-by-turn progress, Heading-Up camera, rerouting (>50m), and NOAA solar calculation.
     DisposableEffect(context) {
         val fineGranted = ContextCompat.checkSelfPermission(
             context,
@@ -201,7 +245,21 @@ fun CoolwalkMapPanel(
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
+                lastGpsLat = location.latitude
+                lastGpsLon = location.longitude
+                if (location.hasBearing() && location.speed > 1.5f) {
+                    currentBearing = location.bearing
+                }
                 onUpdateGpsLocation(location.latitude, location.longitude)
+                if (isTrackingGps) {
+                    animateToDrivingCamera(
+                        map = mapRef,
+                        lat = location.latitude,
+                        lon = location.longitude,
+                        mode = orientationMode,
+                        bearingDeg = currentBearing,
+                    )
+                }
             }
 
             @Deprecated("Deprecated in Java")
@@ -213,13 +271,28 @@ fun CoolwalkMapPanel(
                 val lastKnown = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                     ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
                 if (lastKnown != null) {
+                    lastGpsLat = lastKnown.latitude
+                    lastGpsLon = lastKnown.longitude
+                    if (lastKnown.hasBearing() && lastKnown.speed > 1.5f) {
+                        currentBearing = lastKnown.bearing
+                    }
                     onUpdateGpsLocation(lastKnown.latitude, lastKnown.longitude)
+                    if (isTrackingGps) {
+                        animateToDrivingCamera(
+                            map = mapRef,
+                            lat = lastKnown.latitude,
+                            lon = lastKnown.longitude,
+                            mode = orientationMode,
+                            bearingDeg = currentBearing,
+                            durationMs = 650,
+                        )
+                    }
                 }
                 if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                     locationManager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
-                        2_000L,
-                        3f,
+                        1_500L,
+                        2f,
                         listener,
                     )
                 } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
@@ -244,7 +317,7 @@ fun CoolwalkMapPanel(
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             onCreate(null)
             addOnDidFinishLoadingMapListener {
-                if (!usingFallbackStyle) {
+                if (!styleLoadFailed) {
                     mapTilesLoaded = true
                 }
             }
@@ -253,27 +326,33 @@ fun CoolwalkMapPanel(
                 map.uiSettings.apply {
                     isAttributionEnabled = false
                     isLogoEnabled = false
-                    isCompassEnabled = true
+                    isCompassEnabled = false
                 }
+                val initialLat = lastGpsLat ?: navState.currentLat ?: 45.4642
+                val initialLon = lastGpsLon ?: navState.currentLon ?: 9.1900
                 map.cameraPosition = CameraPosition.Builder()
-                    .target(LatLng(45.4642, 9.1900))
-                    .zoom(14.5)
-                    .tilt(35.0)
+                    .target(LatLng(initialLat, initialLon))
+                    .zoom(DRIVING_ZOOM)
+                    .tilt(if (orientationMode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0)
+                    .bearing(if (orientationMode == MapOrientationMode.HEADING_UP) currentBearing.toDouble() else 0.0)
                     .build()
 
                 map.addOnMapClickListener {
                     onMapInteraction()
                     false
                 }
-                map.addOnCameraMoveStartedListener {
-                    onMapInteraction()
+                map.addOnCameraMoveStartedListener { reason ->
+                    if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                        isTrackingGps = false
+                        onMapInteraction()
+                    }
                 }
 
                 applyMapStyle(map, effectiveNightMode, navState.activeRoute)
 
                 addOnDidFailLoadingMapListener {
                     mapTilesLoaded = false
-                    usingFallbackStyle = true
+                    styleLoadFailed = true
                     map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                         enableGpsTrackingIfPermitted(context, map, style)
                         renderRouteOnStyle(style, navState.activeRoute)
@@ -283,7 +362,7 @@ fun CoolwalkMapPanel(
         }
     }
 
-    // Apply real style reload whenever Day/Night state changes (manual or astronomical Auto).
+    // Apply real style reload ONLY when Day/Night state actually changes (manual or astronomical Auto).
     var lastAppliedNightMode by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(mapRef, effectiveNightMode) {
         val map = mapRef ?: return@LaunchedEffect
@@ -293,11 +372,25 @@ fun CoolwalkMapPanel(
         lastAppliedNightMode = effectiveNightMode
     }
 
-    // Force real MapLibre style reload whenever phoneIp/proxy becomes available and tiles are not yet loaded.
+    // When phone connects and configures proxy, reload style ONLY if a previous style load failed.
     LaunchedEffect(mapRef, proxyHost, proxyActive) {
         val map = mapRef
-        if (map != null && proxyHost.isNotBlank() && (!mapTilesLoaded || usingFallbackStyle)) {
+        if (map != null && proxyHost.isNotBlank() && styleLoadFailed) {
             applyMapStyle(map, effectiveNightMode, navState.activeRoute)
+        }
+    }
+
+    // Auto-center immediately once mapRef becomes ready and we have a valid GPS fix.
+    LaunchedEffect(mapRef, lastGpsLat, lastGpsLon) {
+        val map = mapRef ?: return@LaunchedEffect
+        if (isTrackingGps && lastGpsLat != null && lastGpsLon != null) {
+            animateToDrivingCamera(
+                map = map,
+                lat = lastGpsLat,
+                lon = lastGpsLon,
+                mode = orientationMode,
+                bearingDeg = currentBearing,
+            )
         }
     }
 
@@ -552,7 +645,7 @@ fun CoolwalkMapPanel(
                 }
             }
 
-            // Right-edge discrete Sun/Moon toggle + GPS Recenter + discreet "Esterno" button
+            // Right-edge discrete Sun/Moon + Compass + Recenter + discreet "Esterno" button
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -580,20 +673,142 @@ fun CoolwalkMapPanel(
                     }
                 }
 
+                // Google Maps-style Compass button: toggles Heading-Up <-> North-Up
+                val needleRotation by animateFloatAsState(
+                    targetValue = if (orientationMode == MapOrientationMode.NORTH_UP) 0f else -currentBearing,
+                    animationSpec = tween(durationMillis = 350),
+                    label = "compassNeedle",
+                )
                 Surface(
-                    onClick = { recenterOnGps(context, mapRef) },
+                    onClick = {
+                        val nextMode = if (orientationMode == MapOrientationMode.HEADING_UP) {
+                            MapOrientationMode.NORTH_UP
+                        } else {
+                            MapOrientationMode.HEADING_UP
+                        }
+                        orientationMode = nextMode
+                        isTrackingGps = true
+                        val lat = lastGpsLat ?: navState.currentLat
+                        val lon = lastGpsLon ?: navState.currentLon
+                        if (lat != null && lon != null) {
+                            animateToDrivingCamera(
+                                map = mapRef,
+                                lat = lat,
+                                lon = lon,
+                                mode = nextMode,
+                                bearingDeg = currentBearing,
+                            )
+                        } else {
+                            mapRef?.let { m ->
+                                val cur = m.cameraPosition
+                                m.animateCamera(
+                                    CameraUpdateFactory.newCameraPosition(
+                                        CameraPosition.Builder(cur)
+                                            .tilt(if (nextMode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0)
+                                            .bearing(if (nextMode == MapOrientationMode.HEADING_UP) currentBearing.toDouble() else 0.0)
+                                            .build(),
+                                    ),
+                                    450,
+                                )
+                            }
+                        }
+                    },
                     shape = CircleShape,
                     color = CoolwalkPalette.ElevatedSurfaceTranslucent,
-                    border = BorderStroke(1.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.45f)),
+                    border = BorderStroke(
+                        1.dp,
+                        if (orientationMode == MapOrientationMode.HEADING_UP) {
+                            CoolwalkPalette.AccentCyan.copy(alpha = 0.55f)
+                        } else {
+                            CoolwalkPalette.GlassBorderColor
+                        },
+                    ),
                     modifier = Modifier.size(44.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = CoolwalkIcons.Navigation,
-                            contentDescription = "Centra GPS",
-                            tint = CoolwalkPalette.AccentCyan,
-                            modifier = Modifier.size(20.dp),
+                        CompassNeedleGraphic(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .rotate(needleRotation),
                         )
+                    }
+                }
+
+                // Recenter button: prominent "Ricentra" pill when user manually panned away, circular icon otherwise
+                if (!isTrackingGps) {
+                    Surface(
+                        onClick = {
+                            isTrackingGps = true
+                            val lat = lastGpsLat ?: navState.currentLat
+                            val lon = lastGpsLon ?: navState.currentLon
+                            if (lat != null && lon != null) {
+                                animateToDrivingCamera(
+                                    map = mapRef,
+                                    lat = lat,
+                                    lon = lon,
+                                    mode = orientationMode,
+                                    bearingDeg = currentBearing,
+                                    durationMs = 600,
+                                )
+                            } else {
+                                recenterOnGps(context, mapRef)
+                            }
+                        },
+                        shape = CoolwalkPalette.PillShape,
+                        color = CoolwalkPalette.AccentBlue,
+                        border = BorderStroke(1.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.75f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = CoolwalkIcons.Navigation,
+                                contentDescription = "Ricentra",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Ricentra",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = {
+                            isTrackingGps = true
+                            val lat = lastGpsLat ?: navState.currentLat
+                            val lon = lastGpsLon ?: navState.currentLon
+                            if (lat != null && lon != null) {
+                                animateToDrivingCamera(
+                                    map = mapRef,
+                                    lat = lat,
+                                    lon = lon,
+                                    mode = orientationMode,
+                                    bearingDeg = currentBearing,
+                                    durationMs = 600,
+                                )
+                            } else {
+                                recenterOnGps(context, mapRef)
+                            }
+                        },
+                        shape = CircleShape,
+                        color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                        border = BorderStroke(1.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = CoolwalkIcons.Navigation,
+                                contentDescription = "Centra GPS",
+                                tint = CoolwalkPalette.AccentCyan,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
 
@@ -846,6 +1061,35 @@ private fun SearchResultsOverlayCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompassNeedleGraphic(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val halfW = size.width * 0.22f
+        val tipTop = size.height * 0.08f
+        val tipBottom = size.height * 0.92f
+
+        // North needle (red)
+        val northPath = Path().apply {
+            moveTo(cx, tipTop)
+            lineTo(cx - halfW, cy)
+            lineTo(cx + halfW, cy)
+            close()
+        }
+        drawPath(northPath, color = Color(0xFFEF4444))
+
+        // South needle (light silver)
+        val southPath = Path().apply {
+            moveTo(cx, tipBottom)
+            lineTo(cx - halfW, cy)
+            lineTo(cx + halfW, cy)
+            close()
+        }
+        drawPath(southPath, color = Color(0xFFD1D5DB))
     }
 }
 

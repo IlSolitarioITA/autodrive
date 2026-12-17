@@ -117,6 +117,29 @@ class DualNetworkConnector(
     private val wifiManager =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    @Suppress("DEPRECATION")
+    private val wifiLock: WifiManager.WifiLock? = runCatching {
+        wifiManager?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AutoDrive:PhoneWifiLock")?.apply {
+            setReferenceCounted(false)
+        }
+    }.getOrNull()
+
+    private fun acquireWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == false) {
+                wifiLock.acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock.release()
+            }
+        }
+    }
+
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
     private var wsLoopJob: Job? = null
@@ -247,6 +270,7 @@ class DualNetworkConnector(
         }
 
         localWifiNetwork = null
+        releaseWifiLock()
 
         wifiCallback?.let { cb ->
             runCatching { connectivityManager.unregisterNetworkCallback(cb) }
@@ -280,6 +304,7 @@ class DualNetworkConnector(
         }
 
         localWifiNetwork = null
+        releaseWifiLock()
 
         wifiCallback?.let { cb ->
             runCatching { connectivityManager.unregisterNetworkCallback(cb) }
@@ -378,6 +403,7 @@ class DualNetworkConnector(
         wifiConnectTimeoutJob?.cancel()
         wifiConnectTimeoutJob = null
         localWifiNetwork = network
+        acquireWifiLock()
         val linkProperties = connectivityManager.getLinkProperties(network)
         val gatewayIp = resolveGatewayIp(linkProperties)
 
@@ -443,6 +469,7 @@ class DualNetworkConnector(
             override fun onLost(network: Network) {
                 if (localWifiNetwork == network) {
                     localWifiNetwork = null
+                    releaseWifiLock()
                     wsLoopJob?.cancel()
                     activeSession = null
                     _state.update {
