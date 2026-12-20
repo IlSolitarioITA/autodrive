@@ -18,6 +18,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val runtime = PhoneRuntime.getInstance(applicationContext)
         if (!runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) return
         if (!runtime.carBluetoothPrefs.matchesTarget(address)) return
+        runtime.carBluetoothPrefs.setLastKnownTargetConnected(true)
         CompanionForegroundService.startAutoConnect(applicationContext)
     }
 
@@ -28,6 +29,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val mac = associationInfo.deviceMacAddress?.toString()
         val name = associationInfo.displayName?.toString()
         if (!runtime.carBluetoothPrefs.matchesTarget(mac, name)) return
+        runtime.carBluetoothPrefs.setLastKnownTargetConnected(true)
         CompanionForegroundService.startAutoConnect(applicationContext)
     }
 
@@ -36,6 +38,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val runtime = PhoneRuntime.getInstance(applicationContext)
         if (!runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) return
         if (!runtime.carBluetoothPrefs.matchesTarget(address)) return
+        runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 
@@ -46,6 +49,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val mac = associationInfo.deviceMacAddress?.toString()
         val name = associationInfo.displayName?.toString()
         if (!runtime.carBluetoothPrefs.matchesTarget(mac, name)) return
+        runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 }

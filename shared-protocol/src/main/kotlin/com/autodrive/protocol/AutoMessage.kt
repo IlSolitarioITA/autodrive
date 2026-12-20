@@ -43,6 +43,12 @@ enum class PlaceCategory {
 }
 
 @Serializable
+enum class VoiceMicMode {
+    TABLET,
+    PHONE,
+}
+
+@Serializable
 data class SavedPlace(
     val id: String,
     val label: String,
@@ -87,6 +93,7 @@ sealed interface AutoMessage {
     @SerialName("heartbeat")
     data class Heartbeat(
         val timestamp: Long,
+        val carBluetoothConnected: Boolean? = null,
     ) : AutoMessage
 
     @Serializable
@@ -193,6 +200,26 @@ sealed interface AutoMessage {
     ) : AutoMessage
 
     @Serializable
+    @SerialName("set_voice_mic_mode")
+    data class SetVoiceMicMode(
+        val mode: VoiceMicMode,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("trigger_manual_voice_listen")
+    data class TriggerManualVoiceListen(
+        val timestamp: Long = 0L,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_transcript")
+    data class VoiceTranscript(
+        val text: String,
+        val isFinal: Boolean = true,
+        val error: String? = null,
+    ) : AutoMessage
+
+    @Serializable
     @SerialName("search_query")
     data class SearchQuery(
         val requestId: String,
@@ -261,5 +288,21 @@ sealed interface AutoMessage {
     data class PlayMediaItem(
         val mediaId: String,
         val queueId: Long? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("search_and_play_music")
+    data class SearchAndPlayMusic(
+        val query: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("location_update")
+    data class LocationUpdate(
+        val lat: Double,
+        val lon: Double,
+        val speedMps: Float = 0f,
+        val bearing: Float = 0f,
+        val accuracy: Float = 0f,
     ) : AutoMessage
 }

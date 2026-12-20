@@ -5,6 +5,7 @@ import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.PlaceCategory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -35,6 +36,12 @@ class VoiceCommandParserTest {
 
         val volDown = assertIs<VoiceIntent.Media>(VoiceCommandParser.parse("abbassa il volume"))
         assertEquals(MediaAction.VOLUME_DOWN, volDown.command.action)
+
+        val playSong = assertIs<VoiceIntent.PlayMusicQuery>(VoiceCommandParser.parse("Ehi Jarvis metti Blinding Lights"))
+        assertEquals("blinding lights", playSong.query)
+
+        val playSong2 = assertIs<VoiceIntent.PlayMusicQuery>(VoiceCommandParser.parse("riproduci Vasco Rossi"))
+        assertEquals("vasco rossi", playSong2.query)
     }
 
     @Test
@@ -64,7 +71,8 @@ class VoiceCommandParserTest {
         assertTrue(VoiceCommandParser.containsWakeWord("ei jarvis pausa"))
         assertTrue(VoiceCommandParser.containsWakeWord("ehi giarvis"))
         assertTrue(VoiceCommandParser.containsWakeWord("hey giarvis"))
-        assertTrue(VoiceCommandParser.containsWakeWord("jarvis avanti"))
-        assertTrue(VoiceCommandParser.containsWakeWord("giarvis"))
+        // Single-word triggers must NOT match to avoid false positives during music playback.
+        assertFalse(VoiceCommandParser.containsWakeWord("jarvis avanti"))
+        assertFalse(VoiceCommandParser.containsWakeWord("giarvis"))
     }
 }

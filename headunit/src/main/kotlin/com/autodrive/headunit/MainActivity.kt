@@ -187,6 +187,7 @@ class MainActivity : ComponentActivity() {
                     onNavigateLibraryBack = { runtime.mediaRepository.navigateLibraryBack() },
                     onPlayLibraryItem = { id -> runtime.mediaRepository.playLibraryItem(id) },
                     onPlayQueueItem = { qId, mId -> runtime.mediaRepository.playQueueItem(qId, mId) },
+                    onSearchAndPlayMusic = { query -> runtime.mediaRepository.searchAndPlayMusic(query) },
                 )
             }
         }

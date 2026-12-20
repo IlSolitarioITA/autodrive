@@ -47,8 +47,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.text.Normalizer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 class MediaBridgeListener :
@@ -62,6 +66,12 @@ class MediaBridgeListener :
         val timestamp: Long,
     )
 
+    private data class IndexedTrack(
+        val mediaId: String,
+        val title: String,
+        val artist: String,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private lateinit var runtime: PhoneRuntime
@@ -72,6 +82,13 @@ class MediaBridgeListener :
     private var volumeReceiverRegistered: Boolean = false
     private var mediaBrowser: MediaBrowserCompat? = null
     private var mediaBrowserPackage: String? = null
+    private val indexedLibraryTracks = CopyOnWriteArrayList<IndexedTrack>()
+    private val nonEmptyBrowsableIds = ConcurrentHashMap.newKeySet<String>()
+    private val emptyOrFailedBrowsableIds = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var indexedPackageName: String = ""
+    private var libraryIndexJob: Job? = null
 
     @Volatile
     private var allowedPackages: Set<String> = PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES
@@ -250,6 +267,7 @@ class MediaBridgeListener :
                     is AutoMessage.NotificationAction -> handleNotificationAction(message)
                     is AutoMessage.RequestMediaLibrary -> launch { handleRequestMediaLibrary(message) }
                     is AutoMessage.PlayMediaItem -> handlePlayMediaItem(message)
+                    is AutoMessage.SearchAndPlayMusic -> launch { handleSearchAndPlayMusic(message.query) }
                     else -> Unit
                 }
             }
@@ -288,17 +306,258 @@ class MediaBridgeListener :
             return
         }
 
-        val (supportsBrowsing, libraryItems) = browseActiveMediaService(pkg, request.parentId)
+        val (supportsBrowsing, rawItems) = browseActiveMediaService(pkg, request.parentId)
+
+        // Filter out unusable / empty / inaccessible folders so the UI shows only real playable items
+        // or categories that actually yield playable content.
+        val filteredItems = if (request.parentId.isNullOrBlank()) {
+            filterValidRootItems(pkg, rawItems)
+        } else {
+            rawItems.filter { it.isPlayable || (it.isBrowsable && it.mediaId !in emptyOrFailedBrowsableIds) }
+        }
+
+        // Kick off background indexing of accessible library nodes for Level-1 fuzzy search.
+        triggerBackgroundLibraryIndexing(pkg)
 
         runtime.connector.send(
             AutoMessage.MediaLibraryResponse(
                 appName = appName,
                 parentId = request.parentId,
-                items = libraryItems,
+                items = filteredItems,
                 supportsBrowsing = supportsBrowsing,
                 queueItems = queueItems,
             ),
         )
+    }
+
+    private suspend fun filterValidRootItems(
+        packageName: String,
+        rawItems: List<MediaLibraryItem>,
+    ): List<MediaLibraryItem> {
+        val result = mutableListOf<MediaLibraryItem>()
+        for (item in rawItems) {
+            if (item.isPlayable) {
+                result.add(item)
+                continue
+            }
+            if (!item.isBrowsable) continue
+            if (item.mediaId in emptyOrFailedBrowsableIds) continue
+            if (item.mediaId in nonEmptyBrowsableIds) {
+                result.add(item)
+                continue
+            }
+            // Probe root category quickly to hide empty/inaccessible folders automatically.
+            val (ok, children) = browseActiveMediaService(packageName, item.mediaId)
+            val usableChildren = children.filter { it.isPlayable || it.isBrowsable }
+            if (ok && usableChildren.isNotEmpty()) {
+                nonEmptyBrowsableIds.add(item.mediaId)
+                cachePlayableItems(usableChildren)
+                result.add(item)
+            } else {
+                emptyOrFailedBrowsableIds.add(item.mediaId)
+            }
+        }
+        return result
+    }
+
+    private fun cachePlayableItems(items: List<MediaLibraryItem>) {
+        if (indexedLibraryTracks.size >= MAX_INDEXED_TRACKS) return
+        val existingIds = indexedLibraryTracks.map { it.mediaId }.toHashSet()
+        for (item in items) {
+            if (!item.isPlayable || item.mediaId.isBlank() || item.title.isBlank()) continue
+            if (existingIds.add(item.mediaId)) {
+                indexedLibraryTracks.add(
+                    IndexedTrack(
+                        mediaId = item.mediaId,
+                        title = item.title,
+                        artist = item.subtitle,
+                    ),
+                )
+                if (indexedLibraryTracks.size >= MAX_INDEXED_TRACKS) break
+            }
+        }
+    }
+
+    private fun triggerBackgroundLibraryIndexing(packageName: String) {
+        if (packageName.isBlank()) return
+        if (indexedPackageName == packageName && (libraryIndexJob?.isActive == true || indexedLibraryTracks.isNotEmpty())) {
+            return
+        }
+        indexedPackageName = packageName
+        indexedLibraryTracks.clear()
+        nonEmptyBrowsableIds.clear()
+        emptyOrFailedBrowsableIds.clear()
+
+        libraryIndexJob?.cancel()
+        libraryIndexJob = scope.launch {
+            runCatching {
+                val (rootOk, rootItems) = browseActiveMediaService(packageName, null)
+                if (!rootOk || rootItems.isEmpty()) return@launch
+                cachePlayableItems(rootItems)
+
+                val browsableRoots = rootItems.filter { it.isBrowsable }.take(12)
+                for (rootCat in browsableRoots) {
+                    if (indexedLibraryTracks.size >= MAX_INDEXED_TRACKS) break
+                    val (catOk, children) = browseActiveMediaService(packageName, rootCat.mediaId)
+                    val usable = children.filter { it.isPlayable || it.isBrowsable }
+                    if (catOk && usable.isNotEmpty()) {
+                        nonEmptyBrowsableIds.add(rootCat.mediaId)
+                        cachePlayableItems(usable)
+                        // Descend one more level into playlists/albums if present.
+                        for (sub in usable.filter { it.isBrowsable }.take(6)) {
+                            if (indexedLibraryTracks.size >= MAX_INDEXED_TRACKS) break
+                            val (subOk, subChildren) = browseActiveMediaService(packageName, sub.mediaId)
+                            if (subOk && subChildren.isNotEmpty()) {
+                                nonEmptyBrowsableIds.add(sub.mediaId)
+                                cachePlayableItems(subChildren)
+                            } else {
+                                emptyOrFailedBrowsableIds.add(sub.mediaId)
+                            }
+                        }
+                    } else {
+                        emptyOrFailedBrowsableIds.add(rootCat.mediaId)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Two-level intelligent music search:
+     * Level 1: Fuzzy match (>= 70%) against cached library/history/liked tracks -> playFromMediaId.
+     * Level 2: Fallback to active app global catalog search -> playFromSearch.
+     */
+    private suspend fun handleSearchAndPlayMusic(rawQuery: String) {
+        val query = rawQuery.trim()
+        if (query.isBlank()) return
+        val controller = activeController ?: return
+        val controls = controller.transportControls ?: return
+        val pkg = controller.packageName.orEmpty()
+
+        // Ensure we have indexed tracks if the app supports browsing and cache is empty.
+        if (pkg.isNotBlank() && indexedLibraryTracks.isEmpty()) {
+            triggerBackgroundLibraryIndexing(pkg)
+            withTimeoutOrNull(2_000L) {
+                libraryIndexJob?.join()
+            }
+        }
+
+        // Level 1: Search indexed local library + active queue with fuzzy matching (>= 0.70).
+        val queueCandidates = extractQueueItems(controller)
+            .filter { it.mediaId.isNotBlank() }
+            .map { IndexedTrack(mediaId = it.mediaId, title = it.title, artist = it.subtitle) }
+        val allCandidates = (indexedLibraryTracks.toList() + queueCandidates)
+            .distinctBy { it.mediaId }
+
+        val bestMatch = findBestFuzzyTrackMatch(query, allCandidates)
+        if (bestMatch != null) {
+            runCatching {
+                controls.playFromMediaId(bestMatch.mediaId, null)
+            }
+            return
+        }
+
+        // Level 2: Global search in the active music app (Metrolist / YouTube Music / Spotify).
+        runCatching {
+            controls.playFromSearch(query, Bundle())
+        }
+    }
+
+    private fun findBestFuzzyTrackMatch(
+        rawQuery: String,
+        candidates: List<IndexedTrack>,
+    ): IndexedTrack? {
+        if (candidates.isEmpty()) return null
+        val normQuery = normalizeForSearch(rawQuery)
+        if (normQuery.isBlank()) return null
+
+        var bestTrack: IndexedTrack? = null
+        var bestScore = 0.0
+
+        for (track in candidates) {
+            val normTitle = normalizeForSearch(track.title)
+            val normArtist = normalizeForSearch(track.artist)
+            val normCombined = "$normTitle $normArtist".trim()
+
+            val titleScore = computeFuzzyScore(normQuery, normTitle)
+            val combinedScore = computeFuzzyScore(normQuery, normCombined)
+            val score = max(titleScore, combinedScore)
+            if (score > bestScore) {
+                bestScore = score
+                bestTrack = track
+            }
+        }
+        return if (bestScore >= FUZZY_MATCH_THRESHOLD) bestTrack else null
+    }
+
+    private fun computeFuzzyScore(query: String, target: String): Double {
+        if (query.isBlank() || target.isBlank()) return 0.0
+        if (query == target) return 1.0
+        if (target.contains(query)) {
+            val ratio = query.length.toDouble() / target.length.toDouble()
+            return (0.82 + 0.16 * ratio).coerceAtMost(0.98)
+        }
+
+        // Whole-string Levenshtein similarity
+        val maxLen = max(query.length, target.length)
+        val fullSim = 1.0 - (levenshteinDistance(query, target).toDouble() / maxLen.toDouble())
+
+        // Token-level partial/fuzzy word matching (handles minor voice transcription typos)
+        val qTokens = query.split(' ').filter { it.length >= 2 }
+        val tTokens = target.split(' ').filter { it.length >= 2 }
+        if (qTokens.isEmpty() || tTokens.isEmpty()) return fullSim
+
+        var matchedScoreSum = 0.0
+        for (qt in qTokens) {
+            var bestTokenSim = 0.0
+            for (tt in tTokens) {
+                val sim = when {
+                    tt == qt -> 1.0
+                    tt.contains(qt) || qt.contains(tt) -> 0.88
+                    else -> {
+                        val d = levenshteinDistance(qt, tt)
+                        val ml = max(qt.length, tt.length)
+                        (1.0 - d.toDouble() / ml.toDouble()).coerceAtLeast(0.0)
+                    }
+                }
+                if (sim > bestTokenSim) bestTokenSim = sim
+            }
+            matchedScoreSum += bestTokenSim
+        }
+        val tokenAvg = matchedScoreSum / qTokens.size.toDouble()
+        return max(fullSim, tokenAvg)
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = min(
+                    min(curr[j - 1] + 1, prev[j] + 1),
+                    prev[j - 1] + cost,
+                )
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    private fun normalizeForSearch(input: String): String {
+        val lower = input.lowercase(Locale.ITALIAN)
+        val decomposed = Normalizer.normalize(lower, Normalizer.Form.NFD)
+        return decomposed
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun extractQueueItems(controller: MediaController?): List<MediaQueueItem> {
@@ -555,6 +814,10 @@ class MediaBridgeListener :
         preferred?.registerCallback(controllerCallback)
         localFavoriteOverride = null
         pushCurrentMediaState(forceIncludeArtwork = true)
+        val pkg = preferred?.packageName.orEmpty()
+        if (pkg.isNotBlank()) {
+            triggerBackgroundLibraryIndexing(pkg)
+        }
     }
 
     private fun detachController() {
@@ -877,6 +1140,8 @@ class MediaBridgeListener :
         private const val ARTWORK_JPEG_QUALITY: Int = 75
         private const val MAX_CACHED_REPLIES: Int = 50
         private const val MAX_LIBRARY_ITEMS: Int = 80
+        private const val MAX_INDEXED_TRACKS: Int = 400
+        private const val FUZZY_MATCH_THRESHOLD: Double = 0.70
         private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
 

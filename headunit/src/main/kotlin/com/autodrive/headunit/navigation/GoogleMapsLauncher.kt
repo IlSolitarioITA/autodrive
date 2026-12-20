@@ -112,6 +112,8 @@ data class NavigationUiState(
     val activeRoute: ActiveRoute? = null,
     val currentLat: Double? = null,
     val currentLon: Double? = null,
+    val phoneGpsFix: AutoMessage.LocationUpdate? = null,
+    val phoneGpsReceivedAtMs: Long = 0L,
 )
 
 class GoogleMapsLauncher(
@@ -148,6 +150,16 @@ class GoogleMapsLauncher(
 
                     is AutoMessage.RouteResponse -> {
                         pendingRoutes.remove(message.requestId)?.complete(message)
+                    }
+
+                    is AutoMessage.LocationUpdate -> {
+                        _state.update {
+                            it.copy(
+                                phoneGpsFix = message,
+                                phoneGpsReceivedAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                        updateGpsLocation(message.lat, message.lon)
                     }
 
                     else -> Unit

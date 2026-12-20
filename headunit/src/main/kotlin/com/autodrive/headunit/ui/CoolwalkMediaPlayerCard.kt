@@ -99,6 +99,7 @@ fun CoolwalkMediaPlayerCard(
     onNavigateLibraryBack: () -> Unit = {},
     onPlayLibraryItem: (mediaId: String) -> Unit = {},
     onPlayQueueItem: (queueId: Long, mediaId: String) -> Unit = { _, _ -> },
+    onSearchAndPlayMusic: (query: String) -> Unit = {},
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit,
@@ -234,6 +235,7 @@ fun CoolwalkMediaPlayerCard(
                     onNavigateLibraryBack = onNavigateLibraryBack,
                     onPlayLibraryItem = onPlayLibraryItem,
                     onPlayQueueItem = onPlayQueueItem,
+                    onSearchAndPlayMusic = onSearchAndPlayMusic,
                     onPlayPause = onPlayPause,
                     onNext = onNext,
                     onPrev = onPrev,
@@ -447,6 +449,7 @@ private fun ExpandedMediaContent(
     onNavigateLibraryBack: () -> Unit,
     onPlayLibraryItem: (mediaId: String) -> Unit,
     onPlayQueueItem: (queueId: Long, mediaId: String) -> Unit,
+    onSearchAndPlayMusic: (query: String) -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit,
@@ -532,7 +535,7 @@ private fun ExpandedMediaContent(
                             ),
                         ) {
                             Text(
-                                text = "Playlist / Coda",
+                                text = "Cerca / Coda",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (showLibraryPanel) Color(0xFF0A0D12) else Color.White,
@@ -585,6 +588,8 @@ private fun ExpandedMediaContent(
         if (showLibraryPanel) {
             MediaLibrarySideOverlay(
                 libraryState = libraryState,
+                currentTrackTitle = mediaState.title,
+                isPlaying = mediaState.isPlaying,
                 accent = accent,
                 onRefresh = onOpenMediaLibrary,
                 onBrowseFolder = onBrowseLibraryFolder,
@@ -597,11 +602,15 @@ private fun ExpandedMediaContent(
                     onPlayQueueItem(qId, mId)
                     showLibraryPanel = false
                 },
+                onSearchAndPlay = { query ->
+                    onSearchAndPlayMusic(query)
+                    showLibraryPanel = false
+                },
                 onClose = { showLibraryPanel = false },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .fillMaxWidth(0.56f)
+                    .fillMaxWidth(0.58f)
                     .padding(16.dp),
             )
         }
@@ -611,29 +620,33 @@ private fun ExpandedMediaContent(
 @Composable
 private fun MediaLibrarySideOverlay(
     libraryState: MediaLibraryUiState,
+    currentTrackTitle: String,
+    isPlaying: Boolean,
     accent: Color,
     onRefresh: () -> Unit,
     onBrowseFolder: (mediaId: String, title: String) -> Unit,
     onNavigateBack: () -> Unit,
     onPlayLibraryItem: (mediaId: String) -> Unit,
     onPlayQueueItem: (queueId: Long, mediaId: String) -> Unit,
+    onSearchAndPlay: (query: String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var activeTab by remember { mutableStateOf(0) } // 0 = Playlist / Libreria, 1 = In Coda
+    var activeTab by remember { mutableStateOf(0) } // 0 = In Coda, 1 = Cerca & Libreria
+    var searchQuery by remember { mutableStateOf("") }
 
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(24.dp),
-        color = Color(0xF5101622),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-        shadowElevation = 16.dp,
+        color = Color(0xF60E1420),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.42f)),
+        shadowElevation = 18.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Top header: Active App Name + Refresh + Close
             Row(
@@ -643,7 +656,7 @@ private fun MediaLibrarySideOverlay(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = libraryState.appName.ifBlank { "Libreria Musicale" },
+                        text = libraryState.appName.ifBlank { "Musica" },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
@@ -651,7 +664,11 @@ private fun MediaLibrarySideOverlay(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (activeTab == 0) libraryState.currentFolderTitle else "Prossimi brani in coda",
+                        text = if (activeTab == 0) {
+                            "Brani in coda"
+                        } else {
+                            libraryState.currentFolderTitle.ifBlank { "Libreria" }
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         maxLines = 1,
@@ -668,14 +685,78 @@ private fun MediaLibrarySideOverlay(
                 }
             }
 
-            // 2 Tabs: Playlist / Libreria  |  In Coda
+            // Music Search Bar (2-level smart search: local fuzzy library -> global app search)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color.White.copy(alpha = 0.07f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = CoolwalkIcons.MusicNote,
+                        contentDescription = "Cerca musica",
+                        tint = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
+                        cursorBrush = androidx.compose.ui.graphics.SolidColor(accent),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 8.dp),
+                        decorationBox = { innerTextField ->
+                            if (searchQuery.isBlank()) {
+                                Text(
+                                    text = "Cerca canzone o artista...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = CoolwalkPalette.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            innerTextField()
+                        },
+                    )
+                    Surface(
+                        onClick = {
+                            val clean = searchQuery.trim()
+                            if (clean.isNotBlank()) {
+                                onSearchAndPlay(clean)
+                                searchQuery = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (searchQuery.isNotBlank()) accent else Color.White.copy(alpha = 0.08f),
+                    ) {
+                        Text(
+                            text = "Riproduci",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (searchQuery.isNotBlank()) Color(0xFF0A0D12) else CoolwalkPalette.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+
+            // 2 Clean Tabs: In Coda | Cerca & Libreria
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val tabs = listOf(
-                    0 to "Playlist / Libreria",
-                    1 to "In Coda (${libraryState.queueItems.size})",
+                    0 to "In Coda (${libraryState.queueItems.size})",
+                    1 to "Cerca & Libreria",
                 )
                 for ((idx, title) in tabs) {
                     val selected = activeTab == idx
@@ -686,7 +767,7 @@ private fun MediaLibrarySideOverlay(
                         modifier = Modifier.weight(1f),
                     ) {
                         Box(
-                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
+                            modifier = Modifier.padding(vertical = 9.dp, horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -702,7 +783,7 @@ private fun MediaLibrarySideOverlay(
                 }
             }
 
-            HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
             if (libraryState.loading) {
                 Box(
@@ -714,6 +795,107 @@ private fun MediaLibrarySideOverlay(
                     CircularProgressIndicator(color = accent)
                 }
             } else if (activeTab == 0) {
+                // Tab 0: Modern Queue list with active track indicator
+                if (libraryState.queueItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Nessun brano nella coda di ${libraryState.appName.ifBlank { "riproduzione" }}.\nUsa la barra di ricerca in alto per riprodurre un brano.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CoolwalkPalette.TextSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(libraryState.queueItems, key = { "${it.queueId}_${it.mediaId}" }) { qItem ->
+                            val isCurrent = currentTrackTitle.isNotBlank() &&
+                                qItem.title.equals(currentTrackTitle, ignoreCase = true)
+                            Surface(
+                                onClick = { onPlayQueueItem(qItem.queueId, qItem.mediaId) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isCurrent) accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.04f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isCurrent) accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.07f),
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isCurrent) accent else Color.White.copy(alpha = 0.08f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isCurrent && isPlaying) CoolwalkIcons.Play else CoolwalkIcons.MusicNote,
+                                            contentDescription = null,
+                                            tint = if (isCurrent) Color(0xFF0A0D12) else accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = qItem.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isCurrent) accent else Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (qItem.subtitle.isNotBlank()) {
+                                            Text(
+                                                text = qItem.subtitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = CoolwalkPalette.TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (isCurrent) {
+                                        Surface(
+                                            shape = CoolwalkPalette.PillShape,
+                                            color = accent.copy(alpha = 0.22f),
+                                        ) {
+                                            Text(
+                                                text = if (isPlaying) "In riproduzione" else "In pausa",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = accent,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Tab 1: Cerca & Libreria (zero Windows folder icons; only valid playable/browsable cards)
+                val visibleItems = remember(libraryState.libraryItems) {
+                    libraryState.libraryItems.filter { it.isPlayable || it.isBrowsable }
+                }
+
                 if (!libraryState.supportsBrowsing) {
                     Box(
                         modifier = Modifier
@@ -723,7 +905,7 @@ private fun MediaLibrarySideOverlay(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "Sfoglia playlist bloccato da ${libraryState.appName.ifBlank { "questa app" }} — usa la Coda o il comando vocale",
+                            text = "Libreria bloccata da ${libraryState.appName.ifBlank { "questa app" }}.\nUsa la barra di ricerca qui sopra o di' \"Ehi Jarvis, metti [canzone]\".",
                             style = MaterialTheme.typography.bodyMedium,
                             color = CoolwalkPalette.TextSecondary,
                             textAlign = TextAlign.Center,
@@ -737,15 +919,15 @@ private fun MediaLibrarySideOverlay(
                             color = Color.White.copy(alpha = 0.08f),
                         ) {
                             Text(
-                                text = "← Indietro",
+                                text = "← Torna indietro",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                             )
                         }
                     }
-                    if (libraryState.libraryItems.isEmpty()) {
+                    if (visibleItems.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -753,9 +935,10 @@ private fun MediaLibrarySideOverlay(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "Nessun elemento in questa cartella.",
+                                text = "Nessun brano disponibile qui. Usa la ricerca in alto.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = CoolwalkPalette.TextSecondary,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     } else {
@@ -763,127 +946,90 @@ private fun MediaLibrarySideOverlay(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(libraryState.libraryItems, key = { it.mediaId }) { item ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (item.isBrowsable && !item.isPlayable) {
-                                                onBrowseFolder(item.mediaId, item.title)
-                                            } else if (item.isBrowsable) {
-                                                onBrowseFolder(item.mediaId, item.title)
-                                            } else {
-                                                onPlayLibraryItem(item.mediaId)
-                                            }
+                            items(visibleItems, key = { it.mediaId }) { item ->
+                                Surface(
+                                    onClick = {
+                                        if (item.isPlayable && !item.isBrowsable) {
+                                            onPlayLibraryItem(item.mediaId)
+                                        } else if (item.isBrowsable) {
+                                            onBrowseFolder(item.mediaId, item.title)
+                                        } else {
+                                            onPlayLibraryItem(item.mediaId)
                                         }
-                                        .padding(vertical = 10.dp, horizontal = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color.White.copy(alpha = 0.05f),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = if (item.isBrowsable) "📁" else "▶",
-                                        color = if (item.isBrowsable) accent else Color.White,
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = item.title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (item.subtitle.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(RoundedCornerShape(11.dp))
+                                                .background(
+                                                    if (item.isPlayable) accent.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.09f),
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = if (item.isPlayable) CoolwalkIcons.Play else CoolwalkIcons.MusicNote,
+                                                contentDescription = null,
+                                                tint = if (item.isPlayable) accent else Color.White,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = item.subtitle,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = CoolwalkPalette.TextSecondary,
+                                                text = item.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color.White,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                            if (item.subtitle.isNotBlank()) {
+                                                Text(
+                                                    text = item.subtitle,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = CoolwalkPalette.TextSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
                                         }
-                                    }
-                                    if (item.isBrowsable && item.isPlayable) {
-                                        Surface(
-                                            onClick = { onPlayLibraryItem(item.mediaId) },
-                                            shape = CoolwalkPalette.PillShape,
-                                            color = accent.copy(alpha = 0.22f),
-                                        ) {
+                                        if (item.isBrowsable && item.isPlayable) {
+                                            Surface(
+                                                onClick = { onPlayLibraryItem(item.mediaId) },
+                                                shape = CoolwalkPalette.PillShape,
+                                                color = accent.copy(alpha = 0.22f),
+                                            ) {
+                                                Text(
+                                                    text = "Play",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = accent,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                )
+                                            }
+                                        } else if (item.isBrowsable) {
                                             Text(
-                                                text = "Play",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = accent,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                text = "›",
+                                                color = CoolwalkPalette.TextSecondary,
+                                                style = MaterialTheme.typography.titleLarge,
                                             )
                                         }
                                     }
                                 }
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
                             }
-                        }
-                    }
-                }
-            } else {
-                // Active Queue tab
-                if (libraryState.queueItems.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Nessun brano nella coda di ${libraryState.appName.ifBlank { "riproduzione" }}.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = CoolwalkPalette.TextSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                    ) {
-                        items(libraryState.queueItems, key = { "${it.queueId}_${it.mediaId}" }) { qItem ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onPlayQueueItem(qItem.queueId, qItem.mediaId) }
-                                    .padding(vertical = 10.dp, horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    text = "♪",
-                                    color = accent,
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = qItem.title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (qItem.subtitle.isNotBlank()) {
-                                        Text(
-                                            text = qItem.subtitle,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = CoolwalkPalette.TextSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                            HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
                         }
                     }
                 }

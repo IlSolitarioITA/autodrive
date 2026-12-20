@@ -144,6 +144,7 @@ fun CoolwalkDashboardScreen(
     onNavigateLibraryBack: () -> Unit,
     onPlayLibraryItem: (String) -> Unit,
     onPlayQueueItem: (Long, String) -> Unit,
+    onSearchAndPlayMusic: (String) -> Unit = {},
 ) {
     val wifiState by wifiStateFlow.collectAsState()
     val serverState by serverStateFlow.collectAsState()
@@ -177,7 +178,7 @@ fun CoolwalkDashboardScreen(
                     lastQuickApp = lastQuickApp,
                     wifiConnected = wifiState.status == WifiHostStatus.ACTIVE,
                     wsConnected = serverState.status == ServerStatus.CONNECTED,
-                    btConnected = btState.a2dpConnected,
+                    btConnected = btState.a2dpConnected || serverState.peerCarBluetoothConnected,
                     onSelectDestination = { target ->
                         if (target == CoolwalkDestination.MAPS_FULL || target == CoolwalkDestination.MUSIC_FULL) {
                             lastQuickApp = target
@@ -322,6 +323,7 @@ fun CoolwalkDashboardScreen(
                                         onNavigateLibraryBack = onNavigateLibraryBack,
                                         onPlayLibraryItem = onPlayLibraryItem,
                                         onPlayQueueItem = onPlayQueueItem,
+                                        onSearchAndPlayMusic = onSearchAndPlayMusic,
                                         onPlayPause = onPlayPause,
                                         onNext = onNext,
                                         onPrev = onPrev,

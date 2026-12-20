@@ -44,8 +44,10 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.Dns
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.SocketFactory
 import kotlin.math.min
 
 enum class WifiLinkStatus {
@@ -80,6 +82,7 @@ class DualNetworkConnector(
     context: Context,
     private val deviceName: String = Build.MODEL ?: "AutoDrive Phone",
     private val appVersion: String = "0.1.0",
+    private val carBluetoothConnectedProvider: () -> Boolean = { false },
 ) {
     private val appContext = context.applicationContext
     private val connectivityManager =
@@ -640,6 +643,17 @@ class DualNetworkConnector(
             ),
         )
 
+        // Immediately sync real car Bluetooth status right after Handshake.
+        val initialNow = System.currentTimeMillis()
+        lastHeartbeatSentAtMs.set(initialNow)
+        sendToSession(
+            session,
+            AutoMessage.Heartbeat(
+                timestamp = initialNow,
+                carBluetoothConnected = runCatching { carBluetoothConnectedProvider() }.getOrDefault(false),
+            ),
+        )
+
         val heartbeatJob = scope.launch {
             while (isActive) {
                 delay(NetworkConfig.HEARTBEAT_INTERVAL_MS)
@@ -656,7 +670,14 @@ class DualNetworkConnector(
                 }
 
                 lastHeartbeatSentAtMs.set(now)
-                val sent = sendToSession(session, AutoMessage.Heartbeat(timestamp = now))
+                val carBtConnected = runCatching { carBluetoothConnectedProvider() }.getOrDefault(false)
+                val sent = sendToSession(
+                    session,
+                    AutoMessage.Heartbeat(
+                        timestamp = now,
+                        carBluetoothConnected = carBtConnected,
+                    ),
+                )
                 if (!sent) {
                     cancel()
                     break
@@ -715,7 +736,7 @@ class DualNetworkConnector(
             }
             engine {
                 config {
-                    socketFactory(wifiNetwork.socketFactory)
+                    socketFactory(TcpNoDelaySocketFactory(wifiNetwork.socketFactory))
                     dns(
                         object : Dns {
                             override fun lookup(hostname: String): List<InetAddress> =
@@ -745,6 +766,28 @@ class DualNetworkConnector(
     private fun computeBackoffMs(attempt: Int): Long {
         val shift = (attempt - 1).coerceIn(0, 5)
         return min(INITIAL_BACKOFF_MS * (1L shl shift), MAX_BACKOFF_MS)
+    }
+
+    private class TcpNoDelaySocketFactory(
+        private val delegate: SocketFactory,
+    ) : SocketFactory() {
+        private fun Socket.configure(): Socket = apply {
+            runCatching { tcpNoDelay = true }
+        }
+
+        override fun createSocket(): Socket = delegate.createSocket().configure()
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            delegate.createSocket(host, port).configure()
+
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            delegate.createSocket(host, port, localHost, localPort).configure()
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            delegate.createSocket(host, port).configure()
+
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            delegate.createSocket(address, port, localAddress, localPort).configure()
     }
 
     companion object {

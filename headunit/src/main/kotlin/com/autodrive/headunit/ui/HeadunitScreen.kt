@@ -1,5 +1,7 @@
 package com.autodrive.headunit.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,16 +15,21 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -42,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,6 +68,25 @@ import com.autodrive.headunit.network.WifiHostState
 import com.autodrive.headunit.network.WifiHostStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+
+private enum class SettingsCategory(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+) {
+    CONNECTION("Connessione", "Wi-Fi & Telefono", CoolwalkIcons.Home),
+    MAP_GPS("Mappa & GPS", "Tema & Navigazione", CoolwalkIcons.Navigation),
+    AUDIO_VOICE("Audio & Voce", "Volume, Mic & MCU", CoolwalkIcons.MusicNote),
+    SYSTEM("Sistema", "Permessi & Stato", CoolwalkIcons.Settings),
+}
+
+private val SettingsBg = Color(0xFF0B0F17)
+private val SettingsSidebarBg = Color(0xFF101622)
+private val SettingsCardBg = Color(0xFF151C2B)
+private val SettingsCardBorder = Color(0x18FFFFFF)
+private val SettingsAccent = Color(0xFF29B6F6)
+private val SettingsSuccess = Color(0xFF34D399)
+private val SettingsWarn = Color(0xFFF59E0B)
 
 @Composable
 fun HeadunitPhase1Screen(
@@ -95,6 +122,7 @@ fun HeadunitPhase1Screen(
     val btState by btAudioStateFlow.collectAsState()
     val proxyState by proxyStateFlow.collectAsState()
 
+    var selectedCategory by remember { mutableStateOf(SettingsCategory.CONNECTION) }
     var showAppPicker by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -105,235 +133,182 @@ fun HeadunitPhase1Screen(
         }
     }
 
-    Surface(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = SettingsBg,
+    ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            // Left compact navigation sidebar (4 automotive categories)
+            Column(
+                modifier = Modifier
+                    .width(228.dp)
+                    .fillMaxHeight()
+                    .background(SettingsSidebarBg)
+                    .padding(horizontal = 14.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "AutoDrive Headunit — Rete, Proxy & Audio MCU",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                )
-                OutlinedButton(onClick = onRequestPermissions) {
-                    Text("Permissions")
+                Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                    Text(
+                        text = "Impostazioni",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = if (serverState.status == ServerStatus.CONNECTED) {
+                            "Connesso a ${serverState.peerName ?: "Telefono"}"
+                        } else {
+                            "In attesa del telefono"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (serverState.status == ServerStatus.CONNECTED) SettingsSuccess else CoolwalkPalette.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-            }
 
-            if (!overlayPermissionGranted) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = Color(0xFF3A1E1E),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+                SettingsCategory.entries.forEach { category ->
+                    val isSelected = selectedCategory == category
+                    val badgeColor = when (category) {
+                        SettingsCategory.CONNECTION -> if (serverState.status == ServerStatus.CONNECTED) SettingsSuccess else SettingsWarn
+                        SettingsCategory.MAP_GPS -> if (proxyState.internetViaPhoneActive) SettingsSuccess else null
+                        SettingsCategory.AUDIO_VOICE -> if (btState.a2dpConnected || serverState.peerCarBluetoothConnected) SettingsSuccess else null
+                        SettingsCategory.SYSTEM -> if (!overlayPermissionGranted) SettingsWarn else SettingsSuccess
+                    }
+
+                    Surface(
+                        onClick = { selectedCategory = category },
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isSelected) SettingsAccent.copy(alpha = 0.18f) else Color.Transparent,
+                        border = if (isSelected) BorderStroke(1.dp, SettingsAccent.copy(alpha = 0.55f)) else null,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = "Permesso 'Mostra sopra altre app' mancante: necessario per tornare automaticamente ad AutoDrive dopo Musica Bluetooth.",
-                            color = Color(0xFFFCA5A5),
-                            style = MaterialTheme.typography.bodySmall,
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp),
-                        )
-                        Button(onClick = onRequestOverlayPermission) {
-                            Text("Abilita ora")
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = category.icon,
+                                contentDescription = category.title,
+                                tint = if (isSelected) SettingsAccent else CoolwalkPalette.TextSecondary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = category.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) Color.White else CoolwalkPalette.TextPrimary.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = category.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CoolwalkPalette.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (badgeColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(badgeColor),
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            // Compact Preferences Bar: Map Theme + Volume Slider Control Target + Assistant Microphone
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (!overlayPermissionGranted) {
+                    Surface(
+                        onClick = onRequestOverlayPermission,
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xFF3A1E1E),
+                        border = BorderStroke(1.dp, Color(0x55FCA5A5)),
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Tema Mappa:",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            val mapModes = listOf(
-                                MapThemePreference.AUTO to "Auto",
-                                MapThemePreference.DAY to "Giorno",
-                                MapThemePreference.NIGHT to "Notte",
-                            )
-                            for ((mode, label) in mapModes) {
-                                if (mapThemeMode == mode) {
-                                    Button(
-                                        onClick = { onSelectMapThemeMode(mode) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = { onSelectMapThemeMode(mode) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                                    }
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.weight(1.35f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Controllo Slider Volume:",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            val volModes = listOf(
-                                VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
-                                VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
-                            )
-                            for ((target, label) in volModes) {
-                                if (volumeControlTarget == target) {
-                                    Button(
-                                        onClick = { onSelectVolumeControlTarget(target) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = { onSelectVolumeControlTarget(target) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Microfono Assistente:",
+                            text = "Abilita 'Sopra altre app'",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFFCA5A5),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         )
-                        val micModes = listOf(
-                            VoiceMicSource.SMARTPHONE to "Smartphone (Consigliato con musica)",
-                            VoiceMicSource.TABLET to "Tablet Auto",
-                        )
-                        for ((source, label) in micModes) {
-                            if (voiceMicSource == source) {
-                                Button(
-                                    onClick = { onSelectVoiceMicSource(source) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { onSelectVoiceMicSource(source) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
             }
 
-            Row(
-                modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            // Right spacious detail pane
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                WifiHostCard(
-                    state = wifiState,
-                    onStart = onStartWifiHost,
-                    onStop = onStopWifiHost,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                Text(
+                    text = selectedCategory.title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
                 )
-                WebSocketServerCard(
-                    state = serverState,
-                    nowMs = nowMs,
-                    onStart = onStartServer,
-                    onStop = onStopServer,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-                TabletProxyCard(
-                    state = proxyState,
-                    onApplyProxy = onApplyProxy,
-                    onClearProxy = onClearProxy,
-                    onOpenWifiSettings = onOpenWifiSettings,
-                    onTestInternet = onTestInternet,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-                McuBluetoothCard(
-                    state = btState,
-                    onOpenPicker = { showAppPicker = true },
-                    onSelectUnlockMode = onSelectMcuUnlockMode,
-                    onUnlockNow = onUnlockMcuAudio,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
+
+                when (selectedCategory) {
+                    SettingsCategory.CONNECTION -> ConnectionSettingsPane(
+                        wifiState = wifiState,
+                        serverState = serverState,
+                        proxyState = proxyState,
+                        nowMs = nowMs,
+                        onStartWifiHost = onStartWifiHost,
+                        onStopWifiHost = onStopWifiHost,
+                        onStartServer = onStartServer,
+                        onStopServer = onStopServer,
+                        onApplyProxy = onApplyProxy,
+                        onClearProxy = onClearProxy,
+                        onOpenWifiSettings = onOpenWifiSettings,
+                        onTestInternet = onTestInternet,
+                    )
+
+                    SettingsCategory.MAP_GPS -> MapGpsSettingsPane(
+                        mapThemeMode = mapThemeMode,
+                        proxyState = proxyState,
+                        onSelectMapThemeMode = onSelectMapThemeMode,
+                        onTestInternet = onTestInternet,
+                    )
+
+                    SettingsCategory.AUDIO_VOICE -> AudioVoiceSettingsPane(
+                        volumeControlTarget = volumeControlTarget,
+                        voiceMicSource = voiceMicSource,
+                        btState = btState,
+                        onSelectVolumeControlTarget = onSelectVolumeControlTarget,
+                        onSelectVoiceMicSource = onSelectVoiceMicSource,
+                        onSelectMcuUnlockMode = onSelectMcuUnlockMode,
+                        onOpenBtPicker = { showAppPicker = true },
+                        onUnlockMcuAudio = onUnlockMcuAudio,
+                    )
+
+                    SettingsCategory.SYSTEM -> SystemSettingsPane(
+                        overlayPermissionGranted = overlayPermissionGranted,
+                        wifiState = wifiState,
+                        serverState = serverState,
+                        proxyState = proxyState,
+                        btState = btState,
+                        nowMs = nowMs,
+                        onRequestOverlayPermission = onRequestOverlayPermission,
+                        onRequestPermissions = onRequestPermissions,
+                    )
+                }
             }
         }
     }
@@ -354,20 +329,157 @@ fun HeadunitPhase1Screen(
 }
 
 @Composable
-private fun WifiHostCard(
-    state: WifiHostState,
-    onStart: (WifiHostMode) -> Unit,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun SettingsSectionCard(
+    title: String,
+    subtitle: String? = null,
+    content: @Composable () -> Unit,
 ) {
-    val qrBitmap = remember(state.ssid, state.passphrase, state.hostAddress) {
-        val ssid = state.ssid
-        val pass = state.passphrase
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = SettingsCardBg,
+        border = BorderStroke(1.dp, SettingsCardBorder),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CoolwalkPalette.TextSecondary,
+                    )
+                }
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun <T> SettingsSegmentedRow(
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for ((value, label) in options) {
+            val isSelected = value == selected
+            Surface(
+                onClick = { onSelect(value) },
+                shape = RoundedCornerShape(14.dp),
+                color = if (isSelected) SettingsAccent else Color.White.copy(alpha = 0.06f),
+                border = if (isSelected) null else BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isSelected) Color(0xFF09101A) else Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleDiagnosticsCard(
+    title: String = "Diagnostica avanzata",
+    content: @Composable () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF101624),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CoolwalkPalette.TextSecondary,
+                )
+                Text(
+                    text = if (expanded) "Nascondi ▲" else "Mostra ▼",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SettingsAccent,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 18.dp, end = 18.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionSettingsPane(
+    wifiState: WifiHostState,
+    serverState: ConnectionState,
+    proxyState: TabletProxyState,
+    nowMs: Long,
+    onStartWifiHost: (WifiHostMode) -> Unit,
+    onStopWifiHost: () -> Unit,
+    onStartServer: () -> Unit,
+    onStopServer: () -> Unit,
+    onApplyProxy: (String) -> Unit,
+    onClearProxy: () -> Unit,
+    onOpenWifiSettings: () -> Unit,
+    onTestInternet: (String) -> Unit,
+) {
+    var proxyHostInput by remember(proxyState.proxyHost) { mutableStateOf(proxyState.proxyHost) }
+
+    val qrBitmap = remember(wifiState.ssid, wifiState.passphrase, wifiState.hostAddress) {
+        val ssid = wifiState.ssid
+        val pass = wifiState.passphrase
         if (!ssid.isNullOrBlank() && !pass.isNullOrBlank()) {
             val payload = QrCodeGenerator.encodeWifiPairingJson(
                 ssid = ssid,
                 passphrase = pass,
-                ip = state.hostAddress,
+                ip = wifiState.hostAddress,
             )
             QrCodeGenerator.generateBitmap(payload, sizePx = 280)
         } else {
@@ -375,239 +487,400 @@ private fun WifiHostCard(
         }
     }
 
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Local Wi-Fi Host",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Stato: ${state.status.name} • ${if (state.mode == WifiHostMode.LOCAL_ONLY_HOTSPOT) "Hotspot 2.4GHz" else "Wi-Fi Direct"}",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            HorizontalDivider()
-            Text(
-                text = "SSID: ${state.ssid ?: "—"}",
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                text = "PASS: ${state.passphrase ?: "—"}",
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                text = "IP:   ${state.hostAddress}",
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                style = MaterialTheme.typography.bodySmall,
-            )
-
-            if (qrBitmap != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Image(
-                        bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "QR abbinamento Wi-Fi",
-                        modifier = Modifier
-                            .size(132.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White)
-                            .padding(4.dp),
-                    )
-                }
-            }
-
-            state.statusMessage?.let { msg ->
-                Text(
-                    text = msg,
-                    color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            state.errorMessage?.let { err ->
-                Text(
-                    text = err,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(
-                    onClick = { onStart(WifiHostMode.WIFI_DIRECT) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Wi-Fi Direct", maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = { onStart(WifiHostMode.LOCAL_ONLY_HOTSPOT) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Hotspot", maxLines = 1)
-                }
-            }
-            if (state.status == WifiHostStatus.ACTIVE || state.status == WifiHostStatus.STARTING) {
-                OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) {
-                    Text("Stop Host")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun WebSocketServerCard(
-    state: ConnectionState,
-    nowMs: Long,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val heartbeatAgeText = state.lastHeartbeatReceivedMs?.let { last ->
+    val heartbeatAgeText = serverState.lastHeartbeatReceivedMs?.let { last ->
         val sec = ((nowMs - last).coerceAtLeast(0L)) / 1000L
-        "${sec}s ago"
+        "${sec}s fa"
     } ?: "—"
 
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    SettingsSectionCard(
+        title = "Collegamento Smartphone",
+        subtitle = if (serverState.status == ServerStatus.CONNECTED) {
+            "Connesso a ${serverState.peerName ?: "Telefono"} • Internet proxy ${if (proxyState.internetViaPhoneActive) "attivo" else "in attesa"}"
+        } else {
+            "Scansiona il QR dal telefono oppure lascia l'avvio automatico via Bluetooth"
+        },
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("WebSocket Server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("Status: ${state.status.name}")
-            Text("Port: ${state.port}")
-            HorizontalDivider()
-            Text("Peer: ${state.peerName ?: "Waiting for phone..."}")
-            Text("Peer App: ${state.peerAppVersion ?: "—"}")
-            Text("Last Heartbeat: $heartbeatAgeText")
-            Text("Ping RTT: ${state.lastPingRttMs?.let { "${it} ms" } ?: "—"}")
-            state.lastError?.let { err ->
-                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (qrBitmap != null) {
+                Image(
+                    bitmap = qrBitmap.asImageBitmap(),
+                    contentDescription = "QR abbinamento Wi-Fi",
+                    modifier = Modifier
+                        .size(144.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White)
+                        .padding(6.dp),
+                )
             }
-            Spacer(modifier = Modifier.weight(1f))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onStart,
-                    enabled = state.status == ServerStatus.STOPPED,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Start")
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Modalità Rete Locale (${if (wifiState.mode == WifiHostMode.LOCAL_ONLY_HOTSPOT) "Hotspot 2.4GHz" else "Wi-Fi Direct"})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { onStartWifiHost(WifiHostMode.WIFI_DIRECT) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (wifiState.mode == WifiHostMode.WIFI_DIRECT && wifiState.status == WifiHostStatus.ACTIVE) {
+                                SettingsAccent
+                            } else {
+                                Color(0xFF233044)
+                            },
+                            contentColor = if (wifiState.mode == WifiHostMode.WIFI_DIRECT && wifiState.status == WifiHostStatus.ACTIVE) {
+                                Color(0xFF09101A)
+                            } else {
+                                Color.White
+                            },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                    ) {
+                        Text("Wi-Fi Direct", fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = { onStartWifiHost(WifiHostMode.LOCAL_ONLY_HOTSPOT) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (wifiState.mode == WifiHostMode.LOCAL_ONLY_HOTSPOT && wifiState.status == WifiHostStatus.ACTIVE) {
+                                SettingsAccent
+                            } else {
+                                Color(0xFF233044)
+                            },
+                            contentColor = if (wifiState.mode == WifiHostMode.LOCAL_ONLY_HOTSPOT && wifiState.status == WifiHostStatus.ACTIVE) {
+                                Color(0xFF09101A)
+                            } else {
+                                Color.White
+                            },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                    ) {
+                        Text("Hotspot", fontWeight = FontWeight.Bold)
+                    }
                 }
+                wifiState.statusMessage?.let { msg ->
+                    Text(text = msg, color = SettingsAccent, style = MaterialTheme.typography.bodySmall)
+                }
+                wifiState.errorMessage?.let { err ->
+                    Text(text = err, color = Color(0xFFF87171), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+
+    CollapsibleDiagnosticsCard(title = "Diagnostica avanzata (Rete, WebSocket & Proxy)") {
+        DiagnosticKeyValue("Stato Host Wi-Fi", wifiState.status.name)
+        DiagnosticKeyValue("SSID", wifiState.ssid ?: "—")
+        DiagnosticKeyValue("Password", wifiState.passphrase ?: "—")
+        DiagnosticKeyValue("IP Tablet", wifiState.hostAddress)
+        HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+        DiagnosticKeyValue("WebSocket Server", "${serverState.status.name} (porta ${serverState.port})")
+        DiagnosticKeyValue("Peer", "${serverState.peerName ?: "—"} (${serverState.peerAppVersion ?: "—"})")
+        DiagnosticKeyValue("Heartbeat / Ping RTT", "$heartbeatAgeText • ${serverState.lastPingRttMs?.let { "${it} ms" } ?: "—"}")
+        serverState.lastError?.let { err ->
+            Text(text = err, color = Color(0xFFF87171), style = MaterialTheme.typography.bodySmall)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = onStartServer,
+                enabled = serverState.status == ServerStatus.STOPPED,
+                modifier = Modifier.weight(1f),
+            ) { Text("Avvia WS") }
+            OutlinedButton(
+                onClick = onStopServer,
+                enabled = serverState.status != ServerStatus.STOPPED,
+                modifier = Modifier.weight(1f),
+            ) { Text("Ferma WS") }
+            if (wifiState.status == WifiHostStatus.ACTIVE || wifiState.status == WifiHostStatus.STARTING) {
                 OutlinedButton(
-                    onClick = onStop,
-                    enabled = state.status != ServerStatus.STOPPED,
+                    onClick = onStopWifiHost,
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text("Stop")
-                }
+                ) { Text("Stop Host") }
+            }
+        }
+
+        HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+        DiagnosticKeyValue("Internet via Telefono", if (proxyState.internetViaPhoneActive) "Attivo" else "Inattivo")
+        DiagnosticKeyValue("Proxy sistema", proxyState.currentGlobalProxy.ifBlank { "Non impostato" })
+        OutlinedTextField(
+            value = proxyHostInput,
+            onValueChange = { proxyHostInput = it },
+            label = { Text("IP Proxy (porta :${proxyState.proxyPort})") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = proxyState.statusMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = CoolwalkPalette.TextSecondary,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { onApplyProxy(proxyHostInput) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (proxyState.hasWriteSecureSettings) "Applica Proxy" else "Imposta Proxy")
+            }
+            OutlinedButton(
+                onClick = { onTestInternet(proxyHostInput) },
+                enabled = !proxyState.checkingReachability,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (proxyState.checkingReachability) "Test..." else "Test Internet")
+            }
+            OutlinedButton(
+                onClick = if (proxyState.hasWriteSecureSettings) onClearProxy else onOpenWifiSettings,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (proxyState.hasWriteSecureSettings) "Rimuovi" else "Wi-Fi")
             }
         }
     }
 }
 
 @Composable
-private fun McuBluetoothCard(
-    state: BluetoothAudioState,
-    onOpenPicker: () -> Unit,
-    onSelectUnlockMode: (McuAudioUnlockMode) -> Unit,
-    onUnlockNow: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun MapGpsSettingsPane(
+    mapThemeMode: MapThemePreference,
+    proxyState: TabletProxyState,
+    onSelectMapThemeMode: (MapThemePreference) -> Unit,
+    onTestInternet: (String) -> Unit,
 ) {
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+    SettingsSectionCard(
+        title = "Tema Mappa Giorno / Notte",
+        subtitle = "In modalità Auto la mappa segue automaticamente alba e tramonto astronomici GPS.",
+    ) {
+        SettingsSegmentedRow(
+            options = listOf(
+                MapThemePreference.AUTO to "Auto (Alba/Tramonto)",
+                MapThemePreference.DAY to "Giorno",
+                MapThemePreference.NIGHT to "Notte",
+            ),
+            selected = mapThemeMode,
+            onSelect = onSelectMapThemeMode,
+        )
+    }
+
+    SettingsSectionCard(
+        title = "Sorgente GPS & Mappe Online",
+        subtitle = "Quando lo smartphone è connesso, AutoDrive usa il GPS ad alta frequenza del telefono (fallback automatico sul tablet dopo 3s).",
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("MCU Bluetooth Audio", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("A2DP: ${if (state.a2dpConnected) "CONNECTED" else "DISCONNECTED"}", style = MaterialTheme.typography.bodySmall)
-            Text("HFP: ${if (state.hfpConnected) "CONNECTED" else "DISCONNECTED"}", style = MaterialTheme.typography.bodySmall)
-            HorizontalDivider()
-            Text(
-                text = "Modalità Sblocco MCU:",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                val modes = listOf(
-                    McuAudioUnlockMode.AUTO to "Auto",
-                    McuAudioUnlockMode.ALWAYS to "Sempre",
-                    McuAudioUnlockMode.DISABLED to "Disattivato",
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (proxyState.internetViaPhoneActive) "Tasselli Mappa Online Attivi" else "Proxy Internet in attesa",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (proxyState.internetViaPhoneActive) SettingsSuccess else SettingsWarn,
                 )
-                for ((mode, label) in modes) {
-                    val selected = state.unlockMode == mode
-                    if (selected) {
-                        Button(
-                            onClick = { onSelectUnlockMode(mode) },
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onSelectUnlockMode(mode) },
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
+                Text(
+                    text = "Ricerca luoghi, traffico live e percorsi transitano in 4G/5G dallo smartphone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CoolwalkPalette.TextSecondary,
+                )
+            }
+            OutlinedButton(
+                onClick = { onTestInternet(proxyState.proxyHost) },
+                enabled = !proxyState.checkingReachability && proxyState.proxyHost.isNotBlank(),
+                modifier = Modifier.height(46.dp),
+            ) {
+                Text(if (proxyState.checkingReachability) "Test..." else "Verifica Rete")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioVoiceSettingsPane(
+    volumeControlTarget: VolumeControlTarget,
+    voiceMicSource: VoiceMicSource,
+    btState: BluetoothAudioState,
+    onSelectVolumeControlTarget: (VolumeControlTarget) -> Unit,
+    onSelectVoiceMicSource: (VoiceMicSource) -> Unit,
+    onSelectMcuUnlockMode: (McuAudioUnlockMode) -> Unit,
+    onOpenBtPicker: () -> Unit,
+    onUnlockMcuAudio: () -> Unit,
+) {
+    SettingsSectionCard(
+        title = "Controllo Slider Volume",
+        subtitle = "Scegli se la barra volume regola il Bluetooth A2DP del telefono o l'audio locale del tablet.",
+    ) {
+        SettingsSegmentedRow(
+            options = listOf(
+                VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
+                VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
+            ),
+            selected = volumeControlTarget,
+            onSelect = onSelectVolumeControlTarget,
+        )
+    }
+
+    SettingsSectionCard(
+        title = "Microfono Assistente \"Ehi Jarvis\"",
+        subtitle = "In modalità Smartphone sfrutta i microfoni con cancellazione rumore del telefono e il riconoscimento nativo Android.",
+    ) {
+        SettingsSegmentedRow(
+            options = listOf(
+                VoiceMicSource.SMARTPHONE to "Smartphone (Consigliato)",
+                VoiceMicSource.TABLET to "Tablet Auto",
+            ),
+            selected = voiceMicSource,
+            onSelect = onSelectVoiceMicSource,
+        )
+    }
+
+    SettingsSectionCard(
+        title = "Sblocco Audio Bluetooth Auto (MCU)",
+        subtitle = "Alcune autoradio Android richiedono l'avvio iniziale dell'app Musica Bluetooth per aprire il canale A2DP.",
+    ) {
+        SettingsSegmentedRow(
+            options = listOf(
+                McuAudioUnlockMode.AUTO to "Auto",
+                McuAudioUnlockMode.ALWAYS to "Sempre",
+                McuAudioUnlockMode.DISABLED to "Disattivato",
+            ),
+            selected = btState.unlockMode,
+            onSelect = onSelectMcuUnlockMode,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedButton(
+                onClick = onOpenBtPicker,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Text("Scegli App BT Music", fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = onUnlockMcuAudio,
+                enabled = btState.effectivePackage.isNotBlank(),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Text("Sblocca Audio Ora", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    CollapsibleDiagnosticsCard(title = "Diagnostica avanzata MCU Bluetooth") {
+        DiagnosticKeyValue("Stato A2DP Locale", if (btState.a2dpConnected) "CONNESSO" else "DISCONNESSO")
+        DiagnosticKeyValue("Stato HFP Locale", if (btState.hfpConnected) "CONNESSO" else "DISCONNESSO")
+        DiagnosticKeyValue("App BT Music", btState.effectivePackage.ifBlank { "Non configurata" })
+        DiagnosticKeyValue("Ultimo stato", btState.statusMessage)
+    }
+}
+
+@Composable
+private fun SystemSettingsPane(
+    overlayPermissionGranted: Boolean,
+    wifiState: WifiHostState,
+    serverState: ConnectionState,
+    proxyState: TabletProxyState,
+    btState: BluetoothAudioState,
+    nowMs: Long,
+    onRequestOverlayPermission: () -> Unit,
+    onRequestPermissions: () -> Unit,
+) {
+    SettingsSectionCard(
+        title = "Permessi & Comportamento in Primo Piano",
+        subtitle = "Necessari per microfono, posizione GPS e ritorno automatico ad AutoDrive dopo Musica Bluetooth.",
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Button(
+                onClick = onRequestPermissions,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp),
+            ) {
+                Text("Verifica Permessi App", fontWeight = FontWeight.Bold)
+            }
+            if (!overlayPermissionGranted) {
+                Button(
+                    onClick = onRequestOverlayPermission,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFB91C1C),
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp),
+                ) {
+                    Text("Abilita 'Sopra altre app'", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = SettingsSuccess.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, SettingsSuccess.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Overlay attivo ✓",
+                            color = SettingsSuccess,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
-            Text(
-                text = "BT Music: ${state.effectivePackage.ifBlank { "Non configurata" }}",
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = state.statusMessage,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            OutlinedButton(onClick = onOpenPicker, modifier = Modifier.fillMaxWidth()) {
-                Text("Select BT Music App")
-            }
-            Button(
-                onClick = onUnlockNow,
-                enabled = state.effectivePackage.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Unlock MCU Audio (800ms)")
-            }
         }
+    }
+
+    val heartbeatAge = serverState.lastHeartbeatReceivedMs?.let { "${((nowMs - it).coerceAtLeast(0L)) / 1000L}s fa" } ?: "—"
+    CollapsibleDiagnosticsCard(title = "Diagnostica avanzata di sistema") {
+        DiagnosticKeyValue("Host Wi-Fi", "${wifiState.status.name} (${wifiState.hostAddress})")
+        DiagnosticKeyValue("WebSocket", "${serverState.status.name} :${serverState.port} • RTT ${serverState.lastPingRttMs?.let { "${it} ms" } ?: "—"}")
+        DiagnosticKeyValue("Ultimo Heartbeat", heartbeatAge)
+        DiagnosticKeyValue("Proxy HTTP", "${proxyState.proxyHost.ifBlank { "—" }}:${proxyState.proxyPort}")
+        DiagnosticKeyValue("Bluetooth Auto", if (btState.a2dpConnected || serverState.peerCarBluetoothConnected) "Connesso" else "Non connesso")
+    }
+}
+
+@Composable
+private fun DiagnosticKeyValue(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = CoolwalkPalette.TextSecondary,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -740,85 +1013,4 @@ private fun BtAppPickerDialog(
             }
         },
     )
-}
-
-@Composable
-private fun TabletProxyCard(
-    state: TabletProxyState,
-    onApplyProxy: (String) -> Unit,
-    onClearProxy: () -> Unit,
-    onOpenWifiSettings: () -> Unit,
-    onTestInternet: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var proxyHostInput by remember(state.proxyHost) { mutableStateOf(state.proxyHost) }
-
-    Card(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "Proxy Rete Tablet",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Internet via Telefono: ${if (state.internetViaPhoneActive) "Attivo" else "Inattivo"}",
-                fontWeight = FontWeight.Bold,
-                color = if (state.internetViaPhoneActive) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.error
-                },
-            )
-            Text(
-                text = "Proxy sistema: ${state.currentGlobalProxy.ifBlank { "Non impostato" }}",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            OutlinedTextField(
-                value = proxyHostInput,
-                onValueChange = { proxyHostInput = it },
-                label = { Text("IP Proxy (porta :${state.proxyPort})") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                text = if (state.hasWriteSecureSettings) {
-                    "WRITE_SECURE_SETTINGS attivo: applicazione automatica pronta."
-                } else {
-                    "Guida: Impostazioni Wi-Fi → Modifica rete → Proxy manuale → $proxyHostInput:${state.proxyPort}"
-                },
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                text = state.statusMessage,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Button(
-                onClick = { onApplyProxy(proxyHostInput) },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (state.hasWriteSecureSettings) "Applica Proxy Auto" else "Imposta Proxy Wi-Fi")
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { onTestInternet(proxyHostInput) },
-                    enabled = !state.checkingReachability,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(if (state.checkingReachability) "Test..." else "Test Google")
-                }
-                OutlinedButton(
-                    onClick = if (state.hasWriteSecureSettings) onClearProxy else onOpenWifiSettings,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(if (state.hasWriteSecureSettings) "Rimuovi" else "Wi-Fi")
-                }
-            }
-        }
-    }
 }

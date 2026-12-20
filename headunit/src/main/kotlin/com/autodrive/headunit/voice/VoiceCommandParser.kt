@@ -25,6 +25,11 @@ sealed interface VoiceIntent {
         override val spokenConfirmation: String,
     ) : VoiceIntent
 
+    data class PlayMusicQuery(
+        val query: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
     data class Unknown(
         val rawTranscript: String,
         override val spokenConfirmation: String = "Non ho capito il comando",
@@ -40,8 +45,6 @@ object VoiceCommandParser {
         "ehi jarvis",
         "hey jarvis",
         "ei jarvis",
-        "giarvis",
-        "jarvis",
     )
 
     fun containsWakeWord(transcript: String): Boolean {
@@ -177,7 +180,38 @@ object VoiceCommandParser {
             )
         }
 
+        // 5. Music search & play ("metti [canzone]", "riproduci [canzone]", "suona [canzone]")
+        extractMusicQuery(text)?.let { songQuery ->
+            return VoiceIntent.PlayMusicQuery(
+                query = songQuery,
+                spokenConfirmation = "Riproduco $songQuery",
+            )
+        }
+
         return VoiceIntent.Unknown(rawTranscript)
+    }
+
+    private fun extractMusicQuery(normalized: String): String? {
+        val prefixes = listOf(
+            "metti la canzone ",
+            "riproduci la canzone ",
+            "metti il brano ",
+            "riproduci il brano ",
+            "metti su ",
+            "riproduci ",
+            "suona ",
+            "metti ",
+        )
+        for (prefix in prefixes) {
+            val idx = normalized.indexOf(prefix)
+            if (idx >= 0) {
+                val query = normalized.substring(idx + prefix.length).trim()
+                if (query.isNotEmpty() && query != "in pausa" && query != "mi piace") {
+                    return query
+                }
+            }
+        }
+        return null
     }
 
     private fun extractDestination(normalized: String): String? {

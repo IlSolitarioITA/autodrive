@@ -3,6 +3,7 @@ package com.autodrive.phone.voice
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -10,64 +11,300 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.VoiceMicMode
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Fallback remote microphone streamer on `:phone`.
- * Activated automatically by `:headunit` via [AutoMessage.VoiceMicControl] if the car tablet's
- * MCU microphone returns zero amplitude for 3 consecutive seconds.
+ * Smartphone microphone & speech bridge for `:headunit`.
+ * - Streams 16kHz mono PCM with AEC/NS/AGC when `:headunit` runs wake-word detection in PHONE mode.
+ * - Runs native Android [SpeechRecognizer] on the Main Thread when `:headunit` triggers
+ *   [AutoMessage.TriggerManualVoiceListen] (either manual mic tap or post-wake-word command),
+ *   sending live partials and final transcript back via [AutoMessage.VoiceTranscript].
  */
 class PhoneRemoteMicStreamer(
     context: Context,
     private val connector: DualNetworkConnector,
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
     private var streamJob: Job? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+
+    @Volatile
+    private var micMode: VoiceMicMode = VoiceMicMode.PHONE
+
+    @Volatile
+    private var wakeStreamRequested: Boolean = false
+
+    @Volatile
+    private var speechRecognitionActive: Boolean = false
 
     init {
         scope.launch {
             connector.incomingMessages.collect { message ->
-                if (message is AutoMessage.VoiceMicControl) {
-                    if (message.active) {
-                        startStreaming()
-                    } else {
-                        stopStreaming()
+                when (message) {
+                    is AutoMessage.SetVoiceMicMode -> {
+                        micMode = message.mode
+                        if (message.mode == VoiceMicMode.TABLET) {
+                            wakeStreamRequested = false
+                            stopStreaming()
+                            stopSpeechRecognizer()
+                        }
                     }
+
+                    is AutoMessage.VoiceMicControl -> {
+                        wakeStreamRequested = message.active
+                        if (message.active && !speechRecognitionActive) {
+                            startStreaming()
+                        } else if (!message.active) {
+                            stopStreaming()
+                        }
+                    }
+
+                    is AutoMessage.TriggerManualVoiceListen -> {
+                        startNativeSpeechRecognition()
+                    }
+
+                    else -> Unit
                 }
             }
         }
         scope.launch {
             connector.state.collect { state ->
                 if (state.wsStatus != WsClientStatus.CONNECTED) {
+                    wakeStreamRequested = false
                     stopStreaming()
+                    stopSpeechRecognizer()
                 }
             }
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startStreaming() {
-        if (streamJob?.isActive == true) return
-        if (ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.RECORD_AUDIO,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startNativeSpeechRecognition() {
+        if (!hasRecordAudioPermission()) {
+            scope.launch {
+                connector.send(
+                    AutoMessage.VoiceTranscript(
+                        text = "",
+                        isFinal = true,
+                        error = "Permesso microfono (RECORD_AUDIO) non concesso su AutoDrive Telefono.",
+                    ),
+                )
+            }
             return
         }
+
+        // Pause wake-word PCM AudioRecord while SpeechRecognizer owns the microphone.
+        speechRecognitionActive = true
+        stopStreaming()
+
+        scope.launch(Dispatchers.Main) {
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                speechRecognitionActive = false
+                scope.launch {
+                    connector.send(
+                        AutoMessage.VoiceTranscript(
+                            text = "",
+                            isFinal = true,
+                            error = "Riconoscimento vocale Android non disponibile sul telefono.",
+                        ),
+                    )
+                }
+                resumeWakeStreamIfRequested()
+                return@launch
+            }
+
+            destroySpeechRecognizerOnMain()
+
+            var lastPartial = ""
+            var deliveredFinal = false
+
+            val recognizer = runCatching {
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            }.getOrNull()
+
+            if (recognizer == null) {
+                speechRecognitionActive = false
+                scope.launch {
+                    connector.send(
+                        AutoMessage.VoiceTranscript(
+                            text = "",
+                            isFinal = true,
+                            error = "Impossibile avviare il microfono sullo smartphone.",
+                        ),
+                    )
+                }
+                resumeWakeStreamIfRequested()
+                return@launch
+            }
+
+            speechRecognizer = recognizer
+            recognizer.setRecognitionListener(
+                object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) = Unit
+                    override fun onBeginningOfSpeech() = Unit
+                    override fun onRmsChanged(rmsdB: Float) = Unit
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (partial.isNotBlank()) {
+                            lastPartial = partial
+                            scope.launch {
+                                connector.send(
+                                    AutoMessage.VoiceTranscript(
+                                        text = partial,
+                                        isFinal = false,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        if (deliveredFinal) return
+                        deliveredFinal = true
+                        val best = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                            .ifBlank { lastPartial }
+
+                        destroySpeechRecognizerOnMain()
+                        speechRecognitionActive = false
+                        scope.launch {
+                            connector.send(
+                                AutoMessage.VoiceTranscript(
+                                    text = best,
+                                    isFinal = true,
+                                ),
+                            )
+                        }
+                        resumeWakeStreamIfRequested()
+                    }
+
+                    override fun onError(error: Int) {
+                        if (deliveredFinal) return
+                        deliveredFinal = true
+                        destroySpeechRecognizerOnMain()
+                        speechRecognitionActive = false
+
+                        val fallbackText = lastPartial.trim()
+                        val errMsg = if (fallbackText.isBlank()) mapSpeechError(error) else null
+                        scope.launch {
+                            connector.send(
+                                AutoMessage.VoiceTranscript(
+                                    text = fallbackText,
+                                    isFinal = true,
+                                    error = errMsg,
+                                ),
+                            )
+                        }
+                        resumeWakeStreamIfRequested()
+                    }
+                },
+            )
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "it-IT")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "it-IT")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+            }
+
+            runCatching {
+                recognizer.startListening(intent)
+            }.onFailure { err ->
+                destroySpeechRecognizerOnMain()
+                speechRecognitionActive = false
+                scope.launch {
+                    connector.send(
+                        AutoMessage.VoiceTranscript(
+                            text = "",
+                            isFinal = true,
+                            error = "Errore avvio microfono smartphone: ${err.message}",
+                        ),
+                    )
+                }
+                resumeWakeStreamIfRequested()
+            }
+        }
+    }
+
+    private fun stopSpeechRecognizer() {
+        speechRecognitionActive = false
+        scope.launch(Dispatchers.Main) {
+            destroySpeechRecognizerOnMain()
+        }
+    }
+
+    private fun destroySpeechRecognizerOnMain() {
+        runCatching {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
+    }
+
+    private fun resumeWakeStreamIfRequested() {
+        scope.launch {
+            delay(350L)
+            if (wakeStreamRequested && !speechRecognitionActive && micMode == VoiceMicMode.PHONE) {
+                startStreaming()
+            }
+        }
+    }
+
+    private fun mapSpeechError(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_AUDIO -> "Errore audio microfono smartphone."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Permesso microfono mancante sul telefono."
+        SpeechRecognizer.ERROR_NO_MATCH -> "Nessun comando vocale rilevato."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Tempo scaduto: nessun comando vocale."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Errore rete riconoscimento vocale."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Microfono smartphone occupato, riprova."
+        else -> "Errore riconoscimento vocale ($code)."
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startStreaming() {
+        if (streamJob?.isActive == true || speechRecognitionActive) return
+        if (!hasRecordAudioPermission()) return
 
         streamJob = scope.launch {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -92,7 +329,7 @@ class PhoneRemoteMicStreamer(
 
             try {
                 recorder.startRecording()
-                while (isActive && connector.state.value.wsStatus == WsClientStatus.CONNECTED) {
+                while (isActive && !speechRecognitionActive && connector.state.value.wsStatus == WsClientStatus.CONNECTED) {
                     val read = recorder.read(shortBuf, 0, shortBuf.size)
                     if (read <= 0) continue
 

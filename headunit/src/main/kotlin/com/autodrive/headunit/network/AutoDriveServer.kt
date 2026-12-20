@@ -47,6 +47,7 @@ data class ConnectionState(
     val peerName: String? = null,
     val peerAppVersion: String? = null,
     val peerIp: String? = null,
+    val peerCarBluetoothConnected: Boolean = false,
     val lastHeartbeatReceivedMs: Long? = null,
     val lastPingRttMs: Long? = null,
     val lastError: String? = null,
@@ -213,6 +214,7 @@ class AutoDriveServer(
                         _connectionState.update {
                             it.copy(
                                 status = ServerStatus.CONNECTED,
+                                peerCarBluetoothConnected = message.carBluetoothConnected ?: it.peerCarBluetoothConnected,
                                 lastHeartbeatReceivedMs = now,
                                 lastPingRttMs = rtt,
                             )
@@ -239,6 +241,7 @@ class AutoDriveServer(
                             peerName = null,
                             peerAppVersion = null,
                             peerIp = null,
+                            peerCarBluetoothConnected = false,
                             lastPingRttMs = null,
                         )
                     }

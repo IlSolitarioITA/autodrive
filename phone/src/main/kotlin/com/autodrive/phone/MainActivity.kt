@@ -1,10 +1,16 @@
 package com.autodrive.phone
 
 import android.Manifest
+import android.companion.AssociationInfo
+import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
+import android.companion.CompanionDeviceManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
@@ -16,7 +22,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import java.util.Locale
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,10 +48,26 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private lateinit var runtime: PhoneRuntime
+    private var pendingAssociationMac: String? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ -> }
+
+    private val companionAssociationLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val mac = pendingAssociationMac
+        pendingAssociationMac = null
+        if (result.resultCode == RESULT_OK && !mac.isNullOrBlank()) {
+            runtime.carBluetoothPrefs.observeDevicePresenceIfSupported(mac)
+            Toast.makeText(
+                this,
+                "Dispositivo associato per avvio automatico in background",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +77,11 @@ class MainActivity : ComponentActivity() {
         )
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
+
+        // Ensure RECORD_AUDIO is requested in runtime if missing so Smartphone Mic mode works immediately.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
 
         // Strict Bluetooth-driven auto-connect on manual app launch using live A2DP/HEADSET profile proxies:
         // If target car Bluetooth is already connected, immediately start CompanionForegroundService.
@@ -111,6 +141,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleTargetCarBtDevice = { dev ->
                         val nowSelected = runtime.carBluetoothPrefs.toggleTargetDevice(dev)
+                        if (nowSelected) {
+                            requestCompanionAssociation(dev.address)
+                        }
                         lifecycleScope.launch {
                             val connected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
                             carBtConnected = connected
@@ -325,17 +358,72 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestCompanionAssociation(macAddress: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val cleanMac = macAddress.trim().uppercase(Locale.US)
+        if (cleanMac.isBlank()) return
+
+        if (runtime.carBluetoothPrefs.isMacAssociated(cleanMac)) {
+            runtime.carBluetoothPrefs.observeDevicePresenceIfSupported(cleanMac)
+            return
+        }
+
+        val cdm = getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager ?: return
+        runCatching {
+            val deviceFilter = BluetoothDeviceFilter.Builder()
+                .setAddress(cleanMac)
+                .build()
+            val request = AssociationRequest.Builder()
+                .addDeviceFilter(deviceFilter)
+                .setSingleDevice(true)
+                .build()
+
+            pendingAssociationMac = cleanMac
+            val callback = object : CompanionDeviceManager.Callback() {
+                @Deprecated("Deprecated in API 33")
+                override fun onDeviceFound(chooserLauncher: IntentSender) {
+                    runOnUiThread {
+                        runCatching {
+                            companionAssociationLauncher.launch(
+                                IntentSenderRequest.Builder(chooserLauncher).build(),
+                            )
+                        }
+                    }
+                }
+
+                override fun onAssociationPending(intentSender: IntentSender) {
+                    runOnUiThread {
+                        runCatching {
+                            companionAssociationLauncher.launch(
+                                IntentSenderRequest.Builder(intentSender).build(),
+                            )
+                        }
+                    }
+                }
+
+                override fun onAssociationCreated(associationInfo: AssociationInfo) {
+                    runtime.carBluetoothPrefs.observeDevicePresenceIfSupported(cleanMac)
+                }
+
+                override fun onFailure(error: CharSequence?) {
+                    pendingAssociationMac = null
+                    // Fallback to direct observation attempt if already permitted
+                    runtime.carBluetoothPrefs.observeDevicePresenceIfSupported(cleanMac)
+                }
+            }
+            cdm.associate(request, callback, null)
+        }
+    }
+
     private fun requestPhase1Permissions() {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         }
         if (perms.isNotEmpty()) {

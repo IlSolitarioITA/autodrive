@@ -47,6 +47,18 @@ class CarBluetoothPreferences(context: Context) {
     private val _state = MutableStateFlow(readSettings())
     val state: StateFlow<CarBluetoothSettings> = _state.asStateFlow()
 
+    @Volatile
+    private var lastKnownTargetConnected: Boolean = false
+
+    fun setLastKnownTargetConnected(connected: Boolean) {
+        lastKnownTargetConnected = connected
+    }
+
+    fun isCarBluetoothConnectedCached(): Boolean {
+        if (lastKnownTargetConnected) return true
+        return isAnyTargetBluetoothConnected()
+    }
+
     fun setAutoTriggerEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_BT_ENABLED, enabled).apply()
         _state.value = readSettings()
@@ -70,6 +82,25 @@ class CarBluetoothPreferences(context: Context) {
             observeDevicePresenceIfSupported(device.address)
         }
         return nowSelected
+    }
+
+    @SuppressLint("MissingPermission")
+    fun isMacAssociated(macAddress: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val cleanMac = macAddress.trim()
+        if (cleanMac.isBlank()) return false
+        val cdm = appContext.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager
+            ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                cdm.myAssociations.any { assoc ->
+                    assoc.deviceMacAddress?.toString().equals(cleanMac, ignoreCase = true)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                cdm.associations.any { it.equals(cleanMac, ignoreCase = true) }
+            }
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -122,13 +153,21 @@ class CarBluetoothPreferences(context: Context) {
         if (!adapter.isEnabled) return false
 
         val a2dpMatched = checkProfileConnected(adapter, BluetoothProfile.A2DP)
-        if (a2dpMatched) return true
+        if (a2dpMatched) {
+            lastKnownTargetConnected = true
+            return true
+        }
 
         val hfpMatched = checkProfileConnected(adapter, BluetoothProfile.HEADSET)
-        if (hfpMatched) return true
+        if (hfpMatched) {
+            lastKnownTargetConnected = true
+            return true
+        }
 
         // Fallback to ACL reflection check
-        return isAnyTargetBluetoothConnected()
+        val fallbackConnected = isAnyTargetBluetoothConnected()
+        lastKnownTargetConnected = fallbackConnected
+        return fallbackConnected
     }
 
     @SuppressLint("MissingPermission")
@@ -207,8 +246,12 @@ class CarBluetoothPreferences(context: Context) {
             val selectedAddrs = selected.map { it.address.uppercase() }.toSet()
             val matchingBonded = bonded.filter { it.address?.uppercase() in selectedAddrs }
             for (dev in matchingBonded) {
-                if (isDeviceAclConnected(dev)) return true
+                if (isDeviceAclConnected(dev)) {
+                    lastKnownTargetConnected = true
+                    return true
+                }
             }
+            lastKnownTargetConnected = false
             return false
         }
 
@@ -219,9 +262,14 @@ class CarBluetoothPreferences(context: Context) {
         val hfpConnected = runCatching {
             adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothProfile.STATE_CONNECTED
         }.getOrDefault(false)
-        if (a2dpConnected || hfpConnected) return true
+        if (a2dpConnected || hfpConnected) {
+            lastKnownTargetConnected = true
+            return true
+        }
 
-        return bonded.any { isDeviceAclConnected(it) }
+        val anyAcl = bonded.any { isDeviceAclConnected(it) }
+        lastKnownTargetConnected = anyAcl
+        return anyAcl
     }
 
     private fun isDeviceAclConnected(device: BluetoothDevice): Boolean {

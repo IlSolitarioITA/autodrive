@@ -27,6 +27,7 @@ import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.PlaceCategory
+import com.autodrive.protocol.VoiceMicMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,12 +36,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.vosk.Model
@@ -103,6 +108,8 @@ class LocalVoiceAssistant(
     private var usePhoneMicFallback: Boolean = false
     @Volatile
     private var preferredMicSource: VoiceMicSource = VoiceMicSource.SMARTPHONE
+    @Volatile
+    private var lastWakeWordTriggerMs: Long = 0L
     private var textToSpeech: TextToSpeech? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
@@ -135,6 +142,7 @@ class LocalVoiceAssistant(
     init {
         initTts()
         observeWakeWordPreference()
+        observeServerConnectionForMicMode()
         scope.launch { ensureModelLoaded() }
     }
 
@@ -156,7 +164,8 @@ class LocalVoiceAssistant(
     }
 
     fun startCommandListening() {
-        if (!hasRecordAudioPermission()) {
+        val usePhone = shouldUsePhoneMic()
+        if (!usePhone && !hasRecordAudioPermission()) {
             _state.update {
                 it.copy(
                     status = VoiceStatus.ERROR,
@@ -171,8 +180,14 @@ class LocalVoiceAssistant(
         wakeWordJob = null
         commandListenJob?.cancel()
         autoHideJob?.cancel()
+        lastWakeWordTriggerMs = System.currentTimeMillis()
 
         commandListenJob = scope.launch {
+            if (usePhone) {
+                runPhoneSpeechRecognizerCapture()
+                return@launch
+            }
+
             val model = ensureModelLoaded()
             if (model == null) {
                 _state.update {
@@ -233,6 +248,37 @@ class LocalVoiceAssistant(
         }
     }
 
+    private fun observeServerConnectionForMicMode() {
+        scope.launch {
+            server.connectionState
+                .map { it.status == ServerStatus.CONNECTED }
+                .distinctUntilChanged()
+                .collect { connected ->
+                    if (connected) {
+                        syncPhoneMicModeToPeer()
+                        if (_state.value.wakeWordEnabled &&
+                            preferredMicSource == VoiceMicSource.SMARTPHONE &&
+                            commandListenJob?.isActive != true
+                        ) {
+                            wakeWordJob?.cancel()
+                            wakeWordJob = null
+                            startWakeWordLoopIfReady()
+                        }
+                    }
+                }
+        }
+    }
+
+    private suspend fun syncPhoneMicModeToPeer() {
+        if (server.connectionState.value.status != ServerStatus.CONNECTED) return
+        val mode = if (preferredMicSource == VoiceMicSource.SMARTPHONE || usePhoneMicFallback) {
+            VoiceMicMode.PHONE
+        } else {
+            VoiceMicMode.TABLET
+        }
+        server.send(AutoMessage.SetVoiceMicMode(mode = mode))
+    }
+
     private fun observeWakeWordPreference() {
         scope.launch {
             preferences.settings.collect { settings ->
@@ -240,6 +286,9 @@ class LocalVoiceAssistant(
                 preferredMicSource = settings.voiceMicSource
                 if (settings.voiceMicSource == VoiceMicSource.TABLET) {
                     usePhoneMicFallback = false
+                }
+                if (micChanged) {
+                    syncPhoneMicModeToPeer()
                 }
                 _state.update { it.copy(wakeWordEnabled = settings.wakeWordEnabled) }
                 if (settings.wakeWordEnabled) {
@@ -251,6 +300,7 @@ class LocalVoiceAssistant(
                 } else {
                     wakeWordJob?.cancel()
                     wakeWordJob = null
+                    server.send(AutoMessage.VoiceMicControl(active = false))
                     if (_state.value.status == VoiceStatus.WAKE_WORD_STANDBY) {
                         _state.update { it.copy(status = VoiceStatus.IDLE) }
                     }
@@ -267,7 +317,8 @@ class LocalVoiceAssistant(
 
     private fun startWakeWordLoopIfReady() {
         if (wakeWordJob?.isActive == true || commandListenJob?.isActive == true) return
-        if (!_state.value.wakeWordEnabled || !hasRecordAudioPermission()) return
+        if (!_state.value.wakeWordEnabled) return
+        if (!shouldUsePhoneMic() && !hasRecordAudioPermission()) return
 
         wakeWordJob = scope.launch {
             val model = ensureModelLoaded() ?: return@launch
@@ -305,8 +356,10 @@ class LocalVoiceAssistant(
             }
 
             val fx = attachAudioEffects(recorder.audioSessionId)
-            // Restricted JSON grammar for reliable wake-word detection even with car music playing.
-            val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON)
+            // Restricted 2-word JSON grammar + word-level confidence to prevent false positives during music.
+            val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON).apply {
+                setWords(true)
+            }
             val buffer = ShortArray(2048)
 
             _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
@@ -348,15 +401,14 @@ class LocalVoiceAssistant(
                     normalizeSoftly(buffer, read)
 
                     val isFinal = recognizer.acceptWaveForm(buffer, read)
-                    val text = if (isFinal) {
-                        extractVoskField(recognizer.result, "text")
-                    } else {
-                        extractVoskField(recognizer.partialResult, "partial")
-                    }
-
-                    if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
-                        triggeredInlineCommand = ""
-                        break
+                    // Check ONLY final JSON results with >= 0.85 word confidence + 3000ms cooldown.
+                    if (isFinal) {
+                        val resultJson = recognizer.result
+                        if (isConfidentWakeWordResult(resultJson) && isWakeWordCooldownElapsed()) {
+                            lastWakeWordTriggerMs = System.currentTimeMillis()
+                            triggeredInlineCommand = ""
+                            break
+                        }
                     }
                 }
             } catch (_: Throwable) {
@@ -382,9 +434,12 @@ class LocalVoiceAssistant(
     }
 
     private suspend fun runPhoneMicWakeWordLoop(model: Model): String? {
-        // Restricted JSON grammar for wake-word detection on smartphone mic stream.
-        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON)
+        // Restricted 2-word JSON grammar + word-level confidence on smartphone mic stream.
+        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON).apply {
+            setWords(true)
+        }
         _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
+        server.send(AutoMessage.SetVoiceMicMode(mode = VoiceMicMode.PHONE))
         server.send(AutoMessage.VoiceMicControl(active = true))
         var triggered: String? = null
         try {
@@ -398,14 +453,13 @@ class LocalVoiceAssistant(
                     if (samples.isEmpty()) return@collect
                     normalizeSoftly(samples, samples.size)
                     val isFinal = recognizer.acceptWaveForm(samples, samples.size)
-                    val text = if (isFinal) {
-                        extractVoskField(recognizer.result, "text")
-                    } else {
-                        extractVoskField(recognizer.partialResult, "partial")
-                    }
-                    if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
-                        triggered = ""
-                        throw kotlinx.coroutines.CancellationException("Wake word matched")
+                    if (isFinal) {
+                        val resultJson = recognizer.result
+                        if (isConfidentWakeWordResult(resultJson) && isWakeWordCooldownElapsed()) {
+                            lastWakeWordTriggerMs = System.currentTimeMillis()
+                            triggered = ""
+                            throw kotlinx.coroutines.CancellationException("Wake word matched")
+                        }
                     }
                 }
         } catch (_: Throwable) {
@@ -415,6 +469,71 @@ class LocalVoiceAssistant(
             runCatching { recognizer.close() }
         }
         return triggered
+    }
+
+    private suspend fun runPhoneSpeechRecognizerCapture() {
+        val wasPlayingMusic = mediaRepository.mediaState.value.isPlaying
+        requestDuckAudioFocus()
+        if (wasPlayingMusic) {
+            mediaRepository.togglePlayPause()
+        }
+
+        _state.update {
+            it.copy(
+                status = VoiceStatus.LISTENING,
+                liveTranscript = "",
+                lastConfirmation = "",
+                amplitude = 0.25f,
+                errorMessage = null,
+            )
+        }
+
+        server.send(AutoMessage.SetVoiceMicMode(mode = VoiceMicMode.PHONE))
+        server.send(AutoMessage.TriggerManualVoiceListen(timestamp = System.currentTimeMillis()))
+
+        var finalTranscript = ""
+        var remoteError: String? = null
+
+        try {
+            withTimeoutOrNull(PHONE_SPEECH_LISTEN_TIMEOUT_MS) {
+                server.incomingMessages
+                    .filterIsInstance<AutoMessage.VoiceTranscript>()
+                    .collect { transcript ->
+                        if (transcript.isFinal) {
+                            finalTranscript = transcript.text.trim()
+                            remoteError = transcript.error
+                            if (finalTranscript.isNotBlank()) {
+                                _state.update { it.copy(liveTranscript = finalTranscript, amplitude = 0f) }
+                            }
+                            throw kotlinx.coroutines.CancellationException("Phone speech final received")
+                        } else {
+                            val partial = transcript.text.trim()
+                            if (partial.isNotBlank()) {
+                                _state.update { it.copy(liveTranscript = partial, amplitude = 0.55f) }
+                            }
+                        }
+                    }
+            }
+        } catch (_: Throwable) {
+            // Final transcript received or cancelled.
+        }
+
+        if (finalTranscript.isBlank() && !remoteError.isNullOrBlank()) {
+            restoreAudioAfterCapture(wasPlayingMusic, shouldResumeMusic = true)
+            _state.update {
+                it.copy(
+                    status = VoiceStatus.ERROR,
+                    amplitude = 0f,
+                    errorMessage = remoteError,
+                )
+            }
+            scheduleOverlayAutoHide()
+            return
+        }
+
+        _state.update { it.copy(status = VoiceStatus.PROCESSING, amplitude = 0f) }
+        val intent = VoiceCommandParser.parse(finalTranscript)
+        executeIntent(finalTranscript, intent, pausedMusicBefore = wasPlayingMusic)
     }
 
     private fun handleWakeWordTrigger(trigger: String) {
@@ -786,6 +905,12 @@ class LocalVoiceAssistant(
                 }
             }
 
+            is VoiceIntent.PlayMusicQuery -> {
+                mediaRepository.searchAndPlayMusic(intent.query)
+                // Do not send an extra togglePlayPause() that would pause the newly started track.
+                shouldResumeMusic = false
+            }
+
             is VoiceIntent.Unknown -> Unit
         }
 
@@ -799,6 +924,7 @@ class LocalVoiceAssistant(
         }
 
         speakItalian(confirmation)
+        lastWakeWordTriggerMs = System.currentTimeMillis()
         restoreAudioAfterCapture(pausedMusicBefore, shouldResumeMusic)
         scheduleOverlayAutoHide()
     }
@@ -918,6 +1044,39 @@ class LocalVoiceAssistant(
         }
     }
 
+    private fun isWakeWordCooldownElapsed(): Boolean {
+        return System.currentTimeMillis() - lastWakeWordTriggerMs >= WAKE_WORD_COOLDOWN_MS
+    }
+
+    /**
+     * Validates a final Vosk JSON result with word-level confidences enabled (`setWords(true)`).
+     * Requires:
+     * - non-blank text containing a 2-word wake phrase (not `[unk]`)
+     * - at least 2 recognized non-`[unk]` words
+     * - average word confidence >= 0.85
+     */
+    internal fun isConfidentWakeWordResult(jsonString: String?): Boolean {
+        if (jsonString.isNullOrBlank()) return false
+        return runCatching {
+            val root = voskJson.parseToJsonElement(jsonString).jsonObject
+            val text = root["text"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (text.isBlank() || text == "[unk]" || !VoiceCommandParser.containsWakeWord(text)) {
+                return@runCatching false
+            }
+
+            val wordsArray = root["result"]?.jsonArray ?: return@runCatching false
+            val confidences = wordsArray.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val word = obj["word"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (word.isBlank() || word == "[unk]") return@mapNotNull null
+                obj["conf"]?.jsonPrimitive?.doubleOrNull
+            }
+            if (confidences.size < 2) return@runCatching false
+            val avgConfidence = confidences.average()
+            avgConfidence >= WAKE_WORD_MIN_CONFIDENCE
+        }.getOrDefault(false)
+    }
+
     private fun extractVoskField(jsonString: String?, field: String): String {
         if (jsonString.isNullOrBlank()) return ""
         return runCatching {
@@ -972,7 +1131,10 @@ class LocalVoiceAssistant(
     companion object {
         const val MODEL_DIR_NAME: String = "vosk-model-small-it-0.22"
         private const val WAKE_WORD_GRAMMAR_JSON: String =
-            """["ehi jarvis", "hey jarvis", "jarvis", "ei jarvis", "ehi giarvis", "[unk]"]"""
+            """["ehi jarvis", "hey jarvis", "ei jarvis", "ehi giarvis", "hey giarvis", "[unk]"]"""
+        private const val WAKE_WORD_MIN_CONFIDENCE: Double = 0.85
+        private const val WAKE_WORD_COOLDOWN_MS: Long = 3_000L
+        private const val PHONE_SPEECH_LISTEN_TIMEOUT_MS: Long = 10_000L
         private const val SAMPLE_RATE_HZ: Int = 16_000
         private const val MIN_LISTEN_MS: Long = 1_500L
         private const val SILENCE_TIMEOUT_MS: Long = 1_600L

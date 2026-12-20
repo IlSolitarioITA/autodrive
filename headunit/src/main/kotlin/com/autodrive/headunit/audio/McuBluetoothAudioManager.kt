@@ -489,7 +489,7 @@ class McuBluetoothAudioManager(
     companion object {
         const val MCU_RETURN_DELAY_MS: Long = 800L
         private const val MCU_SECOND_RETURN_CHECK_MS: Long = 500L
-        private const val UNLOCK_COOLDOWN_MS: Long = 15_000L
+        private const val UNLOCK_COOLDOWN_MS: Long = 10 * 60 * 1_000L // 10 minutes cooldown against WS reconnects
         private const val ICON_SIZE_PX: Int = 48
         private val KNOWN_MCU_PACKAGES: List<String> = listOf(
             "com.qf.bluetooth",

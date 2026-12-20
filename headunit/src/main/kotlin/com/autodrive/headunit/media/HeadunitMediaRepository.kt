@@ -341,6 +341,14 @@ class HeadunitMediaRepository(
         }
     }
 
+    fun searchAndPlayMusic(query: String) {
+        val clean = query.trim()
+        if (clean.isBlank()) return
+        scope.launch {
+            server.send(AutoMessage.SearchAndPlayMusic(query = clean))
+        }
+    }
+
     fun togglePlayPause() = sendCommand(MediaAction.PLAY_PAUSE)
 
     fun skipNext() = sendCommand(MediaAction.NEXT)

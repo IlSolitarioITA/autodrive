@@ -50,6 +50,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -127,6 +128,10 @@ private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
 private const val GPS_MAX_ACCURACY_METERS = 25f
 private const val GPS_SMOOTH_ALPHA = 0.35
 private const val BEARING_SMOOTH_ALPHA = 0.30f
+private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 4.17f // ~15 km/h
+private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
+private const val CAMERA_ANIM_DURATION_MS = 250
+private const val MANUAL_PAN_REALIGN_MS = 8_000L
 private const val ROAD_SNAP_MAX_METERS = 25.0
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
@@ -192,12 +197,15 @@ fun CoolwalkMapPanel(
     var lastProxyAppliedHost by remember { mutableStateOf("") }
 
     var isTrackingGps by remember { mutableStateOf(true) }
+    var lastManualGestureMs by remember { mutableLongStateOf(0L) }
     var orientationMode by remember { mutableStateOf(MapOrientationMode.HEADING_UP) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
     var lastGpsLat by remember { mutableStateOf(navState.currentLat) }
     var lastGpsLon by remember { mutableStateOf(navState.currentLon) }
     var latestActiveRoute by remember { mutableStateOf(navState.activeRoute) }
     latestActiveRoute = navState.activeRoute
+    var latestPhoneGpsReceivedAtMs by remember { mutableLongStateOf(navState.phoneGpsReceivedAtMs) }
+    latestPhoneGpsReceivedAtMs = navState.phoneGpsReceivedAtMs
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
@@ -253,7 +261,7 @@ fun CoolwalkMapPanel(
         lon: Double?,
         mode: MapOrientationMode,
         bearingDeg: Float,
-        durationMs: Int = 550,
+        durationMs: Int = CAMERA_ANIM_DURATION_MS,
     ) {
         if (map == null || lat == null || lon == null || !isMapSafe()) return
         mainHandler.post {
@@ -261,6 +269,8 @@ fun CoolwalkMapPanel(
             runCatching {
                 val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
                 val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+                // Cancel any in-flight animation so highway updates never queue up lag.
+                map.cancelTransitions()
                 map.animateCamera(
                     CameraUpdateFactory.newCameraPosition(
                         CameraPosition.Builder()
@@ -300,29 +310,44 @@ fun CoolwalkMapPanel(
         }
     }
 
-    fun processGpsFix(location: Location, durationMs: Int = 550) {
+    fun processGpsCoordinates(
+        latitude: Double,
+        longitude: Double,
+        speedMps: Float,
+        hasBearing: Boolean,
+        bearing: Float,
+        hasAccuracy: Boolean,
+        accuracy: Float,
+        durationMs: Int = CAMERA_ANIM_DURATION_MS,
+        notifyNavState: Boolean = true,
+    ) {
         // Discard inaccurate fixes (> 25m).
-        if (location.hasAccuracy() && location.accuracy > GPS_MAX_ACCURACY_METERS) {
+        if (hasAccuracy && accuracy > GPS_MAX_ACCURACY_METERS) {
             return
         }
 
-        // Light exponential smoothing on lat/lon.
+        // Disable heavy smoothing above 15 km/h (4.17 m/s) for zero highway lag.
+        val isMovingFast = speedMps > HIGHWAY_NO_SMOOTH_SPEED_MPS
         val prevLat = lastGpsLat
         val prevLon = lastGpsLon
-        val smoothLat = if (prevLat != null) {
-            prevLat + GPS_SMOOTH_ALPHA * (location.latitude - prevLat)
+        val smoothLat = if (!isMovingFast && prevLat != null) {
+            prevLat + GPS_SMOOTH_ALPHA * (latitude - prevLat)
         } else {
-            location.latitude
+            latitude
         }
-        val smoothLon = if (prevLon != null) {
-            prevLon + GPS_SMOOTH_ALPHA * (location.longitude - prevLon)
+        val smoothLon = if (!isMovingFast && prevLon != null) {
+            prevLon + GPS_SMOOTH_ALPHA * (longitude - prevLon)
         } else {
-            location.longitude
+            longitude
         }
 
-        // Circular exponential smoothing on bearing when moving (> 1.5 m/s).
-        if (location.hasBearing() && location.speed > 1.5f) {
-            currentBearing = smoothBearing(currentBearing, location.bearing, BEARING_SMOOTH_ALPHA)
+        // Direct bearing above 15 km/h; light circular smoothing at low speeds (> 1.5 m/s).
+        if (hasBearing && speedMps > 1.5f) {
+            currentBearing = if (isMovingFast) {
+                bearing
+            } else {
+                smoothBearing(currentBearing, bearing, BEARING_SMOOTH_ALPHA)
+            }
         }
 
         // Snap-to-route (< 25m) when a navigation route is active.
@@ -335,7 +360,9 @@ fun CoolwalkMapPanel(
 
         lastGpsLat = displayLat
         lastGpsLon = displayLon
-        onUpdateGpsLocation(displayLat, displayLon)
+        if (notifyNavState) {
+            onUpdateGpsLocation(displayLat, displayLon)
+        }
 
         val map = mapRef
         if (map != null && isMapSafe()) {
@@ -359,7 +386,53 @@ fun CoolwalkMapPanel(
         }
     }
 
-    // Track real GPS updates for turn-by-turn progress, Heading-Up camera, road snapping, rerouting (>50m), and NOAA solar.
+    fun processGpsFix(location: Location, durationMs: Int = CAMERA_ANIM_DURATION_MS) {
+        processGpsCoordinates(
+            latitude = location.latitude,
+            longitude = location.longitude,
+            speedMps = if (location.hasSpeed()) location.speed else 0f,
+            hasBearing = location.hasBearing(),
+            bearing = location.bearing,
+            hasAccuracy = location.hasAccuracy(),
+            accuracy = location.accuracy,
+            durationMs = durationMs,
+            notifyNavState = true,
+        )
+    }
+
+    // Primary GPS source: high-priority fixes streamed from :phone over WebSocket.
+    LaunchedEffect(navState.phoneGpsFix, navState.phoneGpsReceivedAtMs) {
+        val fix = navState.phoneGpsFix ?: return@LaunchedEffect
+        processGpsCoordinates(
+            latitude = fix.lat,
+            longitude = fix.lon,
+            speedMps = fix.speedMps,
+            hasBearing = fix.bearing != 0f || fix.speedMps > 1.5f,
+            bearing = fix.bearing,
+            hasAccuracy = fix.accuracy > 0f,
+            accuracy = fix.accuracy,
+            durationMs = CAMERA_ANIM_DURATION_MS,
+            notifyNavState = false, // GoogleMapsLauncher already updated route progress on receipt
+        )
+    }
+
+    // Auto-realign camera 8 seconds after the last manual finger pan/gesture.
+    LaunchedEffect(isTrackingGps, lastManualGestureMs) {
+        if (!isTrackingGps) {
+            delay(MANUAL_PAN_REALIGN_MS)
+            isTrackingGps = true
+            animateToDrivingCamera(
+                map = mapRef,
+                lat = lastGpsLat ?: navState.currentLat,
+                lon = lastGpsLon ?: navState.currentLon,
+                mode = orientationMode,
+                bearingDeg = currentBearing,
+                durationMs = CAMERA_ANIM_DURATION_MS,
+            )
+        }
+    }
+
+    // Fallback local tablet GPS (used automatically if no phone GPS fix arrived in the last 3s).
     DisposableEffect(context) {
         val fineGranted = ContextCompat.checkSelfPermission(
             context,
@@ -373,6 +446,10 @@ fun CoolwalkMapPanel(
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
+                val phoneFixAgeMs = System.currentTimeMillis() - latestPhoneGpsReceivedAtMs
+                if (latestPhoneGpsReceivedAtMs > 0L && phoneFixAgeMs <= PHONE_GPS_FALLBACK_TIMEOUT_MS) {
+                    return
+                }
                 processGpsFix(location)
             }
 
@@ -445,6 +522,7 @@ fun CoolwalkMapPanel(
                 map.addOnCameraMoveStartedListener { reason ->
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         isTrackingGps = false
+                        lastManualGestureMs = System.currentTimeMillis()
                         onMapInteraction()
                     }
                 }
