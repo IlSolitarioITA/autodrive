@@ -36,6 +36,11 @@ enum class VolumeControlTarget {
     LOCAL_TABLET,
 }
 
+enum class VoiceMicSource {
+    SMARTPHONE,
+    TABLET,
+}
+
 data class HeadunitSettings(
     val wifiSsid: String = "",
     val wifiPassphrase: String = "",
@@ -44,6 +49,7 @@ data class HeadunitSettings(
     val mcuUnlockMode: McuAudioUnlockMode = McuAudioUnlockMode.AUTO,
     val mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
     val volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH,
+    val voiceMicSource: VoiceMicSource = VoiceMicSource.SMARTPHONE,
     val hostMode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
     val wakeWordEnabled: Boolean = false,
 )
@@ -58,6 +64,7 @@ class HeadunitPreferences(private val context: Context) {
         val MCU_UNLOCK_MODE = stringPreferencesKey("mcu_unlock_mode")
         val MAP_THEME_MODE = stringPreferencesKey("map_theme_mode")
         val VOLUME_CONTROL_TARGET = stringPreferencesKey("volume_control_target")
+        val VOICE_MIC_SOURCE = stringPreferencesKey("voice_mic_source")
         val HOST_MODE = stringPreferencesKey("host_mode")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
     }
@@ -75,6 +82,9 @@ class HeadunitPreferences(private val context: Context) {
         val volumeTargetName = prefs[Keys.VOLUME_CONTROL_TARGET]
         val volumeControlTarget = VolumeControlTarget.entries.firstOrNull { it.name == volumeTargetName }
             ?: VolumeControlTarget.PHONE_BLUETOOTH
+        val voiceMicName = prefs[Keys.VOICE_MIC_SOURCE]
+        val voiceMicSource = VoiceMicSource.entries.firstOrNull { it.name == voiceMicName }
+            ?: VoiceMicSource.SMARTPHONE
         HeadunitSettings(
             wifiSsid = prefs[Keys.WIFI_SSID].orEmpty(),
             wifiPassphrase = prefs[Keys.WIFI_PASSPHRASE].orEmpty(),
@@ -83,6 +93,7 @@ class HeadunitPreferences(private val context: Context) {
             mcuUnlockMode = mcuUnlockMode,
             mapThemeMode = mapThemeMode,
             volumeControlTarget = volumeControlTarget,
+            voiceMicSource = voiceMicSource,
             hostMode = hostMode,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
         )
@@ -117,6 +128,12 @@ class HeadunitPreferences(private val context: Context) {
     suspend fun saveVolumeControlTarget(target: VolumeControlTarget) {
         context.headunitDataStore.edit { prefs ->
             prefs[Keys.VOLUME_CONTROL_TARGET] = target.name
+        }
+    }
+
+    suspend fun saveVoiceMicSource(source: VoiceMicSource) {
+        context.headunitDataStore.edit { prefs ->
+            prefs[Keys.VOICE_MIC_SOURCE] = source.name
         }
     }
 

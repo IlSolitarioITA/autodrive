@@ -21,6 +21,7 @@ data class PhoneSettings(
     val hostIpOverride: String = "",
     val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
+    val tomtomApiKey: String = "",
     val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
 ) {
     companion object {
@@ -47,6 +48,7 @@ class PhonePreferences(private val context: Context) {
         val HOST_IP_OVERRIDE = stringPreferencesKey("host_ip_override")
         val USE_EXISTING_WIFI = booleanPreferencesKey("use_existing_wifi")
         val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
+        val TOMTOM_API_KEY = stringPreferencesKey("tomtom_api_key")
         val ALLOWED_NOTIFICATION_PACKAGES = stringSetPreferencesKey("allowed_notification_packages")
     }
 
@@ -57,6 +59,7 @@ class PhonePreferences(private val context: Context) {
             hostIpOverride = prefs[Keys.HOST_IP_OVERRIDE].orEmpty(),
             useExistingWifi = prefs[Keys.USE_EXISTING_WIFI] ?: false,
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
+            tomtomApiKey = prefs[Keys.TOMTOM_API_KEY].orEmpty(),
             allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
                 ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,
         )
@@ -79,6 +82,12 @@ class PhonePreferences(private val context: Context) {
     suspend fun saveOtaRepoUrl(repoUrl: String) {
         context.phoneDataStore.edit { prefs ->
             prefs[Keys.OTA_REPO_URL] = repoUrl.trim()
+        }
+    }
+
+    suspend fun saveTomTomApiKey(apiKey: String) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.TOMTOM_API_KEY] = apiKey.trim()
         }
     }
 

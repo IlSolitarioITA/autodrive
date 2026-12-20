@@ -50,6 +50,7 @@ import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.data.McuAudioUnlockMode
+import com.autodrive.headunit.data.VoiceMicSource
 import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.network.ConnectionState
@@ -68,9 +69,11 @@ fun HeadunitPhase1Screen(
     proxyStateFlow: StateFlow<TabletProxyState>,
     mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
     volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH,
+    voiceMicSource: VoiceMicSource = VoiceMicSource.SMARTPHONE,
     installedApps: List<InstalledApp>,
     onSelectMapThemeMode: (MapThemePreference) -> Unit = {},
     onSelectVolumeControlTarget: (VolumeControlTarget) -> Unit = {},
+    onSelectVoiceMicSource: (VoiceMicSource) -> Unit = {},
     onStartWifiHost: (WifiHostMode) -> Unit,
     onStopWifiHost: () -> Unit,
     onStartServer: () -> Unit,
@@ -151,72 +154,120 @@ fun HeadunitPhase1Screen(
                 }
             }
 
-            // Compact Preferences Bar: Map Theme (Auto/Giorno/Notte) + Volume Slider Control Target
+            // Compact Preferences Bar: Map Theme + Volume Slider Control Target + Assistant Microphone
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = "Tema Mappa:",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        val mapModes = listOf(
-                            MapThemePreference.AUTO to "Auto",
-                            MapThemePreference.DAY to "Giorno",
-                            MapThemePreference.NIGHT to "Notte",
-                        )
-                        for ((mode, label) in mapModes) {
-                            if (mapThemeMode == mode) {
-                                Button(
-                                    onClick = { onSelectMapThemeMode(mode) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) {
-                                    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Tema Mappa:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val mapModes = listOf(
+                                MapThemePreference.AUTO to "Auto",
+                                MapThemePreference.DAY to "Giorno",
+                                MapThemePreference.NIGHT to "Notte",
+                            )
+                            for ((mode, label) in mapModes) {
+                                if (mapThemeMode == mode) {
+                                    Button(
+                                        onClick = { onSelectMapThemeMode(mode) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { onSelectMapThemeMode(mode) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                    }
                                 }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { onSelectMapThemeMode(mode) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) {
-                                    Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.weight(1.35f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Controllo Slider Volume:",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val volModes = listOf(
+                                VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
+                                VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
+                            )
+                            for ((target, label) in volModes) {
+                                if (volumeControlTarget == target) {
+                                    Button(
+                                        onClick = { onSelectVolumeControlTarget(target) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { onSelectVolumeControlTarget(target) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
                     Row(
-                        modifier = Modifier.weight(1.35f),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Controllo Slider Volume:",
+                            text = "Microfono Assistente:",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        val volModes = listOf(
-                            VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
-                            VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
+                        val micModes = listOf(
+                            VoiceMicSource.SMARTPHONE to "Smartphone (Consigliato con musica)",
+                            VoiceMicSource.TABLET to "Tablet Auto",
                         )
-                        for ((target, label) in volModes) {
-                            if (volumeControlTarget == target) {
+                        for ((source, label) in micModes) {
+                            if (voiceMicSource == source) {
                                 Button(
-                                    onClick = { onSelectVolumeControlTarget(target) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    onClick = { onSelectVoiceMicSource(source) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 ) {
                                     Text(
                                         text = label,
@@ -227,8 +278,8 @@ fun HeadunitPhase1Screen(
                                 }
                             } else {
                                 OutlinedButton(
-                                    onClick = { onSelectVolumeControlTarget(target) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    onClick = { onSelectVoiceMicSource(source) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 ) {
                                     Text(
                                         text = label,

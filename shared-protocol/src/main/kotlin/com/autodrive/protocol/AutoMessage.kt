@@ -54,6 +54,23 @@ data class SavedPlace(
 )
 
 @Serializable
+data class MediaLibraryItem(
+    val mediaId: String,
+    val title: String,
+    val subtitle: String = "",
+    val isBrowsable: Boolean = false,
+    val isPlayable: Boolean = true,
+)
+
+@Serializable
+data class MediaQueueItem(
+    val queueId: Long,
+    val mediaId: String = "",
+    val title: String,
+    val subtitle: String = "",
+)
+
+@Serializable
 sealed interface AutoMessage {
 
     @Serializable
@@ -221,5 +238,28 @@ sealed interface AutoMessage {
     @SerialName("set_volume")
     data class SetVolume(
         val level: Int,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("request_media_library")
+    data class RequestMediaLibrary(
+        val parentId: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("media_library_response")
+    data class MediaLibraryResponse(
+        val appName: String,
+        val parentId: String? = null,
+        val items: List<MediaLibraryItem> = emptyList(),
+        val supportsBrowsing: Boolean = false,
+        val queueItems: List<MediaQueueItem> = emptyList(),
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("play_media_item")
+    data class PlayMediaItem(
+        val mediaId: String,
+        val queueId: Long? = null,
     ) : AutoMessage
 }

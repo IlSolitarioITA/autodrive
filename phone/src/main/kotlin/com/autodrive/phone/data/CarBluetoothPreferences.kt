@@ -2,16 +2,22 @@ package com.autodrive.phone.data
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.companion.CompanionDeviceManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class BondedBtDevice(
     val address: String,
@@ -46,25 +52,121 @@ class CarBluetoothPreferences(context: Context) {
         _state.value = readSettings()
     }
 
-    fun toggleTargetDevice(device: BondedBtDevice) {
+    fun toggleTargetDevice(device: BondedBtDevice): Boolean {
         val current = _state.value.selectedDevices.toMutableList()
         val existingIndex = current.indexOfFirst { it.address.equals(device.address, ignoreCase = true) }
+        val nowSelected: Boolean
         if (existingIndex >= 0) {
             current.removeAt(existingIndex)
+            nowSelected = false
         } else {
             current.add(device)
+            nowSelected = true
         }
         val encoded = current.map { "${it.address}$SEP${it.name}" }.toSet()
         prefs.edit().putStringSet(KEY_TARGET_DEVICES, encoded).apply()
         _state.value = readSettings()
+        if (nowSelected) {
+            observeDevicePresenceIfSupported(device.address)
+        }
+        return nowSelected
     }
 
+    @SuppressLint("MissingPermission")
+    fun observeDevicePresenceIfSupported(macAddress: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val cleanMac = macAddress.trim()
+        if (cleanMac.isBlank()) return
+        runCatching {
+            val cdm = appContext.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager
+            cdm?.startObservingDevicePresence(cleanMac)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     fun matchesTargetDevice(device: BluetoothDevice?): Boolean {
         val selected = _state.value.selectedDevices
         if (selected.isEmpty()) return true
-        val addr = device?.address?.trim().orEmpty()
-        if (addr.isBlank()) return false
-        return selected.any { it.address.equals(addr, ignoreCase = true) }
+        if (device == null) return false
+        val addr = runCatching { device.address }.getOrNull()?.trim().orEmpty()
+        val name = runCatching { device.name }.getOrNull()?.trim().orEmpty()
+        return matchesTarget(addr, name)
+    }
+
+    fun matchesTarget(address: String?, name: String? = null): Boolean {
+        val selected = _state.value.selectedDevices
+        if (selected.isEmpty()) return true
+        val cleanAddr = address?.trim().orEmpty()
+        val cleanName = name?.trim().orEmpty()
+        if (cleanAddr.isNotBlank() && selected.any { it.address.equals(cleanAddr, ignoreCase = true) }) {
+            return true
+        }
+        if (cleanName.isNotBlank() && selected.any { it.name.equals(cleanName, ignoreCase = true) }) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Officially queries active BluetoothProfile.A2DP and BluetoothProfile.HEADSET proxies
+     * to check if any selected target car Bluetooth device is currently connected.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun queryActiveTargetBluetoothConnected(): Boolean {
+        if (!hasBluetoothConnectPermission()) return false
+        val adapter = runCatching {
+            val manager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            manager?.adapter
+        }.getOrNull() ?: return false
+
+        if (!adapter.isEnabled) return false
+
+        val a2dpMatched = checkProfileConnected(adapter, BluetoothProfile.A2DP)
+        if (a2dpMatched) return true
+
+        val hfpMatched = checkProfileConnected(adapter, BluetoothProfile.HEADSET)
+        if (hfpMatched) return true
+
+        // Fallback to ACL reflection check
+        return isAnyTargetBluetoothConnected()
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun checkProfileConnected(
+        adapter: BluetoothAdapter,
+        profileType: Int,
+    ): Boolean {
+        val resultDeferred = CompletableDeferred<Boolean>()
+        var capturedProxy: BluetoothProfile? = null
+
+        val listener = object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                capturedProxy = proxy
+                val matched = runCatching {
+                    proxy.connectedDevices.any { dev -> matchesTargetDevice(dev) }
+                }.getOrDefault(false)
+                if (!resultDeferred.isCompleted) {
+                    resultDeferred.complete(matched)
+                }
+            }
+
+            override fun onServiceDisconnected(profile: Int) {
+                if (!resultDeferred.isCompleted) {
+                    resultDeferred.complete(false)
+                }
+            }
+        }
+
+        val requested = withContext(Dispatchers.Main) {
+            runCatching { adapter.getProfileProxy(appContext, listener, profileType) }.getOrDefault(false)
+        }
+        if (!requested) return false
+
+        val matched = withTimeoutOrNull(1_500L) { resultDeferred.await() } ?: false
+        capturedProxy?.let { proxy ->
+            runCatching { adapter.closeProfileProxy(profileType, proxy) }
+        }
+        return matched
     }
 
     @SuppressLint("MissingPermission")

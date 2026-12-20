@@ -18,6 +18,8 @@ import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
+import com.autodrive.protocol.MediaLibraryItem
+import com.autodrive.protocol.MediaQueueItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +47,17 @@ data class HeadunitMediaUiState(
     val hasActiveTrack: Boolean
         get() = title.isNotBlank() || artist.isNotBlank()
 }
+
+data class MediaLibraryUiState(
+    val loading: Boolean = false,
+    val appName: String = "",
+    val supportsBrowsing: Boolean = false,
+    val currentParentId: String? = null,
+    val currentFolderTitle: String = "Libreria",
+    val parentStack: List<Pair<String?, String>> = emptyList(),
+    val libraryItems: List<MediaLibraryItem> = emptyList(),
+    val queueItems: List<MediaQueueItem> = emptyList(),
+)
 
 class HeadunitMediaRepository(
     context: Context,
@@ -74,6 +87,9 @@ class HeadunitMediaRepository(
         ),
     )
     val mediaState: StateFlow<HeadunitMediaUiState> = _mediaState.asStateFlow()
+
+    private val _libraryState = MutableStateFlow(MediaLibraryUiState())
+    val libraryState: StateFlow<MediaLibraryUiState> = _libraryState.asStateFlow()
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -108,6 +124,7 @@ class HeadunitMediaRepository(
                 when (message) {
                     is AutoMessage.MediaState -> applyIncomingMediaState(message)
                     is AutoMessage.VolumeState -> applyIncomingVolumeState(message)
+                    is AutoMessage.MediaLibraryResponse -> applyIncomingMediaLibrary(message)
                     else -> Unit
                 }
             }
@@ -245,6 +262,83 @@ class HeadunitMediaRepository(
             val bytes = Base64.decode(base64, Base64.DEFAULT)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         }.getOrNull()
+    }
+
+    private fun applyIncomingMediaLibrary(response: AutoMessage.MediaLibraryResponse) {
+        _libraryState.update { current ->
+            current.copy(
+                loading = false,
+                appName = response.appName,
+                supportsBrowsing = response.supportsBrowsing,
+                currentParentId = response.parentId,
+                libraryItems = response.items,
+                queueItems = response.queueItems,
+            )
+        }
+    }
+
+    fun openMediaLibraryRoot() {
+        _libraryState.update {
+            it.copy(
+                loading = true,
+                currentParentId = null,
+                currentFolderTitle = "Libreria",
+                parentStack = emptyList(),
+            )
+        }
+        scope.launch {
+            server.send(AutoMessage.RequestMediaLibrary(parentId = null))
+        }
+    }
+
+    fun browseLibraryFolder(mediaId: String, folderTitle: String) {
+        val prev = _libraryState.value
+        val updatedStack = prev.parentStack + (prev.currentParentId to prev.currentFolderTitle)
+        _libraryState.update {
+            it.copy(
+                loading = true,
+                currentParentId = mediaId,
+                currentFolderTitle = folderTitle.ifBlank { "Cartella" },
+                parentStack = updatedStack,
+            )
+        }
+        scope.launch {
+            server.send(AutoMessage.RequestMediaLibrary(parentId = mediaId))
+        }
+    }
+
+    fun navigateLibraryBack() {
+        val current = _libraryState.value
+        val stack = current.parentStack
+        if (stack.isEmpty()) {
+            openMediaLibraryRoot()
+            return
+        }
+        val (targetParentId, targetTitle) = stack.last()
+        _libraryState.update {
+            it.copy(
+                loading = true,
+                currentParentId = targetParentId,
+                currentFolderTitle = targetTitle,
+                parentStack = stack.dropLast(1),
+            )
+        }
+        scope.launch {
+            server.send(AutoMessage.RequestMediaLibrary(parentId = targetParentId))
+        }
+    }
+
+    fun playLibraryItem(mediaId: String) {
+        if (mediaId.isBlank()) return
+        scope.launch {
+            server.send(AutoMessage.PlayMediaItem(mediaId = mediaId, queueId = null))
+        }
+    }
+
+    fun playQueueItem(queueId: Long, mediaId: String = "") {
+        scope.launch {
+            server.send(AutoMessage.PlayMediaItem(mediaId = mediaId, queueId = queueId))
+        }
     }
 
     fun togglePlayPause() = sendCommand(MediaAction.PLAY_PAUSE)

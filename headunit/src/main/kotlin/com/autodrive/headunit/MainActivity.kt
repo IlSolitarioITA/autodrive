@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
                     serverStateFlow = runtime.server.connectionState,
                     btAudioStateFlow = runtime.btAudioManager.state,
                     mediaStateFlow = runtime.mediaRepository.mediaState,
+                    mediaLibraryStateFlow = runtime.mediaRepository.libraryState,
                     notificationStateFlow = runtime.notificationRepository.state,
                     proxyStateFlow = runtime.tabletProxyManager.state,
                     navStateFlow = runtime.mapsLauncher.state,
@@ -92,12 +93,16 @@ class MainActivity : ComponentActivity() {
                     voiceStateFlow = runtime.voiceAssistant.state,
                     mapThemeMode = settings.mapThemeMode,
                     volumeControlTarget = settings.volumeControlTarget,
+                    voiceMicSource = settings.voiceMicSource,
                     installedApps = installedApps,
                     onSelectMapThemeMode = { mode ->
                         lifecycleScope.launch { runtime.preferences.saveMapThemeMode(mode) }
                     },
                     onSelectVolumeControlTarget = { target ->
                         lifecycleScope.launch { runtime.preferences.saveVolumeControlTarget(target) }
+                    },
+                    onSelectVoiceMicSource = { source ->
+                        lifecycleScope.launch { runtime.preferences.saveVoiceMicSource(source) }
                     },
                     onStartWifiHost = { mode ->
                         com.autodrive.headunit.service.HeadunitCoreService.startWifiHost(applicationContext, mode)
@@ -177,6 +182,11 @@ class MainActivity : ComponentActivity() {
                     onVolumeDown = { runtime.mediaRepository.volumeDown() },
                     onSetVolume = { level -> runtime.mediaRepository.setVolume(level) },
                     onToggleFavorite = { runtime.mediaRepository.toggleFavorite() },
+                    onOpenMediaLibrary = { runtime.mediaRepository.openMediaLibraryRoot() },
+                    onBrowseLibraryFolder = { id, title -> runtime.mediaRepository.browseLibraryFolder(id, title) },
+                    onNavigateLibraryBack = { runtime.mediaRepository.navigateLibraryBack() },
+                    onPlayLibraryItem = { id -> runtime.mediaRepository.playLibraryItem(id) },
+                    onPlayQueueItem = { qId, mId -> runtime.mediaRepository.playQueueItem(qId, mId) },
                 )
             }
         }

@@ -88,6 +88,7 @@ dependencies {
     implementation(project(":shared-protocol"))
 
     implementation(libs.androidx.core.ktx)
+    implementation("androidx.media:media:1.7.0")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.datastore.preferences)

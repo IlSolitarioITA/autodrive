@@ -55,6 +55,31 @@ data class RouteStep(
     val maneuverLon: Double,
 )
 
+enum class TrafficSeverity {
+    MODERATE,
+    SEVERE,
+}
+
+data class TrafficSegment(
+    val coordinates: List<Pair<Double, Double>>,
+    val severity: TrafficSeverity,
+)
+
+enum class IncidentKind {
+    ROAD_CLOSED,
+    ROADWORKS,
+    ACCIDENT,
+    TRAFFIC_JAM,
+    OTHER,
+}
+
+data class TrafficIncident(
+    val kind: IncidentKind,
+    val description: String,
+    val lat: Double,
+    val lon: Double,
+)
+
 data class ActiveRoute(
     val destinationLabel: String,
     val destinationLat: Double,
@@ -67,6 +92,9 @@ data class ActiveRoute(
     val remainingDurationSeconds: Double,
     val currentStepIndex: Int = 0,
     val distanceToNextManeuverMeters: Double = 0.0,
+    val trafficSegments: List<TrafficSegment> = emptyList(),
+    val incidents: List<TrafficIncident> = emptyList(),
+    val nearbyIncident: Pair<TrafficIncident, Double>? = null,
 ) {
     val currentStep: RouteStep?
         get() = steps.getOrNull(currentStepIndex) ?: steps.lastOrNull()
@@ -249,24 +277,39 @@ class GoogleMapsLauncher(
         }
 
         searchJob = scope.launch {
-            val results = queryPhoton(cleanQuery)
-            if (results.isEmpty()) {
-                _state.update {
-                    it.copy(
-                        isSearching = false,
-                        searchResults = emptyList(),
-                        searchError = "Nessun risultato trovato per \"$cleanQuery\"",
-                        lastActionStatus = "Nessun risultato per $cleanQuery",
-                    )
+            when (val outcome = queryPhoton(cleanQuery)) {
+                is SearchOutcome.Error -> {
+                    _state.update {
+                        it.copy(
+                            isSearching = false,
+                            searchResults = emptyList(),
+                            searchError = outcome.message,
+                            lastActionStatus = outcome.message,
+                        )
+                    }
                 }
-            } else {
-                _state.update {
-                    it.copy(
-                        isSearching = false,
-                        searchResults = results,
-                        searchError = null,
-                        lastActionStatus = "${results.size} risultati trovati per $cleanQuery",
-                    )
+
+                is SearchOutcome.Success -> {
+                    val results = outcome.places
+                    if (results.isEmpty()) {
+                        _state.update {
+                            it.copy(
+                                isSearching = false,
+                                searchResults = emptyList(),
+                                searchError = "Nessun risultato trovato per \"$cleanQuery\"",
+                                lastActionStatus = "Nessun risultato per $cleanQuery",
+                            )
+                        }
+                    } else {
+                        _state.update {
+                            it.copy(
+                                isSearching = false,
+                                searchResults = results,
+                                searchError = null,
+                                lastActionStatus = "${results.size} risultati trovati per $cleanQuery",
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -396,6 +439,11 @@ class GoogleMapsLauncher(
             route.totalDurationSeconds
         }
 
+        val closestIncident = route.incidents
+            .map { inc -> inc to haversineMeters(lat, lon, inc.lat, inc.lon) }
+            .filter { (_, d) -> d <= INCIDENT_ALERT_DISTANCE_METERS }
+            .minByOrNull { (_, d) -> d }
+
         _state.update { current ->
             val currentRoute = current.activeRoute ?: return@update current
             current.copy(
@@ -404,6 +452,7 @@ class GoogleMapsLauncher(
                     distanceToNextManeuverMeters = distToNext,
                     remainingDistanceMeters = remainingDist,
                     remainingDurationSeconds = remainingDur,
+                    nearbyIncident = closestIncident,
                 ),
             )
         }
@@ -420,11 +469,16 @@ class GoogleMapsLauncher(
         return builder.build()
     }
 
-    private suspend fun queryPhoton(query: String): List<SearchResultPlace> = withContext(Dispatchers.IO) {
+    private sealed interface SearchOutcome {
+        data class Success(val places: List<SearchResultPlace>) : SearchOutcome
+        data class Error(val message: String) : SearchOutcome
+    }
+
+    private suspend fun queryPhoton(query: String): SearchOutcome = withContext(Dispatchers.IO) {
         val lat = _state.value.currentLat
         val lon = _state.value.currentLon
 
-        // 1. Primary path: ask :phone over WebSocket (executes directly on 4G/5G in <1s).
+        // 1. Primary path: ask :phone over WebSocket (executes directly on 4G/5G with Photon -> Nominatim fallback).
         if (server.connectionState.value.status == ServerStatus.CONNECTED) {
             val reqId = UUID.randomUUID().toString()
             val deferred = CompletableDeferred<AutoMessage.SearchResponse>()
@@ -439,10 +493,17 @@ class GoogleMapsLauncher(
                     ),
                 )
                 if (sent) {
-                    val response = withTimeoutOrNull(12_000L) { deferred.await() }
-                    if (response != null && response.rawJson.isNotBlank()) {
-                        return@withContext parsePhotonJson(response.rawJson, query)
+                    val response = withTimeoutOrNull(14_000L) { deferred.await() }
+                    if (response != null) {
+                        if (!response.error.isNullOrBlank()) {
+                            return@withContext SearchOutcome.Error(response.error!!)
+                        }
+                        if (response.rawJson.isNotBlank()) {
+                            return@withContext SearchOutcome.Success(parsePhotonJson(response.rawJson, query))
+                        }
+                        return@withContext SearchOutcome.Success(emptyList())
                     }
+                    return@withContext SearchOutcome.Error("Timeout ricerca dal telefono (14s)")
                 }
             } finally {
                 pendingSearches.remove(reqId)
@@ -453,16 +514,21 @@ class GoogleMapsLauncher(
         runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val bias = if (lat != null && lon != null) "&lat=$lat&lon=$lon" else ""
-            val url = "https://photon.komoot.io/api/?q=$encoded&limit=5&lang=it$bias"
+            val url = "https://photon.komoot.io/api/?q=$encoded&limit=6&lang=it$bias"
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "AutoDriveHeadunit/1.0")
+                .header("User-Agent", "AutoDriveApp/1.0")
+                .header("Accept-Language", "it")
                 .build()
             buildHttpClient().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList()
-                parsePhotonJson(resp.body?.string().orEmpty(), query)
+                if (!resp.isSuccessful) {
+                    return@runCatching SearchOutcome.Error("Errore ricerca HTTP ${resp.code}")
+                }
+                SearchOutcome.Success(parsePhotonJson(resp.body?.string().orEmpty(), query))
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse { err ->
+            SearchOutcome.Error("Errore rete ricerca: ${err.message ?: "connessione assente"}")
+        }
     }
 
     private fun parsePhotonJson(body: String, fallbackQuery: String): List<SearchResultPlace> {
@@ -533,7 +599,7 @@ class GoogleMapsLauncher(
                 if (sent) {
                     val response = withTimeoutOrNull(15_000L) { deferred.await() }
                     if (response != null && response.rawJson.isNotBlank()) {
-                        return@withContext parseOsrmJson(response.rawJson, destLat, destLon, destLabel)
+                        return@withContext parseRouteJson(response.rawJson, destLat, destLon, destLabel)
                     }
                 }
             } finally {
@@ -554,6 +620,216 @@ class GoogleMapsLauncher(
                 parseOsrmJson(resp.body?.string().orEmpty(), destLat, destLon, destLabel)
             }
         }.getOrNull()
+    }
+
+    private fun parseRouteJson(
+        body: String,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+    ): ActiveRoute? {
+        val isTomTom = runCatching {
+            JSONObject(body).optString("provider") == "tomtom"
+        }.getOrDefault(false)
+        return if (isTomTom) {
+            parseTomTomBundleJson(body, destLat, destLon, destLabel)
+        } else {
+            parseOsrmJson(body, destLat, destLon, destLabel)
+        }
+    }
+
+    private fun parseTomTomBundleJson(
+        body: String,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+    ): ActiveRoute? {
+        return runCatching {
+            val bundle = JSONObject(body)
+            val routing = bundle.optJSONObject("routing") ?: return@runCatching null
+            val routes = routing.optJSONArray("routes") ?: return@runCatching null
+            if (routes.length() == 0) return@runCatching null
+            val routeObj = routes.getJSONObject(0)
+
+            val summary = routeObj.optJSONObject("summary") ?: JSONObject()
+            val totalDistance = summary.optDouble("lengthInMeters", 0.0)
+            val totalDuration = summary.optDouble("travelTimeInSeconds", 0.0)
+
+            val geometry = mutableListOf<Pair<Double, Double>>()
+            val legs = routeObj.optJSONArray("legs")
+            if (legs != null && legs.length() > 0) {
+                val points = legs.getJSONObject(0).optJSONArray("points")
+                if (points != null) {
+                    for (i in 0 until points.length()) {
+                        val pt = points.optJSONObject(i) ?: continue
+                        val lat = pt.optDouble("latitude", Double.NaN)
+                        val lon = pt.optDouble("longitude", Double.NaN)
+                        if (!lat.isNaN() && !lon.isNaN()) {
+                            geometry.add(lat to lon)
+                        }
+                    }
+                }
+            }
+
+            // Parse traffic & roadworks sections into orange/red polyline segments.
+            val trafficSegments = mutableListOf<TrafficSegment>()
+            val sections = routeObj.optJSONArray("sections")
+            if (sections != null && geometry.isNotEmpty()) {
+                for (i in 0 until sections.length()) {
+                    val sec = sections.optJSONObject(i) ?: continue
+                    val secType = sec.optString("sectionType", "").uppercase()
+                    if (secType != "TRAFFIC" && secType != "ROADWORKS") continue
+
+                    val startIdx = sec.optInt("startPointIndex", -1).coerceIn(0, geometry.size - 1)
+                    val endIdx = sec.optInt("endPointIndex", -1).coerceIn(startIdx, geometry.size - 1)
+                    if (endIdx <= startIdx) continue
+
+                    val magnitude = sec.optInt("magnitudeOfDelay", 1)
+                    val simpleCat = sec.optString("simpleCategory", "").uppercase()
+                    val severity = if (magnitude >= 3 || simpleCat == "ROAD_CLOSED" || simpleCat == "ACCIDENT") {
+                        TrafficSeverity.SEVERE
+                    } else {
+                        TrafficSeverity.MODERATE
+                    }
+                    trafficSegments.add(
+                        TrafficSegment(
+                            coordinates = geometry.subList(startIdx, endIdx + 1).toList(),
+                            severity = severity,
+                        ),
+                    )
+                }
+            }
+
+            // Parse guidance instructions into RouteStep list.
+            val steps = mutableListOf<RouteStep>()
+            val guidance = routeObj.optJSONObject("guidance")
+            val instructions = guidance?.optJSONArray("instructions")
+            if (instructions != null) {
+                for (i in 0 until instructions.length()) {
+                    val inst = instructions.optJSONObject(i) ?: continue
+                    val pt = inst.optJSONObject("point")
+                    val mLat = pt?.optDouble("latitude", destLat) ?: destLat
+                    val mLon = pt?.optDouble("longitude", destLon) ?: destLon
+                    val message = inst.optString("message", "").trim()
+                    val street = inst.optString("street", "").trim()
+                    val maneuver = inst.optString("maneuver", "").uppercase()
+                    val distOffset = inst.optDouble("routeOffsetInMeters", 0.0)
+                    val nextOffset = if (i + 1 < instructions.length()) {
+                        instructions.optJSONObject(i + 1)?.optDouble("routeOffsetInMeters", totalDistance)
+                            ?: totalDistance
+                    } else {
+                        totalDistance
+                    }
+                    val stepDist = (nextOffset - distOffset).coerceAtLeast(0.0)
+                    val (mType, mMod) = mapTomTomManeuver(maneuver)
+
+                    steps.add(
+                        RouteStep(
+                            instruction = message.ifBlank { formatItalianInstruction(mType, mMod, street) },
+                            roadName = street.ifBlank { destLabel },
+                            maneuverType = mType,
+                            maneuverModifier = mMod,
+                            distanceMeters = stepDist,
+                            durationSeconds = if (totalDistance > 0.0) totalDuration * (stepDist / totalDistance) else 0.0,
+                            maneuverLat = mLat,
+                            maneuverLon = mLon,
+                        ),
+                    )
+                }
+            }
+
+            // Parse TomTom Traffic Incidents (road closures, roadworks, accidents, jams).
+            val incidents = parseTomTomIncidents(bundle.optJSONObject("incidents"))
+
+            val initialIndex = if (steps.size > 1 && steps[0].maneuverType == "depart") 1 else 0
+            val initialDist = steps.getOrNull(0)?.distanceMeters ?: totalDistance
+
+            ActiveRoute(
+                destinationLabel = destLabel,
+                destinationLat = destLat,
+                destinationLon = destLon,
+                geometry = geometry,
+                steps = steps,
+                totalDistanceMeters = totalDistance,
+                totalDurationSeconds = totalDuration,
+                remainingDistanceMeters = totalDistance,
+                remainingDurationSeconds = totalDuration,
+                currentStepIndex = initialIndex,
+                distanceToNextManeuverMeters = initialDist,
+                trafficSegments = trafficSegments,
+                incidents = incidents,
+            )
+        }.getOrNull()
+    }
+
+    private fun parseTomTomIncidents(incidentsRoot: JSONObject?): List<TrafficIncident> {
+        if (incidentsRoot == null) return emptyList()
+        val arr = incidentsRoot.optJSONArray("incidents") ?: return emptyList()
+        val out = mutableListOf<TrafficIncident>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val props = item.optJSONObject("properties") ?: JSONObject()
+            val geom = item.optJSONObject("geometry") ?: continue
+            val geomType = geom.optString("type", "")
+            val coords = geom.optJSONArray("coordinates") ?: continue
+
+            val (lat, lon) = when (geomType) {
+                "Point" -> {
+                    if (coords.length() < 2) continue
+                    coords.optDouble(1, Double.NaN) to coords.optDouble(0, Double.NaN)
+                }
+
+                "LineString" -> {
+                    val firstPt = coords.optJSONArray(0) ?: continue
+                    if (firstPt.length() < 2) continue
+                    firstPt.optDouble(1, Double.NaN) to firstPt.optDouble(0, Double.NaN)
+                }
+
+                else -> continue
+            }
+            if (lat.isNaN() || lon.isNaN()) continue
+
+            val iconCat = props.optInt("iconCategory", 0)
+            val kind = when (iconCat) {
+                8 -> IncidentKind.ROAD_CLOSED
+                9 -> IncidentKind.ROADWORKS
+                1 -> IncidentKind.ACCIDENT
+                6 -> IncidentKind.TRAFFIC_JAM
+                else -> IncidentKind.OTHER
+            }
+            val eventsArr = props.optJSONArray("events")
+            val eventDesc = eventsArr?.optJSONObject(0)?.optString("description", "").orEmpty().trim()
+            val fromStreet = props.optString("from", "").trim()
+            val defaultLabel = when (kind) {
+                IncidentKind.ROAD_CLOSED -> "Strada chiusa"
+                IncidentKind.ROADWORKS -> "Lavori in corso"
+                IncidentKind.ACCIDENT -> "Incidente"
+                IncidentKind.TRAFFIC_JAM -> "Traffico intenso"
+                IncidentKind.OTHER -> "Avviso stradale"
+            }
+            val description = listOf(eventDesc.ifBlank { defaultLabel }, fromStreet)
+                .filter { it.isNotBlank() }
+                .joinToString(" — ")
+
+            out.add(TrafficIncident(kind = kind, description = description, lat = lat, lon = lon))
+        }
+        return out
+    }
+
+    private fun mapTomTomManeuver(maneuver: String): Pair<String, String?> {
+        return when {
+            maneuver.contains("ARRIVE") -> "arrive" to null
+            maneuver.contains("DEPART") -> "depart" to null
+            maneuver.contains("ROUNDABOUT") -> "roundabout" to null
+            maneuver.contains("UTURN") -> "turn" to "uturn"
+            maneuver.contains("SHARP_LEFT") -> "turn" to "sharp left"
+            maneuver.contains("SLIGHT_LEFT") || maneuver.contains("KEEP_LEFT") -> "turn" to "slight left"
+            maneuver.contains("LEFT") -> "turn" to "left"
+            maneuver.contains("SHARP_RIGHT") -> "turn" to "sharp right"
+            maneuver.contains("SLIGHT_RIGHT") || maneuver.contains("KEEP_RIGHT") -> "turn" to "slight right"
+            maneuver.contains("RIGHT") -> "turn" to "right"
+            else -> "continue" to "straight"
+        }
     }
 
     private fun parseOsrmJson(
@@ -768,6 +1044,7 @@ class GoogleMapsLauncher(
         private const val OFF_ROUTE_THRESHOLD_METERS: Double = 50.0
         private const val STEP_ADVANCE_THRESHOLD_METERS: Double = 30.0
         private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
+        private const val INCIDENT_ALERT_DISTANCE_METERS: Double = 500.0
         private const val REROUTE_COOLDOWN_MS: Long = 8_000L
     }
 }

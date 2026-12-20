@@ -8,6 +8,10 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -69,9 +73,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.navigation.ActiveRoute
+import com.autodrive.headunit.navigation.IncidentKind
 import com.autodrive.headunit.navigation.NavigationUiState
 import com.autodrive.headunit.navigation.SearchResultPlace
 import com.autodrive.headunit.navigation.SolarCalculator
+import com.autodrive.headunit.navigation.TrafficIncident
+import com.autodrive.headunit.navigation.TrafficSeverity
 import com.autodrive.protocol.PlaceCategory
 import com.autodrive.protocol.SavedPlace
 import kotlinx.coroutines.delay
@@ -85,12 +92,21 @@ import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
+import org.maplibre.android.module.http.HttpRequestUtil
+import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import okhttp3.OkHttpClient
+import com.autodrive.protocol.NetworkConfig
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
@@ -99,6 +115,19 @@ private const val DRIVING_ZOOM = 16.8
 private const val DRIVING_TILT = 45.0
 private const val ROUTE_SOURCE_ID = "autodrive-route-source"
 private const val ROUTE_LAYER_ID = "autodrive-route-layer"
+private const val TRAFFIC_MOD_SOURCE_ID = "autodrive-traffic-mod-source"
+private const val TRAFFIC_MOD_LAYER_ID = "autodrive-traffic-mod-layer"
+private const val TRAFFIC_SEV_SOURCE_ID = "autodrive-traffic-sev-source"
+private const val TRAFFIC_SEV_LAYER_ID = "autodrive-traffic-sev-layer"
+private const val INCIDENTS_SOURCE_ID = "autodrive-incidents-source"
+private const val INCIDENTS_CIRCLE_LAYER_ID = "autodrive-incidents-circle-layer"
+private const val INCIDENTS_LABEL_LAYER_ID = "autodrive-incidents-label-layer"
+private const val CAR_PUCK_SOURCE_ID = "autodrive-car-puck-source"
+private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
+private const val GPS_MAX_ACCURACY_METERS = 25f
+private const val GPS_SMOOTH_ALPHA = 0.35
+private const val BEARING_SMOOTH_ALPHA = 0.30f
+private const val ROAD_SNAP_MAX_METERS = 25.0
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
   "version": 8,
@@ -152,18 +181,23 @@ fun CoolwalkMapPanel(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var searchQuery by remember { mutableStateOf("") }
     var dialogMode by remember { mutableStateOf<MapPlaceDialogMode?>(null) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
     var mapTilesLoaded by remember { mutableStateOf(false) }
     var styleLoadFailed by remember { mutableStateOf(false) }
+    var lastProxyAppliedHost by remember { mutableStateOf("") }
 
     var isTrackingGps by remember { mutableStateOf(true) }
     var orientationMode by remember { mutableStateOf(MapOrientationMode.HEADING_UP) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
     var lastGpsLat by remember { mutableStateOf(navState.currentLat) }
     var lastGpsLon by remember { mutableStateOf(navState.currentLon) }
+    var latestActiveRoute by remember { mutableStateOf(navState.activeRoute) }
+    latestActiveRoute = navState.activeRoute
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
@@ -193,6 +227,26 @@ fun CoolwalkMapPanel(
             .take(5)
     }
 
+    fun ensureMapLibreProxyClient(host: String) {
+        val cleaned = host.trim()
+        if (cleaned.isNotBlank() && cleaned != lastProxyAppliedHost) {
+            runCatching {
+                val client = OkHttpClient.Builder()
+                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(cleaned, NetworkConfig.PROXY_PORT)))
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .build()
+                HttpRequestUtil.setOkHttpClient(client)
+                lastProxyAppliedHost = cleaned
+            }
+        }
+    }
+
+    fun isMapSafe(): Boolean {
+        val mv = mapViewRef ?: return false
+        return !mv.isDestroyed
+    }
+
     fun animateToDrivingCamera(
         map: MapLibreMap?,
         lat: Double?,
@@ -201,37 +255,111 @@ fun CoolwalkMapPanel(
         bearingDeg: Float,
         durationMs: Int = 550,
     ) {
-        if (map == null || lat == null || lon == null) return
-        val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
-        val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
-        map.animateCamera(
-            CameraUpdateFactory.newCameraPosition(
-                CameraPosition.Builder()
-                    .target(LatLng(lat, lon))
-                    .zoom(DRIVING_ZOOM)
-                    .tilt(targetTilt)
-                    .bearing(targetBearing)
-                    .build(),
-            ),
-            durationMs,
-        )
-    }
-
-    fun applyMapStyle(map: MapLibreMap, nightMode: Boolean, activeRoute: ActiveRoute?) {
-        styleLoadFailed = false
-        val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
-        map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
-            mapTilesLoaded = true
-            styleLoadFailed = false
-            if (nightMode) {
-                enhanceNightRoadContrast(style)
+        if (map == null || lat == null || lon == null || !isMapSafe()) return
+        mainHandler.post {
+            if (!isMapSafe()) return@post
+            runCatching {
+                val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+                val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+                map.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder()
+                            .target(LatLng(lat, lon))
+                            .zoom(DRIVING_ZOOM)
+                            .tilt(targetTilt)
+                            .bearing(targetBearing)
+                            .build(),
+                    ),
+                    durationMs,
+                )
             }
-            enableGpsTrackingIfPermitted(context, map, style)
-            renderRouteOnStyle(style, activeRoute)
         }
     }
 
-    // Track real GPS updates for turn-by-turn progress, Heading-Up camera, rerouting (>50m), and NOAA solar calculation.
+    fun applyMapStyle(map: MapLibreMap, nightMode: Boolean, activeRoute: ActiveRoute?) {
+        if (!isMapSafe()) return
+        mainHandler.post {
+            if (!isMapSafe()) return@post
+            runCatching {
+                // Always apply the phone HTTP proxy BEFORE calling setStyle().
+                ensureMapLibreProxyClient(proxyHost)
+                styleLoadFailed = false
+                val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
+                map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
+                    if (!isMapSafe() || !style.isFullyLoaded) return@setStyle
+                    mapTilesLoaded = true
+                    styleLoadFailed = false
+                    if (nightMode) {
+                        enhanceNightRoadContrast(style)
+                    }
+                    enableGpsTrackingIfPermitted(context, map, style)
+                    renderRouteOnStyle(style, activeRoute)
+                    renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, activeRoute != null)
+                }
+            }
+        }
+    }
+
+    fun processGpsFix(location: Location, durationMs: Int = 550) {
+        // Discard inaccurate fixes (> 25m).
+        if (location.hasAccuracy() && location.accuracy > GPS_MAX_ACCURACY_METERS) {
+            return
+        }
+
+        // Light exponential smoothing on lat/lon.
+        val prevLat = lastGpsLat
+        val prevLon = lastGpsLon
+        val smoothLat = if (prevLat != null) {
+            prevLat + GPS_SMOOTH_ALPHA * (location.latitude - prevLat)
+        } else {
+            location.latitude
+        }
+        val smoothLon = if (prevLon != null) {
+            prevLon + GPS_SMOOTH_ALPHA * (location.longitude - prevLon)
+        } else {
+            location.longitude
+        }
+
+        // Circular exponential smoothing on bearing when moving (> 1.5 m/s).
+        if (location.hasBearing() && location.speed > 1.5f) {
+            currentBearing = smoothBearing(currentBearing, location.bearing, BEARING_SMOOTH_ALPHA)
+        }
+
+        // Snap-to-route (< 25m) when a navigation route is active.
+        val activeRoute = latestActiveRoute
+        val (displayLat, displayLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
+            snapToRouteIfClose(smoothLat, smoothLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+        } else {
+            smoothLat to smoothLon
+        }
+
+        lastGpsLat = displayLat
+        lastGpsLon = displayLon
+        onUpdateGpsLocation(displayLat, displayLon)
+
+        val map = mapRef
+        if (map != null && isMapSafe()) {
+            mainHandler.post {
+                if (!isMapSafe()) return@post
+                val style = map.style
+                if (style != null && style.isFullyLoaded) {
+                    renderSnappedCarPuck(style, displayLat, displayLon, activeRoute != null)
+                }
+            }
+            if (isTrackingGps) {
+                animateToDrivingCamera(
+                    map = map,
+                    lat = displayLat,
+                    lon = displayLon,
+                    mode = orientationMode,
+                    bearingDeg = currentBearing,
+                    durationMs = durationMs,
+                )
+            }
+        }
+    }
+
+    // Track real GPS updates for turn-by-turn progress, Heading-Up camera, road snapping, rerouting (>50m), and NOAA solar.
     DisposableEffect(context) {
         val fineGranted = ContextCompat.checkSelfPermission(
             context,
@@ -245,21 +373,7 @@ fun CoolwalkMapPanel(
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                lastGpsLat = location.latitude
-                lastGpsLon = location.longitude
-                if (location.hasBearing() && location.speed > 1.5f) {
-                    currentBearing = location.bearing
-                }
-                onUpdateGpsLocation(location.latitude, location.longitude)
-                if (isTrackingGps) {
-                    animateToDrivingCamera(
-                        map = mapRef,
-                        lat = location.latitude,
-                        lon = location.longitude,
-                        mode = orientationMode,
-                        bearingDeg = currentBearing,
-                    )
-                }
+                processGpsFix(location)
             }
 
             @Deprecated("Deprecated in Java")
@@ -271,22 +385,7 @@ fun CoolwalkMapPanel(
                 val lastKnown = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                     ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
                 if (lastKnown != null) {
-                    lastGpsLat = lastKnown.latitude
-                    lastGpsLon = lastKnown.longitude
-                    if (lastKnown.hasBearing() && lastKnown.speed > 1.5f) {
-                        currentBearing = lastKnown.bearing
-                    }
-                    onUpdateGpsLocation(lastKnown.latitude, lastKnown.longitude)
-                    if (isTrackingGps) {
-                        animateToDrivingCamera(
-                            map = mapRef,
-                            lat = lastKnown.latitude,
-                            lon = lastKnown.longitude,
-                            mode = orientationMode,
-                            bearingDeg = currentBearing,
-                            durationMs = 650,
-                        )
-                    }
+                    processGpsFix(lastKnown, durationMs = 650)
                 }
                 if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                     locationManager.requestLocationUpdates(
@@ -314,14 +413,16 @@ fun CoolwalkMapPanel(
     val mapView = remember(context) {
         MapLibre.getInstance(context.applicationContext)
         MapView(context).apply {
+            mapViewRef = this
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
             onCreate(null)
             addOnDidFinishLoadingMapListener {
-                if (!styleLoadFailed) {
+                if (!isDestroyed && !styleLoadFailed) {
                     mapTilesLoaded = true
                 }
             }
             getMapAsync { map ->
+                if (isDestroyed) return@getMapAsync
                 mapRef = map
                 map.uiSettings.apply {
                     isAttributionEnabled = false
@@ -350,69 +451,79 @@ fun CoolwalkMapPanel(
 
                 applyMapStyle(map, effectiveNightMode, navState.activeRoute)
 
-                addOnDidFailLoadingMapListener {
+                addOnDidFailLoadingMapListener { errorMessage ->
+                    if (isDestroyed) return@addOnDidFailLoadingMapListener
+                    Log.w("CoolwalkMapPanel", "MapLibre onDidFailLoadingMap: $errorMessage")
                     mapTilesLoaded = false
                     styleLoadFailed = true
-                    map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
-                        enableGpsTrackingIfPermitted(context, map, style)
-                        renderRouteOnStyle(style, navState.activeRoute)
+                    mainHandler.post {
+                        if (isDestroyed) return@post
+                        runCatching {
+                            Toast.makeText(
+                                context.applicationContext,
+                                "Mappa offline/errore stile: ${errorMessage.take(60)}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        runCatching {
+                            map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
+                                if (!isDestroyed && style.isFullyLoaded) {
+                                    enableGpsTrackingIfPermitted(context, map, style)
+                                    renderRouteOnStyle(style, latestActiveRoute)
+                                    renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, latestActiveRoute != null)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // Apply real style reload ONLY when Day/Night state actually changes (manual or astronomical Auto).
+    // Apply real style reload ONLY when Day/Night state actually changes (manual Sun/Moon tap or astronomical Auto).
     var lastAppliedNightMode by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(mapRef, effectiveNightMode) {
         val map = mapRef ?: return@LaunchedEffect
         if (lastAppliedNightMode != null && lastAppliedNightMode != effectiveNightMode) {
-            applyMapStyle(map, effectiveNightMode, navState.activeRoute)
+            applyMapStyle(map, effectiveNightMode, latestActiveRoute)
         }
         lastAppliedNightMode = effectiveNightMode
     }
 
-    // When phone connects and configures proxy, reload style ONLY if a previous style load failed.
+    // When phone connects and configures proxy, apply OkHttpClient and reload style ONLY if previous style load failed.
     LaunchedEffect(mapRef, proxyHost, proxyActive) {
+        if (proxyHost.isNotBlank()) {
+            ensureMapLibreProxyClient(proxyHost)
+        }
         val map = mapRef
         if (map != null && proxyHost.isNotBlank() && styleLoadFailed) {
-            applyMapStyle(map, effectiveNightMode, navState.activeRoute)
-        }
-    }
-
-    // Auto-center immediately once mapRef becomes ready and we have a valid GPS fix.
-    LaunchedEffect(mapRef, lastGpsLat, lastGpsLon) {
-        val map = mapRef ?: return@LaunchedEffect
-        if (isTrackingGps && lastGpsLat != null && lastGpsLon != null) {
-            animateToDrivingCamera(
-                map = map,
-                lat = lastGpsLat,
-                lon = lastGpsLon,
-                mode = orientationMode,
-                bearingDeg = currentBearing,
-            )
+            applyMapStyle(map, effectiveNightMode, latestActiveRoute)
         }
     }
 
     // Draw/update the route polyline and center camera with navigation zoom whenever activeRoute changes.
     LaunchedEffect(mapRef, navState.activeRoute?.geometry) {
         val map = mapRef ?: return@LaunchedEffect
+        if (!isMapSafe()) return@LaunchedEffect
         val route = navState.activeRoute
-        map.getStyle { style ->
-            renderRouteOnStyle(style, route)
+        mainHandler.post {
+            if (!isMapSafe()) return@post
+            val style = map.style
+            if (style != null && style.isFullyLoaded) {
+                renderRouteOnStyle(style, route)
+                renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, route != null)
+            }
         }
         if (route != null) {
-            val targetLat = navState.currentLat ?: route.geometry.firstOrNull()?.first ?: route.destinationLat
-            val targetLon = navState.currentLon ?: route.geometry.firstOrNull()?.second ?: route.destinationLon
-            map.animateCamera(
-                CameraUpdateFactory.newCameraPosition(
-                    CameraPosition.Builder()
-                        .target(LatLng(targetLat, targetLon))
-                        .zoom(16.5)
-                        .tilt(45.0)
-                        .build(),
-                ),
-                750,
+            val targetLat = lastGpsLat ?: route.geometry.firstOrNull()?.first ?: route.destinationLat
+            val targetLon = lastGpsLon ?: route.geometry.firstOrNull()?.second ?: route.destinationLon
+            animateToDrivingCamera(
+                map = map,
+                lat = targetLat,
+                lon = targetLon,
+                mode = orientationMode,
+                bearingDeg = currentBearing,
+                durationMs = 750,
             )
         }
     }
@@ -490,6 +601,12 @@ fun CoolwalkMapPanel(
                         onExpandToggle = onExpandToggle,
                         onStopNavigation = onStopNavigation,
                     )
+                    activeRoute.nearbyIncident?.let { (incident, distMeters) ->
+                        IncidentProximityBanner(
+                            incident = incident,
+                            distanceMeters = distMeters,
+                        )
+                    }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1093,8 +1210,143 @@ private fun CompassNeedleGraphic(modifier: Modifier = Modifier) {
     }
 }
 
-private fun renderRouteOnStyle(style: Style, route: ActiveRoute?) {
+private fun smoothBearing(previousDeg: Float, targetDeg: Float, alpha: Float): Float {
+    var diff = (targetDeg - previousDeg + 540f) % 360f - 180f
+    if (diff < -180f) diff += 360f
+    val smoothed = (previousDeg + alpha * diff) % 360f
+    return if (smoothed < 0f) smoothed + 360f else smoothed
+}
+
+private fun snapToRouteIfClose(
+    lat: Double,
+    lon: Double,
+    polyline: List<Pair<Double, Double>>,
+    maxSnapMeters: Double,
+): Pair<Double, Double> {
+    if (polyline.size < 2) return lat to lon
+    val latScale = 111_320.0
+    val lonScale = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+
+    var bestDist = Double.MAX_VALUE
+    var bestLat = lat
+    var bestLon = lon
+
+    for (i in 0 until polyline.size - 1) {
+        val (aLat, aLon) = polyline[i]
+        val (bLat, bLon) = polyline[i + 1]
+        val ax = (aLon - lon) * lonScale
+        val ay = (aLat - lat) * latScale
+        val bx = (bLon - lon) * lonScale
+        val by = (bLat - lat) * latScale
+
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        val t = if (lenSq > 0.0) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+        val px = ax + t * dx
+        val py = ay + t * dy
+        val dist = hypot(px, py)
+        if (dist < bestDist) {
+            bestDist = dist
+            bestLat = aLat + t * (bLat - aLat)
+            bestLon = aLon + t * (bLon - aLon)
+        }
+    }
+
+    return if (bestDist <= maxSnapMeters) bestLat to bestLon else lat to lon
+}
+
+private fun renderSnappedCarPuck(
+    style: Style,
+    lat: Double?,
+    lon: Double?,
+    showSnappedPuck: Boolean,
+) {
+    if (!style.isFullyLoaded) return
     runCatching {
+        if (!showSnappedPuck || lat == null || lon == null) {
+            style.removeLayer(CAR_PUCK_LAYER_ID)
+            style.removeSource(CAR_PUCK_SOURCE_ID)
+            return
+        }
+        val pointJson = """
+            {
+              "type": "Feature",
+              "geometry": {
+                "type": "Point",
+                "coordinates": [$lon, $lat]
+              }
+            }
+        """.trimIndent()
+        val existingSource = style.getSourceAs<GeoJsonSource>(CAR_PUCK_SOURCE_ID)
+        if (existingSource != null) {
+            existingSource.setGeoJson(pointJson)
+        } else {
+            style.addSource(GeoJsonSource(CAR_PUCK_SOURCE_ID, pointJson))
+            val puckLayer = CircleLayer(CAR_PUCK_LAYER_ID, CAR_PUCK_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor("#29B6F6"),
+                PropertyFactory.circleRadius(8.5f),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
+                PropertyFactory.circleStrokeWidth(2.8f),
+            )
+            style.addLayer(puckLayer)
+        }
+    }
+}
+
+@Composable
+private fun IncidentProximityBanner(
+    incident: TrafficIncident,
+    distanceMeters: Double,
+) {
+    val isCritical = incident.kind == IncidentKind.ROAD_CLOSED || incident.kind == IncidentKind.ACCIDENT
+    val glyph = when (incident.kind) {
+        IncidentKind.ROAD_CLOSED -> "⛔"
+        IncidentKind.ROADWORKS -> "🚧"
+        IncidentKind.ACCIDENT -> "⚠️"
+        IncidentKind.TRAFFIC_JAM -> "🚗"
+        IncidentKind.OTHER -> "⚠️"
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isCritical) Color(0xEB5C1616) else Color(0xEB5A350E),
+        border = BorderStroke(
+            1.dp,
+            if (isCritical) Color(0xFFF44336) else Color(0xFFFF9800),
+        ),
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(text = glyph, fontSize = 18.sp)
+            Text(
+                text = "Tra ${formatDistanceMeters(distanceMeters)}: ${incident.description}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun renderRouteOnStyle(style: Style, route: ActiveRoute?) {
+    if (!style.isFullyLoaded) return
+    runCatching {
+        style.removeLayer(INCIDENTS_LABEL_LAYER_ID)
+        style.removeLayer(INCIDENTS_CIRCLE_LAYER_ID)
+        style.removeSource(INCIDENTS_SOURCE_ID)
+        style.removeLayer(TRAFFIC_SEV_LAYER_ID)
+        style.removeSource(TRAFFIC_SEV_SOURCE_ID)
+        style.removeLayer(TRAFFIC_MOD_LAYER_ID)
+        style.removeSource(TRAFFIC_MOD_SOURCE_ID)
         style.removeLayer(ROUTE_LAYER_ID)
         style.removeSource(ROUTE_SOURCE_ID)
 
@@ -1120,6 +1372,81 @@ private fun renderRouteOnStyle(style: Style, route: ActiveRoute?) {
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
         )
         style.addLayer(lineLayer)
+
+        // Overlay moderate traffic segments in orange (#FF9800).
+        val moderateSegs = route.trafficSegments.filter { it.severity == TrafficSeverity.MODERATE }
+        if (moderateSegs.isNotEmpty()) {
+            val features = moderateSegs.joinToString(",") { seg ->
+                val pts = seg.coordinates.joinToString(",") { (lat, lon) -> "[$lon,$lat]" }
+                """{"type":"Feature","geometry":{"type":"LineString","coordinates":[$pts]}}"""
+            }
+            style.addSource(
+                GeoJsonSource(TRAFFIC_MOD_SOURCE_ID, """{"type":"FeatureCollection","features":[$features]}"""),
+            )
+            style.addLayer(
+                LineLayer(TRAFFIC_MOD_LAYER_ID, TRAFFIC_MOD_SOURCE_ID).withProperties(
+                    PropertyFactory.lineColor("#FF9800"),
+                    PropertyFactory.lineWidth(7.0f),
+                    PropertyFactory.lineOpacity(0.95f),
+                    PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                ),
+            )
+        }
+
+        // Overlay severe congestion / roadworks / closures in red (#F44336).
+        val severeSegs = route.trafficSegments.filter { it.severity == TrafficSeverity.SEVERE }
+        if (severeSegs.isNotEmpty()) {
+            val features = severeSegs.joinToString(",") { seg ->
+                val pts = seg.coordinates.joinToString(",") { (lat, lon) -> "[$lon,$lat]" }
+                """{"type":"Feature","geometry":{"type":"LineString","coordinates":[$pts]}}"""
+            }
+            style.addSource(
+                GeoJsonSource(TRAFFIC_SEV_SOURCE_ID, """{"type":"FeatureCollection","features":[$features]}"""),
+            )
+            style.addLayer(
+                LineLayer(TRAFFIC_SEV_LAYER_ID, TRAFFIC_SEV_SOURCE_ID).withProperties(
+                    PropertyFactory.lineColor("#F44336"),
+                    PropertyFactory.lineWidth(7.5f),
+                    PropertyFactory.lineOpacity(0.98f),
+                    PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                ),
+            )
+        }
+
+        // Overlay traffic incidents (road closed, roadworks, accidents) as warning markers.
+        if (route.incidents.isNotEmpty()) {
+            val incFeatures = route.incidents.joinToString(",") { inc ->
+                val glyph = when (inc.kind) {
+                    IncidentKind.ROAD_CLOSED -> "!"
+                    IncidentKind.ROADWORKS -> "W"
+                    IncidentKind.ACCIDENT -> "X"
+                    IncidentKind.TRAFFIC_JAM -> "T"
+                    IncidentKind.OTHER -> "!"
+                }
+                """{"type":"Feature","geometry":{"type":"Point","coordinates":[${inc.lon},${inc.lat}]},"properties":{"glyph":"$glyph"}}"""
+            }
+            style.addSource(
+                GeoJsonSource(INCIDENTS_SOURCE_ID, """{"type":"FeatureCollection","features":[$incFeatures]}"""),
+            )
+            style.addLayer(
+                CircleLayer(INCIDENTS_CIRCLE_LAYER_ID, INCIDENTS_SOURCE_ID).withProperties(
+                    PropertyFactory.circleColor("#F44336"),
+                    PropertyFactory.circleRadius(10.0f),
+                    PropertyFactory.circleStrokeColor("#FFFFFF"),
+                    PropertyFactory.circleStrokeWidth(2.0f),
+                ),
+            )
+            style.addLayer(
+                SymbolLayer(INCIDENTS_LABEL_LAYER_ID, INCIDENTS_SOURCE_ID).withProperties(
+                    PropertyFactory.textField("{glyph}"),
+                    PropertyFactory.textColor("#FFFFFF"),
+                    PropertyFactory.textSize(11.0f),
+                    PropertyFactory.textAllowOverlap(true),
+                ),
+            )
+        }
     }
 }
 

@@ -10,10 +10,14 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.autodrive.headunit.data.HeadunitPreferences
+import com.autodrive.headunit.data.VoiceMicSource
 import com.autodrive.headunit.media.HeadunitMediaRepository
 import com.autodrive.headunit.navigation.FavoritesRepository
 import com.autodrive.headunit.navigation.GoogleMapsLauncher
@@ -97,6 +101,8 @@ class LocalVoiceAssistant(
     private var ttsReady: Boolean = false
     @Volatile
     private var usePhoneMicFallback: Boolean = false
+    @Volatile
+    private var preferredMicSource: VoiceMicSource = VoiceMicSource.SMARTPHONE
     private var textToSpeech: TextToSpeech? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
@@ -230,8 +236,17 @@ class LocalVoiceAssistant(
     private fun observeWakeWordPreference() {
         scope.launch {
             preferences.settings.collect { settings ->
+                val micChanged = preferredMicSource != settings.voiceMicSource
+                preferredMicSource = settings.voiceMicSource
+                if (settings.voiceMicSource == VoiceMicSource.TABLET) {
+                    usePhoneMicFallback = false
+                }
                 _state.update { it.copy(wakeWordEnabled = settings.wakeWordEnabled) }
                 if (settings.wakeWordEnabled) {
+                    if (micChanged && wakeWordJob?.isActive == true) {
+                        wakeWordJob?.cancel()
+                        wakeWordJob = null
+                    }
                     startWakeWordLoopIfReady()
                 } else {
                     wakeWordJob?.cancel()
@@ -242,6 +257,12 @@ class LocalVoiceAssistant(
                 }
             }
         }
+    }
+
+    private fun shouldUsePhoneMic(): Boolean {
+        val phoneConnected = server.connectionState.value.status == ServerStatus.CONNECTED
+        if (!phoneConnected) return false
+        return preferredMicSource == VoiceMicSource.SMARTPHONE || usePhoneMicFallback
     }
 
     private fun startWakeWordLoopIfReady() {
@@ -257,7 +278,7 @@ class LocalVoiceAssistant(
     @SuppressLint("MissingPermission")
     private suspend fun runWakeWordLoop(model: Model) {
         while (scope.isActive && _state.value.wakeWordEnabled) {
-            if (usePhoneMicFallback && server.connectionState.value.status == ServerStatus.CONNECTED) {
+            if (shouldUsePhoneMic()) {
                 val triggered = runPhoneMicWakeWordLoop(model)
                 if (triggered != null) {
                     handleWakeWordTrigger(triggered)
@@ -283,7 +304,9 @@ class LocalVoiceAssistant(
                 continue
             }
 
-            val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+            val fx = attachAudioEffects(recorder.audioSessionId)
+            // Restricted JSON grammar for reliable wake-word detection even with car music playing.
+            val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON)
             val buffer = ShortArray(2048)
 
             _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
@@ -295,6 +318,10 @@ class LocalVoiceAssistant(
             try {
                 recorder.startRecording()
                 while (scope.isActive && _state.value.wakeWordEnabled) {
+                    if (shouldUsePhoneMic()) {
+                        switchedToPhoneMic = true
+                        break
+                    }
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read <= 0) {
                         delay(50L)
@@ -317,8 +344,8 @@ class LocalVoiceAssistant(
                         zeroAmpStartMs = 0L
                     }
 
-                    // Software 2.5x pre-amplification with anti-clipping limiter.
-                    applyPreampWithLimiter(buffer, read, PCM_PREAMP_GAIN)
+                    // Soft dynamic normalization (paired with hardware AGC/AEC/NS).
+                    normalizeSoftly(buffer, read)
 
                     val isFinal = recognizer.acceptWaveForm(buffer, read)
                     val text = if (isFinal) {
@@ -328,14 +355,14 @@ class LocalVoiceAssistant(
                     }
 
                     if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
-                        val remainder = VoiceCommandParser.stripWakeWord(text)
-                        triggeredInlineCommand = if (isFinal && remainder.isNotBlank()) remainder else ""
+                        triggeredInlineCommand = ""
                         break
                     }
                 }
             } catch (_: Throwable) {
                 // AudioRecord interrupted (e.g. audio focus change) — outer loop will restart cleanly.
             } finally {
+                fx.releaseAll()
                 runCatching {
                     recorder.stop()
                     recorder.release()
@@ -355,7 +382,8 @@ class LocalVoiceAssistant(
     }
 
     private suspend fun runPhoneMicWakeWordLoop(model: Model): String? {
-        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
+        // Restricted JSON grammar for wake-word detection on smartphone mic stream.
+        val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat(), WAKE_WORD_GRAMMAR_JSON)
         _state.update { it.copy(status = VoiceStatus.WAKE_WORD_STANDBY, errorMessage = null) }
         server.send(AutoMessage.VoiceMicControl(active = true))
         var triggered: String? = null
@@ -363,14 +391,12 @@ class LocalVoiceAssistant(
             server.incomingMessages
                 .filterIsInstance<AutoMessage.VoiceAudioChunk>()
                 .collect { chunk ->
-                    if (!scope.isActive || !_state.value.wakeWordEnabled ||
-                        server.connectionState.value.status != ServerStatus.CONNECTED
-                    ) {
+                    if (!scope.isActive || !_state.value.wakeWordEnabled || !shouldUsePhoneMic()) {
                         throw kotlinx.coroutines.CancellationException("Stop phone mic wake-word")
                     }
                     val samples = decodePcm16Base64(chunk.pcmBase64)
                     if (samples.isEmpty()) return@collect
-                    applyPreampWithLimiter(samples, samples.size, PHONE_MIC_GAIN)
+                    normalizeSoftly(samples, samples.size)
                     val isFinal = recognizer.acceptWaveForm(samples, samples.size)
                     val text = if (isFinal) {
                         extractVoskField(recognizer.result, "text")
@@ -378,8 +404,7 @@ class LocalVoiceAssistant(
                         extractVoskField(recognizer.partialResult, "partial")
                     }
                     if (text.isNotBlank() && VoiceCommandParser.containsWakeWord(text)) {
-                        val remainder = VoiceCommandParser.stripWakeWord(text)
-                        triggered = if (isFinal && remainder.isNotBlank()) remainder else ""
+                        triggered = ""
                         throw kotlinx.coroutines.CancellationException("Wake word matched")
                     }
                 }
@@ -393,13 +418,7 @@ class LocalVoiceAssistant(
     }
 
     private fun handleWakeWordTrigger(trigger: String) {
-        if (trigger.isNotBlank()) {
-            val intent = VoiceCommandParser.parse(trigger)
-            if (intent !is VoiceIntent.Unknown) {
-                executeIntent(trigger, intent, pausedMusicBefore = false)
-                return
-            }
-        }
+        // Always transition to full unrestricted Recognizer for the command (which pauses/ducks music cleanly).
         startCommandListening()
     }
 
@@ -411,7 +430,7 @@ class LocalVoiceAssistant(
             mediaRepository.togglePlayPause()
         }
 
-        if (usePhoneMicFallback && server.connectionState.value.status == ServerStatus.CONNECTED) {
+        if (shouldUsePhoneMic()) {
             runPhoneMicCommandCapture(model, wasPlayingMusic)
             return
         }
@@ -440,6 +459,7 @@ class LocalVoiceAssistant(
             return
         }
 
+        val fx = attachAudioEffects(recorder.audioSessionId)
         val recognizer = Recognizer(model, SAMPLE_RATE_HZ.toFloat())
         val buffer = ShortArray(2048)
 
@@ -480,8 +500,8 @@ class LocalVoiceAssistant(
                     zeroAmpStartMs = 0L
                 }
 
-                // Software 2.5x pre-amplification with anti-clipping limiter.
-                applyPreampWithLimiter(buffer, read, PCM_PREAMP_GAIN)
+                // Soft dynamic normalization (paired with hardware AGC/AEC/NS).
+                normalizeSoftly(buffer, read)
 
                 val amp = computeNormalizedRms(buffer, read)
                 if (amp > SPEECH_ACTIVITY_THRESHOLD) {
@@ -519,6 +539,7 @@ class LocalVoiceAssistant(
         } catch (_: Throwable) {
             // Cancelled or microphone error.
         } finally {
+            fx.releaseAll()
             runCatching {
                 recorder.stop()
                 recorder.release()
@@ -561,7 +582,7 @@ class LocalVoiceAssistant(
                     .collect { chunk ->
                         val samples = decodePcm16Base64(chunk.pcmBase64)
                         if (samples.isEmpty()) return@collect
-                        applyPreampWithLimiter(samples, samples.size, PHONE_MIC_GAIN)
+                        normalizeSoftly(samples, samples.size)
                         val amp = computeNormalizedRms(samples, samples.size)
                         val now = System.currentTimeMillis()
                         if (amp > SPEECH_ACTIVITY_THRESHOLD) {
@@ -607,9 +628,35 @@ class LocalVoiceAssistant(
         executeIntent(finalTranscript, intent, pausedMusicBefore = wasPlayingMusic)
     }
 
+    private data class AudioEffectBundle(
+        val aec: AcousticEchoCanceler?,
+        val ns: NoiseSuppressor?,
+        val agc: AutomaticGainControl?,
+    ) {
+        fun releaseAll() {
+            runCatching { aec?.release() }
+            runCatching { ns?.release() }
+            runCatching { agc?.release() }
+        }
+    }
+
+    private fun attachAudioEffects(audioSessionId: Int): AudioEffectBundle {
+        val aec = if (AcousticEchoCanceler.isAvailable()) {
+            runCatching { AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val ns = if (NoiseSuppressor.isAvailable()) {
+            runCatching { NoiseSuppressor.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val agc = if (AutomaticGainControl.isAvailable()) {
+            runCatching { AutomaticGainControl.create(audioSessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        return AudioEffectBundle(aec, ns, agc)
+    }
+
     @SuppressLint("MissingPermission")
     private fun createAudioRecordWithFallback(bufferBytes: Int): AudioRecord? {
         val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
         )
@@ -638,16 +685,29 @@ class LocalVoiceAssistant(
         return true
     }
 
-    private fun applyPreampWithLimiter(samples: ShortArray, count: Int, gain: Float) {
-        val softKnee = 27_852.0 // ~85% of Short.MAX_VALUE
+    /**
+     * Gentle RMS-based soft normalization with tanh limiter (replaces harsh fixed 2.5x gain
+     * so audio stays clean when paired with hardware AGC/AEC/NS).
+     */
+    private fun normalizeSoftly(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        var maxAbs = 0
+        for (i in 0 until count) {
+            val a = abs(samples[i].toInt())
+            if (a > maxAbs) maxAbs = a
+        }
+        if (maxAbs < 120) return
+        val targetPeak = 18_000.0
+        val gain = (targetPeak / maxAbs.toDouble()).coerceIn(0.85, 2.2)
+        val softKnee = 27_852.0
         val headroom = 32_767.0 - softKnee
         for (i in 0 until count) {
-            val boosted = samples[i].toDouble() * gain
-            val absVal = abs(boosted)
+            val scaled = samples[i].toDouble() * gain
+            val absVal = abs(scaled)
             val limited = if (absVal <= softKnee) {
-                boosted
+                scaled
             } else {
-                val sign = if (boosted >= 0.0) 1.0 else -1.0
+                val sign = if (scaled >= 0.0) 1.0 else -1.0
                 sign * (softKnee + headroom * tanh((absVal - softKnee) / headroom))
             }
             samples[i] = limited.toInt().coerceIn(-32_768, 32_767).toShort()
@@ -911,13 +971,13 @@ class LocalVoiceAssistant(
 
     companion object {
         const val MODEL_DIR_NAME: String = "vosk-model-small-it-0.22"
+        private const val WAKE_WORD_GRAMMAR_JSON: String =
+            """["ehi jarvis", "hey jarvis", "jarvis", "ei jarvis", "ehi giarvis", "[unk]"]"""
         private const val SAMPLE_RATE_HZ: Int = 16_000
         private const val MIN_LISTEN_MS: Long = 1_500L
         private const val SILENCE_TIMEOUT_MS: Long = 1_600L
         private const val MAX_LISTEN_MS: Long = 7_000L
         private const val SPEECH_ACTIVITY_THRESHOLD: Float = 0.08f
-        private const val PCM_PREAMP_GAIN: Float = 2.5f
-        private const val PHONE_MIC_GAIN: Float = 1.6f
         private const val ZERO_AMP_FALLBACK_MS: Long = 3_000L
     }
 }

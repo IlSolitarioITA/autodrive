@@ -46,9 +46,11 @@ import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.data.MapThemePreference
 import com.autodrive.headunit.data.McuAudioUnlockMode
+import com.autodrive.headunit.data.VoiceMicSource
 import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.data.WifiHostMode
 import com.autodrive.headunit.media.HeadunitMediaUiState
+import com.autodrive.headunit.media.MediaLibraryUiState
 import com.autodrive.headunit.navigation.NavigationUiState
 import com.autodrive.headunit.navigation.SearchResultPlace
 import com.autodrive.headunit.network.ConnectionState
@@ -81,6 +83,7 @@ fun CoolwalkDashboardScreen(
     serverStateFlow: StateFlow<ConnectionState>,
     btAudioStateFlow: StateFlow<BluetoothAudioState>,
     mediaStateFlow: StateFlow<HeadunitMediaUiState>,
+    mediaLibraryStateFlow: StateFlow<MediaLibraryUiState>,
     notificationStateFlow: StateFlow<HeadunitNotificationUiState>,
     proxyStateFlow: StateFlow<TabletProxyState>,
     navStateFlow: StateFlow<NavigationUiState>,
@@ -89,9 +92,11 @@ fun CoolwalkDashboardScreen(
     voiceStateFlow: StateFlow<VoiceAssistantState>,
     mapThemeMode: MapThemePreference,
     volumeControlTarget: VolumeControlTarget,
+    voiceMicSource: VoiceMicSource,
     installedApps: List<InstalledApp>,
     onSelectMapThemeMode: (MapThemePreference) -> Unit,
     onSelectVolumeControlTarget: (VolumeControlTarget) -> Unit,
+    onSelectVoiceMicSource: (VoiceMicSource) -> Unit,
     onStartWifiHost: (WifiHostMode) -> Unit,
     onStopWifiHost: () -> Unit,
     onStartServer: () -> Unit,
@@ -134,11 +139,17 @@ fun CoolwalkDashboardScreen(
     onVolumeDown: () -> Unit,
     onSetVolume: (Int) -> Unit,
     onToggleFavorite: () -> Unit,
+    onOpenMediaLibrary: () -> Unit,
+    onBrowseLibraryFolder: (String, String) -> Unit,
+    onNavigateLibraryBack: () -> Unit,
+    onPlayLibraryItem: (String) -> Unit,
+    onPlayQueueItem: (Long, String) -> Unit,
 ) {
     val wifiState by wifiStateFlow.collectAsState()
     val serverState by serverStateFlow.collectAsState()
     val btState by btAudioStateFlow.collectAsState()
     val mediaState by mediaStateFlow.collectAsState()
+    val mediaLibraryState by mediaLibraryStateFlow.collectAsState()
     val notificationState by notificationStateFlow.collectAsState()
     val proxyState by proxyStateFlow.collectAsState()
     val navState by navStateFlow.collectAsState()
@@ -194,61 +205,123 @@ fun CoolwalkDashboardScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    AnimatedContent(
-                        targetState = destination,
-                        transitionSpec = {
-                            (fadeIn(tween(240)) + scaleIn(initialScale = 0.98f, animationSpec = tween(240)))
-                                .togetherWith(fadeOut(tween(160)))
-                        },
-                        label = "coolwalkMainContent",
-                    ) { current ->
-                        when (current) {
-                            CoolwalkDestination.HOME_SPLIT -> {
-                                Row(
-                                    modifier = Modifier.fillMaxSize(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    // Split Mode: ~62% Interactive MapLibre Map on left
-                                    CoolwalkMapPanel(
-                                        navState = navState,
-                                        places = places,
-                                        expanded = false,
-                                        mapThemeMode = mapThemeMode,
-                                        onQuickToggleDayNight = { night ->
-                                            onSelectMapThemeMode(
-                                                if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
-                                            )
-                                        },
-                                        proxyActive = proxyState.internetViaPhoneActive,
-                                        proxyHost = proxyState.proxyHost,
-                                        onNavigateQuery = onNavigateQuery,
-                                        onSearchPoi = onSearchPoi,
-                                        onNavigatePlace = onNavigatePlace,
-                                        onSelectSearchResult = onSelectSearchResult,
-                                        onClearSearchResults = onClearSearchResults,
-                                        onStopNavigation = onStopNavigation,
-                                        onUpdateGpsLocation = onUpdateGpsLocation,
-                                        onSaveHome = onSaveHome,
-                                        onSaveWork = onSaveWork,
-                                        onSaveFavorite = onSaveFavorite,
-                                        onOpenGoogleMaps = onLaunchGoogleMaps,
-                                        onExpandToggle = {
-                                            lastQuickApp = CoolwalkDestination.MAPS_FULL
-                                            audioPillExpanded = false
-                                            destination = CoolwalkDestination.MAPS_FULL
-                                        },
-                                        modifier = Modifier
-                                            .weight(0.62f)
-                                            .fillMaxHeight(),
+                    // Keep CoolwalkMapPanel permanently mounted so MapView is NEVER destroyed
+                    // when switching between HOME_SPLIT, MAPS_FULL, MUSIC_FULL, VOICE_FULL, or SETTINGS_FULL.
+                    val isMapExpanded = destination == CoolwalkDestination.MAPS_FULL
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CoolwalkMapPanel(
+                            navState = navState,
+                            places = places,
+                            expanded = isMapExpanded,
+                            mapThemeMode = mapThemeMode,
+                            onQuickToggleDayNight = { night ->
+                                onSelectMapThemeMode(
+                                    if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
+                                )
+                            },
+                            proxyActive = proxyState.internetViaPhoneActive,
+                            proxyHost = proxyState.proxyHost,
+                            onNavigateQuery = onNavigateQuery,
+                            onSearchPoi = onSearchPoi,
+                            onNavigatePlace = onNavigatePlace,
+                            onSelectSearchResult = onSelectSearchResult,
+                            onClearSearchResults = onClearSearchResults,
+                            onStopNavigation = onStopNavigation,
+                            onUpdateGpsLocation = onUpdateGpsLocation,
+                            onSaveHome = onSaveHome,
+                            onSaveWork = onSaveWork,
+                            onSaveFavorite = onSaveFavorite,
+                            onOpenGoogleMaps = onLaunchGoogleMaps,
+                            onExpandToggle = {
+                                audioPillExpanded = false
+                                if (destination == CoolwalkDestination.HOME_SPLIT) {
+                                    lastQuickApp = CoolwalkDestination.MAPS_FULL
+                                    destination = CoolwalkDestination.MAPS_FULL
+                                } else {
+                                    destination = CoolwalkDestination.HOME_SPLIT
+                                }
+                            },
+                            onMapInteraction = {
+                                if (audioPillExpanded) {
+                                    audioPillExpanded = false
+                                }
+                            },
+                            modifier = if (destination == CoolwalkDestination.HOME_SPLIT) {
+                                Modifier
+                                    .weight(0.62f)
+                                    .fillMaxHeight()
+                            } else {
+                                Modifier.fillMaxSize()
+                            },
+                            bottomOverlay = {
+                                if (isMapExpanded) {
+                                    CoolwalkFloatingAudioPill(
+                                        mediaState = mediaState,
+                                        expanded = audioPillExpanded,
+                                        onExpandedChange = { audioPillExpanded = it },
+                                        onPrev = onPrev,
+                                        onPlayPause = onPlayPause,
+                                        onNext = onNext,
                                     )
-                                    // Split Mode: ~38% Adaptive Dark Glass Music Player on right
+                                }
+                            },
+                        )
+
+                        if (destination == CoolwalkDestination.HOME_SPLIT) {
+                            CoolwalkMediaPlayerCard(
+                                mediaState = mediaState,
+                                isExpanded = false,
+                                onToggleExpand = {
+                                    lastQuickApp = CoolwalkDestination.MUSIC_FULL
+                                    destination = CoolwalkDestination.MUSIC_FULL
+                                },
+                                onPlayPause = onPlayPause,
+                                onNext = onNext,
+                                onPrev = onPrev,
+                                onSeek = onSeek,
+                                onVolumeUp = onVolumeUp,
+                                onVolumeDown = onVolumeDown,
+                                onSetVolume = onSetVolume,
+                                onToggleFavorite = onToggleFavorite,
+                                onUnlockMcuAudio = onUnlockMcuAudio,
+                                modifier = Modifier
+                                    .weight(0.38f)
+                                    .fillMaxHeight(),
+                            )
+                        }
+                    }
+
+                    // Overlay full-screen tabs cleanly on top of the kept-alive MapView.
+                    if (destination == CoolwalkDestination.MUSIC_FULL ||
+                        destination == CoolwalkDestination.VOICE_FULL ||
+                        destination == CoolwalkDestination.SETTINGS_FULL
+                    ) {
+                        AnimatedContent(
+                            targetState = destination,
+                            transitionSpec = {
+                                (fadeIn(tween(220)) + scaleIn(initialScale = 0.98f, animationSpec = tween(220)))
+                                    .togetherWith(fadeOut(tween(150)))
+                            },
+                            label = "coolwalkOverlayTab",
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(CoolwalkPalette.CarbonBackground),
+                        ) { current ->
+                            when (current) {
+                                CoolwalkDestination.MUSIC_FULL -> {
                                     CoolwalkMediaPlayerCard(
                                         mediaState = mediaState,
-                                        isExpanded = false,
-                                        onToggleExpand = {
-                                            lastQuickApp = CoolwalkDestination.MUSIC_FULL
-                                            destination = CoolwalkDestination.MUSIC_FULL
-                                        },
+                                        libraryState = mediaLibraryState,
+                                        isExpanded = true,
+                                        onToggleExpand = { destination = CoolwalkDestination.HOME_SPLIT },
+                                        onOpenMediaLibrary = onOpenMediaLibrary,
+                                        onBrowseLibraryFolder = onBrowseLibraryFolder,
+                                        onNavigateLibraryBack = onNavigateLibraryBack,
+                                        onPlayLibraryItem = onPlayLibraryItem,
+                                        onPlayQueueItem = onPlayQueueItem,
                                         onPlayPause = onPlayPause,
                                         onNext = onNext,
                                         onPrev = onPrev,
@@ -258,123 +331,59 @@ fun CoolwalkDashboardScreen(
                                         onSetVolume = onSetVolume,
                                         onToggleFavorite = onToggleFavorite,
                                         onUnlockMcuAudio = onUnlockMcuAudio,
-                                        modifier = Modifier
-                                            .weight(0.38f)
-                                            .fillMaxHeight(),
+                                        modifier = Modifier.fillMaxSize(),
                                     )
                                 }
-                            }
 
-                            CoolwalkDestination.MAPS_FULL -> {
-                                // Expanded Map Mode: 100% map + Floating Dynamic Audio Pill at bottom-center
-                                CoolwalkMapPanel(
-                                    navState = navState,
-                                    places = places,
-                                    expanded = true,
-                                    mapThemeMode = mapThemeMode,
-                                    onQuickToggleDayNight = { night ->
-                                        onSelectMapThemeMode(
-                                            if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
-                                        )
-                                    },
-                                    proxyActive = proxyState.internetViaPhoneActive,
-                                    proxyHost = proxyState.proxyHost,
-                                    onNavigateQuery = onNavigateQuery,
-                                    onSearchPoi = onSearchPoi,
-                                    onNavigatePlace = onNavigatePlace,
-                                    onSelectSearchResult = onSelectSearchResult,
-                                    onClearSearchResults = onClearSearchResults,
-                                    onStopNavigation = onStopNavigation,
-                                    onUpdateGpsLocation = onUpdateGpsLocation,
-                                    onSaveHome = onSaveHome,
-                                    onSaveWork = onSaveWork,
-                                    onSaveFavorite = onSaveFavorite,
-                                    onOpenGoogleMaps = onLaunchGoogleMaps,
-                                    onExpandToggle = {
-                                        audioPillExpanded = false
-                                        destination = CoolwalkDestination.HOME_SPLIT
-                                    },
-                                    onMapInteraction = {
-                                        if (audioPillExpanded) {
-                                            audioPillExpanded = false
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
-                                    bottomOverlay = {
-                                        CoolwalkFloatingAudioPill(
-                                            mediaState = mediaState,
-                                            expanded = audioPillExpanded,
-                                            onExpandedChange = { audioPillExpanded = it },
-                                            onPrev = onPrev,
-                                            onPlayPause = onPlayPause,
-                                            onNext = onNext,
-                                        )
-                                    },
-                                )
-                            }
-
-                            CoolwalkDestination.MUSIC_FULL -> {
-                                CoolwalkMediaPlayerCard(
-                                    mediaState = mediaState,
-                                    isExpanded = true,
-                                    onToggleExpand = { destination = CoolwalkDestination.HOME_SPLIT },
-                                    onPlayPause = onPlayPause,
-                                    onNext = onNext,
-                                    onPrev = onPrev,
-                                    onSeek = onSeek,
-                                    onVolumeUp = onVolumeUp,
-                                    onVolumeDown = onVolumeDown,
-                                    onSetVolume = onSetVolume,
-                                    onToggleFavorite = onToggleFavorite,
-                                    onUnlockMcuAudio = onUnlockMcuAudio,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-
-                            CoolwalkDestination.VOICE_FULL -> {
-                                CoolwalkVoiceReadyCard(
-                                    voiceState = voiceState,
-                                    onStartListening = onStartVoiceListening,
-                                    onToggleWakeWord = onToggleWakeWord,
-                                    onBackToSplit = { destination = CoolwalkDestination.HOME_SPLIT },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-
-                            CoolwalkDestination.SETTINGS_FULL -> {
-                                Surface(
-                                    modifier = Modifier.fillMaxSize(),
-                                    shape = CoolwalkPalette.CardShape,
-                                    color = CoolwalkPalette.ElevatedSurface,
-                                    border = CoolwalkPalette.GlassBorder,
-                                ) {
-                                    HeadunitPhase1Screen(
-                                        wifiStateFlow = wifiStateFlow,
-                                        serverStateFlow = serverStateFlow,
-                                        btAudioStateFlow = btAudioStateFlow,
-                                        proxyStateFlow = proxyStateFlow,
-                                        mapThemeMode = mapThemeMode,
-                                        volumeControlTarget = volumeControlTarget,
-                                        installedApps = installedApps,
-                                        onSelectMapThemeMode = onSelectMapThemeMode,
-                                        onSelectVolumeControlTarget = onSelectVolumeControlTarget,
-                                        onStartWifiHost = onStartWifiHost,
-                                        onStopWifiHost = onStopWifiHost,
-                                        onStartServer = onStartServer,
-                                        onStopServer = onStopServer,
-                                        onSelectBtPackage = onSelectBtPackage,
-                                        onTestLaunchBtPackage = onTestLaunchBtPackage,
-                                        onSelectMcuUnlockMode = onSelectMcuUnlockMode,
-                                        onUnlockMcuAudio = onUnlockMcuAudio,
-                                        onApplyProxy = onApplyProxy,
-                                        onClearProxy = onClearProxy,
-                                        onOpenWifiSettings = onOpenWifiSettings,
-                                        onTestInternet = onTestInternet,
-                                        overlayPermissionGranted = navState.overlayPermissionGranted,
-                                        onRequestOverlayPermission = onRequestOverlayPermission,
-                                        onRequestPermissions = onRequestPermissions,
+                                CoolwalkDestination.VOICE_FULL -> {
+                                    CoolwalkVoiceReadyCard(
+                                        voiceState = voiceState,
+                                        onStartListening = onStartVoiceListening,
+                                        onToggleWakeWord = onToggleWakeWord,
+                                        onBackToSplit = { destination = CoolwalkDestination.HOME_SPLIT },
+                                        modifier = Modifier.fillMaxSize(),
                                     )
                                 }
+
+                                CoolwalkDestination.SETTINGS_FULL -> {
+                                    Surface(
+                                        modifier = Modifier.fillMaxSize(),
+                                        shape = CoolwalkPalette.CardShape,
+                                        color = CoolwalkPalette.ElevatedSurface,
+                                        border = CoolwalkPalette.GlassBorder,
+                                    ) {
+                                        HeadunitPhase1Screen(
+                                            wifiStateFlow = wifiStateFlow,
+                                            serverStateFlow = serverStateFlow,
+                                            btAudioStateFlow = btAudioStateFlow,
+                                            proxyStateFlow = proxyStateFlow,
+                                            mapThemeMode = mapThemeMode,
+                                            volumeControlTarget = volumeControlTarget,
+                                            voiceMicSource = voiceMicSource,
+                                            installedApps = installedApps,
+                                            onSelectMapThemeMode = onSelectMapThemeMode,
+                                            onSelectVolumeControlTarget = onSelectVolumeControlTarget,
+                                            onSelectVoiceMicSource = onSelectVoiceMicSource,
+                                            onStartWifiHost = onStartWifiHost,
+                                            onStopWifiHost = onStopWifiHost,
+                                            onStartServer = onStartServer,
+                                            onStopServer = onStopServer,
+                                            onSelectBtPackage = onSelectBtPackage,
+                                            onTestLaunchBtPackage = onTestLaunchBtPackage,
+                                            onSelectMcuUnlockMode = onSelectMcuUnlockMode,
+                                            onUnlockMcuAudio = onUnlockMcuAudio,
+                                            onApplyProxy = onApplyProxy,
+                                            onClearProxy = onClearProxy,
+                                            onOpenWifiSettings = onOpenWifiSettings,
+                                            onTestInternet = onTestInternet,
+                                            overlayPermissionGranted = navState.overlayPermissionGranted,
+                                            onRequestOverlayPermission = onRequestOverlayPermission,
+                                            onRequestPermissions = onRequestPermissions,
+                                        )
+                                    }
+                                }
+
+                                else -> Unit
                             }
                         }
                     }

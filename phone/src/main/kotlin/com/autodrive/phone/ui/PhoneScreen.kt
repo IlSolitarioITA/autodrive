@@ -86,6 +86,7 @@ fun PhonePhase1Screen(
     carBluetoothFlow: StateFlow<CarBluetoothSettings>,
     bondedBtDevices: List<BondedBtDevice>,
     carBtConnected: Boolean,
+    ignoringBatteryOptimizations: Boolean = true,
     connectionStateFlow: StateFlow<PhoneConnectionState>,
     proxyStateFlow: StateFlow<ProxyServerState>,
     mediaBridgeActiveFlow: StateFlow<Boolean>,
@@ -94,6 +95,7 @@ fun PhonePhase1Screen(
     onToggleAutoCarBt: (Boolean) -> Unit,
     onToggleTargetCarBtDevice: (BondedBtDevice) -> Unit,
     onRefreshBondedBtDevices: () -> Unit,
+    onRequestIgnoreBatteryOptimizations: () -> Unit = {},
     onSaveConfig: (ssid: String, passphrase: String, hostOverride: String, useExistingWifi: Boolean) -> Unit,
     onStartService: (ssid: String, passphrase: String, hostOverride: String, useExistingWifi: Boolean) -> Unit,
     onStopService: () -> Unit,
@@ -102,11 +104,14 @@ fun PhonePhase1Screen(
     onSaveHome: (String) -> Unit,
     onSaveWork: (String) -> Unit,
     onSaveOtaRepo: (String) -> Unit,
+    onSaveTomTomApiKey: (String) -> Unit = {},
     onCheckOtaUpdates: (String) -> Unit,
     onInstallPhoneUpdate: () -> Unit,
     onRequestPermissions: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
+    hasLastCrash: Boolean = false,
+    onCopyLastCrash: () -> Unit = {},
 ) {
     val savedSettings by settingsFlow.collectAsState(initial = PhoneSettings())
     val carBtSettings by carBluetoothFlow.collectAsState()
@@ -119,11 +124,20 @@ fun PhonePhase1Screen(
     var destinationInput by remember { mutableStateOf("") }
     var otaRepoInput by remember { mutableStateOf("") }
     var otaRepoInitialized by remember { mutableStateOf(false) }
+    var tomtomKeyInput by remember { mutableStateOf("") }
+    var tomtomKeyInitialized by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings.otaRepoUrl) {
         if (!otaRepoInitialized && savedSettings.otaRepoUrl.isNotBlank()) {
             otaRepoInput = savedSettings.otaRepoUrl
             otaRepoInitialized = true
+        }
+    }
+
+    LaunchedEffect(savedSettings.tomtomApiKey) {
+        if (!tomtomKeyInitialized && savedSettings.tomtomApiKey.isNotBlank()) {
+            tomtomKeyInput = savedSettings.tomtomApiKey
+            tomtomKeyInitialized = true
         }
     }
 
@@ -317,13 +331,17 @@ fun PhonePhase1Screen(
                             )
                             val btStatusLine = when {
                                 !carBtSettings.autoTriggerEnabled ->
-                                    "Avvio automatico BT disattivato (usa Collega ora)"
-                                state.serviceRunning ->
-                                    "Bluetooth auto attivo (${carBtSettings.targetDisplayLabel})"
+                                    "Stato BT Auto: Avvio automatico disattivato (usa Collega ora)"
+                                carBtConnected && state.wsStatus == WsClientStatus.CONNECTED ->
+                                    "Stato BT Auto: Connesso → Collegato al tablet"
+                                carBtConnected && state.serviceRunning ->
+                                    "Stato BT Auto: Connesso → Ricerca avviata"
                                 carBtConnected ->
-                                    "Bluetooth auto rilevato (${carBtSettings.targetDisplayLabel})"
+                                    "Stato BT Auto: Connesso → Avvio ricerca..."
+                                state.serviceRunning ->
+                                    "Stato BT Auto: Ricerca manuale attiva"
                                 else ->
-                                    "In attesa del Bluetooth auto (${carBtSettings.targetDisplayLabel})"
+                                    "Stato BT Auto: In attesa di ${carBtSettings.targetDisplayLabel}"
                             }
                             Text(
                                 text = btStatusLine,
@@ -417,6 +435,22 @@ fun PhonePhase1Screen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    if (!ignoringBatteryOptimizations) {
+                        OutlinedButton(
+                            onClick = onRequestIgnoreBatteryOptimizations,
+                            shape = PhoneAutomotivePalette.ButtonShape,
+                            border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.65f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Disattiva ottimizzazione batteria",
+                                color = PhoneAutomotivePalette.AccentCyan,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -704,6 +738,30 @@ fun PhonePhase1Screen(
                     style = MaterialTheme.typography.bodySmall,
                     color = PhoneAutomotivePalette.TextMuted,
                 )
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = tomtomKeyInput,
+                        onValueChange = { tomtomKeyInput = it },
+                        label = { Text("TomTom API Key (gratuita per traffico/lavori)") },
+                        singleLine = true,
+                        colors = textFieldColors,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { onSaveTomTomApiKey(tomtomKeyInput) },
+                        shape = PhoneAutomotivePalette.ButtonShape,
+                        border = PhoneAutomotivePalette.GlassBorder,
+                    ) {
+                        Text("Salva", maxLines = 1, softWrap = false)
+                    }
+                }
             }
 
             // 6. GitHub OTA Updates Card
@@ -860,6 +918,43 @@ fun PhonePhase1Screen(
                         style = MaterialTheme.typography.bodySmall,
                         color = PhoneAutomotivePalette.AccentCyan,
                     )
+                }
+            }
+
+            // 7. Crash Diagnostics Card (visible only if last_crash.txt exists)
+            if (hasLastCrash) {
+                DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Diagnostica Crash",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PhoneAutomotivePalette.ErrorRed,
+                            )
+                            Text(
+                                text = "È stato salvato lo stacktrace dell'ultimo arresto anomalo.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PhoneAutomotivePalette.TextSecondary,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onCopyLastCrash,
+                            shape = PhoneAutomotivePalette.ButtonShape,
+                            border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.65f)),
+                        ) {
+                            Text(
+                                text = "Copia ultimo crash",
+                                color = PhoneAutomotivePalette.ErrorRed,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             }
         }

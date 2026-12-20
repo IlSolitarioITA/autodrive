@@ -23,7 +23,7 @@ class PhoneRuntime private constructor(context: Context) {
         cellularNetworkProvider = { connector.getCellularNetwork() },
     )
     val favoritesRepository = FavoritesRepository(appContext, connector)
-    val mapBridge = PhoneMapBridge(appContext, connector)
+    val mapBridge = PhoneMapBridge(appContext, connector, preferences)
     val volumeController = PhoneVolumeController(appContext, connector)
     val otaManager = OtaManagerPhone(appContext, preferences, connector)
     val remoteMicStreamer = PhoneRemoteMicStreamer(appContext, connector)

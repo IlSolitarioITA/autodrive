@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -20,13 +21,17 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.support.v4.media.MediaBrowserCompat
 import android.util.Base64
 import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.data.PhoneSettings
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
+import com.autodrive.protocol.MediaLibraryItem
+import com.autodrive.protocol.MediaQueueItem
 import com.autodrive.protocol.NotificationActionType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +44,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
@@ -63,6 +70,8 @@ class MediaBridgeListener :
 
     private var activeController: MediaController? = null
     private var volumeReceiverRegistered: Boolean = false
+    private var mediaBrowser: MediaBrowserCompat? = null
+    private var mediaBrowserPackage: String? = null
 
     @Volatile
     private var allowedPackages: Set<String> = PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES
@@ -138,6 +147,7 @@ class MediaBridgeListener :
         _listenerConnected.value = false
         unregisterMediaSessionListener()
         unregisterVolumeReceiver()
+        disconnectMediaBrowser()
         detachController()
         cachedReplies.clear()
         super.onListenerDisconnected()
@@ -147,6 +157,7 @@ class MediaBridgeListener :
         _listenerConnected.value = false
         unregisterMediaSessionListener()
         unregisterVolumeReceiver()
+        disconnectMediaBrowser()
         detachController()
         cachedReplies.clear()
         scope.cancel()
@@ -237,10 +248,216 @@ class MediaBridgeListener :
                 when (message) {
                     is AutoMessage.MediaCommand -> handleMediaCommand(message)
                     is AutoMessage.NotificationAction -> handleNotificationAction(message)
+                    is AutoMessage.RequestMediaLibrary -> launch { handleRequestMediaLibrary(message) }
+                    is AutoMessage.PlayMediaItem -> handlePlayMediaItem(message)
                     else -> Unit
                 }
             }
         }
+    }
+
+    private fun handlePlayMediaItem(command: AutoMessage.PlayMediaItem) {
+        val controls = activeController?.transportControls ?: return
+        runCatching {
+            if (command.queueId != null) {
+                controls.skipToQueueItem(command.queueId!!)
+            } else if (command.mediaId.isNotBlank()) {
+                controls.playFromMediaId(command.mediaId, null)
+            }
+        }
+    }
+
+    private suspend fun handleRequestMediaLibrary(request: AutoMessage.RequestMediaLibrary) {
+        val controller = activeController
+        val pkg = controller?.packageName.orEmpty()
+        val appName = if (pkg.isNotBlank()) resolveAppLabel(pkg) else "Nessuna app attiva"
+
+        // Always extract active queue from MediaController (works on Spotify, YTM, Metrolist, etc.).
+        val queueItems = extractQueueItems(controller)
+
+        if (pkg.isBlank()) {
+            runtime.connector.send(
+                AutoMessage.MediaLibraryResponse(
+                    appName = appName,
+                    parentId = request.parentId,
+                    items = emptyList(),
+                    supportsBrowsing = false,
+                    queueItems = queueItems,
+                ),
+            )
+            return
+        }
+
+        val (supportsBrowsing, libraryItems) = browseActiveMediaService(pkg, request.parentId)
+
+        runtime.connector.send(
+            AutoMessage.MediaLibraryResponse(
+                appName = appName,
+                parentId = request.parentId,
+                items = libraryItems,
+                supportsBrowsing = supportsBrowsing,
+                queueItems = queueItems,
+            ),
+        )
+    }
+
+    private fun extractQueueItems(controller: MediaController?): List<MediaQueueItem> {
+        val queue: List<MediaSession.QueueItem> = runCatching { controller?.queue.orEmpty() }
+            .getOrDefault(emptyList())
+        return queue.take(MAX_LIBRARY_ITEMS).mapNotNull { item ->
+            val desc = item.description ?: return@mapNotNull null
+            val title = desc.title?.toString()?.trim().orEmpty()
+            if (title.isBlank()) return@mapNotNull null
+            val subtitle = desc.subtitle?.toString()?.trim().orEmpty()
+            MediaQueueItem(
+                queueId = item.queueId,
+                mediaId = desc.mediaId.orEmpty(),
+                title = title,
+                subtitle = subtitle,
+            )
+        }
+    }
+
+    private suspend fun browseActiveMediaService(
+        packageName: String,
+        requestedParentId: String?,
+    ): Pair<Boolean, List<MediaLibraryItem>> {
+        val serviceComponent = findMediaBrowserServiceComponent(packageName) ?: return false to emptyList()
+
+        val browser = ensureConnectedMediaBrowser(packageName, serviceComponent)
+            ?: return false to emptyList()
+
+        val targetParentId = requestedParentId?.takeIf { it.isNotBlank() }
+            ?: runCatching { browser.root }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return false to emptyList()
+
+        val resultDeferred = CompletableDeferred<List<MediaLibraryItem>?>()
+        val subscriptionCallback = object : MediaBrowserCompat.SubscriptionCallback() {
+            override fun onChildrenLoaded(
+                parentId: String,
+                children: MutableList<MediaBrowserCompat.MediaItem>,
+            ) {
+                if (!resultDeferred.isCompleted) {
+                    val mapped = children.take(MAX_LIBRARY_ITEMS).mapNotNull { child ->
+                        val desc = child.description
+                        val id = child.mediaId?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        val title = desc.title?.toString()?.trim().orEmpty().ifBlank { id }
+                        val subtitle = desc.subtitle?.toString()?.trim().orEmpty()
+                        MediaLibraryItem(
+                            mediaId = id,
+                            title = title,
+                            subtitle = subtitle,
+                            isBrowsable = child.isBrowsable,
+                            isPlayable = child.isPlayable,
+                        )
+                    }
+                    resultDeferred.complete(mapped)
+                }
+            }
+
+            override fun onError(parentId: String) {
+                if (!resultDeferred.isCompleted) {
+                    resultDeferred.complete(null)
+                }
+            }
+        }
+
+        return try {
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    browser.unsubscribe(targetParentId)
+                    browser.subscribe(targetParentId, subscriptionCallback)
+                }.onFailure {
+                    if (!resultDeferred.isCompleted) resultDeferred.complete(null)
+                }
+            }
+            val loaded = withTimeoutOrNull(MEDIA_BROWSER_TIMEOUT_MS) { resultDeferred.await() }
+            withContext(Dispatchers.Main) {
+                runCatching { browser.unsubscribe(targetParentId, subscriptionCallback) }
+            }
+            if (loaded != null) {
+                true to loaded
+            } else {
+                false to emptyList()
+            }
+        } catch (_: Throwable) {
+            false to emptyList()
+        }
+    }
+
+    private suspend fun ensureConnectedMediaBrowser(
+        packageName: String,
+        serviceComponent: ComponentName,
+    ): MediaBrowserCompat? {
+        val existing = mediaBrowser
+        if (existing != null && mediaBrowserPackage == packageName && existing.isConnected) {
+            return existing
+        }
+
+        disconnectMediaBrowser()
+
+        val connectedDeferred = CompletableDeferred<Boolean>()
+        val newBrowser = withContext(Dispatchers.Main) {
+            val callback = object : MediaBrowserCompat.ConnectionCallback() {
+                override fun onConnected() {
+                    if (!connectedDeferred.isCompleted) connectedDeferred.complete(true)
+                }
+
+                override fun onConnectionFailed() {
+                    if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+                }
+
+                override fun onConnectionSuspended() {
+                    if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+                }
+            }
+            MediaBrowserCompat(applicationContext, serviceComponent, callback, null).also {
+                mediaBrowser = it
+                mediaBrowserPackage = packageName
+                runCatching { it.connect() }.onFailure {
+                    if (!connectedDeferred.isCompleted) connectedDeferred.complete(false)
+                }
+            }
+        }
+
+        val ok = withTimeoutOrNull(MEDIA_BROWSER_TIMEOUT_MS) { connectedDeferred.await() } == true
+        if (!ok || !newBrowser.isConnected) {
+            disconnectMediaBrowser()
+            return null
+        }
+        return newBrowser
+    }
+
+    private fun disconnectMediaBrowser() {
+        val current = mediaBrowser
+        mediaBrowser = null
+        mediaBrowserPackage = null
+        if (current != null) {
+            scope.launch(Dispatchers.Main) {
+                runCatching {
+                    if (current.isConnected) current.disconnect()
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findMediaBrowserServiceComponent(packageName: String): ComponentName? {
+        val actions = listOf(
+            "android.media.browse.MediaBrowserService",
+            "androidx.media3.session.MediaLibraryService",
+        )
+        for (action in actions) {
+            val intent = Intent(action).setPackage(packageName)
+            val resolved = runCatching {
+                packageManager.queryIntentServices(intent, 0)
+            }.getOrDefault(emptyList())
+            val info = resolved.firstOrNull()?.serviceInfo
+            if (info != null) {
+                return ComponentName(info.packageName, info.name)
+            }
+        }
+        return null
     }
 
     private fun handleNotificationAction(action: AutoMessage.NotificationAction) {
@@ -659,6 +876,8 @@ class MediaBridgeListener :
         private const val MAX_ARTWORK_DIMENSION_PX: Int = 256
         private const val ARTWORK_JPEG_QUALITY: Int = 75
         private const val MAX_CACHED_REPLIES: Int = 50
+        private const val MAX_LIBRARY_ITEMS: Int = 80
+        private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
 
         private val _listenerConnected = MutableStateFlow(false)

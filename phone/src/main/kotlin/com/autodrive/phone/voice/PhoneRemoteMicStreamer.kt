@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.network.DualNetworkConnector
@@ -74,6 +77,16 @@ class PhoneRemoteMicStreamer(
             ).coerceAtLeast(4096)
 
             val recorder = createAudioRecord(minBuf * 2) ?: return@launch
+            val aec = if (AcousticEchoCanceler.isAvailable()) {
+                runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+            val ns = if (NoiseSuppressor.isAvailable()) {
+                runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+            val agc = if (AutomaticGainControl.isAvailable()) {
+                runCatching { AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+
             val shortBuf = ShortArray(FRAME_SHORTS)
             val byteBuf = ByteArray(FRAME_SHORTS * 2)
 
@@ -93,6 +106,9 @@ class PhoneRemoteMicStreamer(
             } catch (_: Throwable) {
                 // Stream stopped or interrupted.
             } finally {
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+                runCatching { agc?.release() }
                 runCatching {
                     recorder.stop()
                     recorder.release()
@@ -109,6 +125,7 @@ class PhoneRemoteMicStreamer(
     @SuppressLint("MissingPermission")
     private fun createAudioRecord(bufferBytes: Int): AudioRecord? {
         val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
         )

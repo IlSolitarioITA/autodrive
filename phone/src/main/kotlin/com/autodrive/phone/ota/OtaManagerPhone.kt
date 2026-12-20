@@ -558,7 +558,7 @@ class OtaManagerPhone(
                 if (header.isNullOrEmpty()) break
             }
 
-            val out = BufferedOutputStream(client.getOutputStream(), 32 * 1024)
+            val out = BufferedOutputStream(client.getOutputStream(), STREAM_BUFFER_SIZE)
             val apkFile = cachedHeadunitApkFile
             if (!requestLine.startsWith("GET $OTA_APK_ENDPOINT") || !apkFile.exists()) {
                 val notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -585,8 +585,8 @@ class OtaManagerPhone(
             }
 
             var sentBytes = 0L
-            BufferedInputStream(FileInputStream(apkFile), 32 * 1024).use { input ->
-                val buffer = ByteArray(32 * 1024)
+            BufferedInputStream(FileInputStream(apkFile), STREAM_BUFFER_SIZE).use { input ->
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
@@ -944,6 +944,7 @@ class OtaManagerPhone(
     companion object {
         const val DEFAULT_OWNER_REPO: String = "IlSolitarioITA/autodrive"
         const val OTA_APK_ENDPOINT: String = "/headunit-release.apk"
+        private const val STREAM_BUFFER_SIZE: Int = 16 * 1024
         private const val OTA_NOTIFICATION_CHANNEL_ID: String = "autodrive_ota_updates"
         private const val OTA_NOTIFICATION_ID: Int = 3001
     }

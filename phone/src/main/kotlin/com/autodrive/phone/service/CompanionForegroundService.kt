@@ -1,5 +1,6 @@
 package com.autodrive.phone.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,10 +11,12 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.MainActivity
 import com.autodrive.phone.PhoneRuntime
+import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.WsClientStatus
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -21,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -53,12 +57,48 @@ class CompanionForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP, ACTION_STOP_AUTO_CONNECT -> {
                 runCatching { runtime.proxyServer.stop() }
                 runCatching { runtime.connector.disconnect() }
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 stopSelf()
                 return START_NOT_STICKY
+            }
+
+            ACTION_START_AUTO_CONNECT -> {
+                startForegroundWithType(buildNotification(runtime.connector.state.value))
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { runtime.proxyServer.stop() }
+                    runCatching { runtime.connector.disconnectCleanly() }
+                    delay(400L)
+
+                    val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
+                    if (sppCreds != null) {
+                        runtime.preferences.saveWifiConfig(
+                            ssid = sppCreds.ssid,
+                            passphrase = sppCreds.pass,
+                            hostIpOverride = sppCreds.ip,
+                            useExistingWifi = false,
+                        )
+                        runtime.connector.connect(
+                            ssid = sppCreds.ssid,
+                            passphrase = sppCreds.pass,
+                            hostOverride = sppCreds.ip,
+                            useExistingWifi = false,
+                        )
+                    } else {
+                        val saved = runtime.preferences.settings.first()
+                        if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
+                            runtime.connector.connect(
+                                ssid = saved.wifiSsid,
+                                passphrase = saved.wifiPassphrase,
+                                hostOverride = saved.hostIpOverride,
+                                useExistingWifi = saved.useExistingWifi,
+                            )
+                        }
+                    }
+                }
+                return START_STICKY
             }
 
             else -> {
@@ -167,11 +207,14 @@ class CompanionForegroundService : Service() {
     companion object {
         const val ACTION_START: String = "com.autodrive.phone.action.START"
         const val ACTION_STOP: String = "com.autodrive.phone.action.STOP"
+        const val ACTION_START_AUTO_CONNECT: String = "com.autodrive.phone.action.START_AUTO_CONNECT"
+        const val ACTION_STOP_AUTO_CONNECT: String = "com.autodrive.phone.action.STOP_AUTO_CONNECT"
         const val EXTRA_SSID: String = "extra_ssid"
         const val EXTRA_PASSPHRASE: String = "extra_passphrase"
         const val EXTRA_HOST_OVERRIDE: String = "extra_host_override"
         const val EXTRA_USE_EXISTING_WIFI: String = "extra_use_existing_wifi"
 
+        private const val TAG: String = "CompanionFgService"
         private const val CHANNEL_ID: String = "autodrive_companion_channel"
         private const val NOTIFICATION_ID: Int = 1001
 
@@ -181,7 +224,7 @@ class CompanionForegroundService : Service() {
             passphrase: String? = null,
             hostOverride: String? = null,
             useExistingWifi: Boolean? = null,
-        ) {
+        ): Boolean {
             val intent = Intent(context, CompanionForegroundService::class.java).apply {
                 action = ACTION_START
                 if (ssid != null) putExtra(EXTRA_SSID, ssid)
@@ -189,14 +232,44 @@ class CompanionForegroundService : Service() {
                 if (hostOverride != null) putExtra(EXTRA_HOST_OVERRIDE, hostOverride)
                 if (useExistingWifi != null) putExtra(EXTRA_USE_EXISTING_WIFI, useExistingWifi)
             }
-            ContextCompat.startForegroundService(context, intent)
+            return safeStartForegroundService(context, intent)
+        }
+
+        fun startAutoConnect(context: Context): Boolean {
+            val intent = Intent(context, CompanionForegroundService::class.java).apply {
+                action = ACTION_START_AUTO_CONNECT
+            }
+            return safeStartForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, CompanionForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
+        }
+
+        fun stopAutoConnect(context: Context) {
+            val intent = Intent(context, CompanionForegroundService::class.java).apply {
+                action = ACTION_STOP_AUTO_CONNECT
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        private fun safeStartForegroundService(context: Context, intent: Intent): Boolean {
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is ForegroundServiceStartNotAllowedException
+                ) {
+                    Log.w(TAG, "ForegroundServiceStartNotAllowedException: ${e.message}")
+                } else {
+                    Log.w(TAG, "Failed to start CompanionForegroundService: ${e.message}")
+                }
+                false
+            }
         }
     }
 }

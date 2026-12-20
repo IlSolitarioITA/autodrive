@@ -1,12 +1,17 @@
 package com.autodrive.phone
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -48,56 +53,36 @@ class MainActivity : ComponentActivity() {
         runtime = PhoneRuntime.getInstance(applicationContext)
         handleIncomingNavigationIntent(intent)
 
-        // Strict Bluetooth-driven auto-connect on manual app launch:
-        // Only auto-start searching/connecting if target car Bluetooth is currently connected.
-        // Otherwise stay idle in "In attesa del Bluetooth auto (...)" while keeping "Collega ora" available.
+        // Strict Bluetooth-driven auto-connect on manual app launch using live A2DP/HEADSET profile proxies:
+        // If target car Bluetooth is already connected, immediately start CompanionForegroundService.
         lifecycleScope.launch(Dispatchers.IO) {
             val carBtPrefs = runtime.carBluetoothPrefs
             val autoBtEnabled = carBtPrefs.state.value.autoTriggerEnabled
-            val targetBtConnected = carBtPrefs.isAnyTargetBluetoothConnected()
+            val targetBtConnected = carBtPrefs.queryActiveTargetBluetoothConnected()
 
             if (autoBtEnabled && targetBtConnected && runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
-                runCatching { runtime.proxyServer.stop() }
-                runCatching { runtime.connector.disconnectCleanly() }
-                delay(400L)
-
-                val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
-                if (sppCreds != null) {
-                    runtime.preferences.saveWifiConfig(
-                        ssid = sppCreds.ssid,
-                        passphrase = sppCreds.pass,
-                        hostIpOverride = sppCreds.ip,
-                        useExistingWifi = false,
-                    )
-                    CompanionForegroundService.start(
-                        context = this@MainActivity,
-                        ssid = sppCreds.ssid,
-                        passphrase = sppCreds.pass,
-                        hostOverride = sppCreds.ip,
-                        useExistingWifi = false,
-                    )
-                } else {
-                    val saved = runtime.preferences.settings.first()
-                    if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
-                        CompanionForegroundService.start(
-                            context = this@MainActivity,
-                            ssid = saved.wifiSsid,
-                            passphrase = saved.wifiPassphrase,
-                            hostOverride = saved.hostIpOverride,
-                            useExistingWifi = saved.useExistingWifi,
-                        )
-                    }
-                }
+                CompanionForegroundService.startAutoConnect(this@MainActivity)
             }
         }
 
         setContent {
             var bondedBtDevices by remember { mutableStateOf<List<BondedBtDevice>>(emptyList()) }
             var carBtConnected by remember { mutableStateOf(false) }
+            var ignoringBatteryOptimizations by remember {
+                mutableStateOf(isIgnoringBatteryOptimizations())
+            }
+            val lastCrashText = remember { PhoneApplication.readLastCrash(this@MainActivity) }
 
             LaunchedEffect(Unit) {
                 bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
-                carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+                carBtConnected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
+                ignoringBatteryOptimizations = isIgnoringBatteryOptimizations()
+                if (runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
+                    carBtConnected &&
+                    runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
+                ) {
+                    CompanionForegroundService.startAutoConnect(this@MainActivity)
+                }
             }
 
             MaterialTheme(colorScheme = PhoneAutomotiveColorScheme) {
@@ -106,6 +91,7 @@ class MainActivity : ComponentActivity() {
                     carBluetoothFlow = runtime.carBluetoothPrefs.state,
                     bondedBtDevices = bondedBtDevices,
                     carBtConnected = carBtConnected,
+                    ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     connectionStateFlow = runtime.connector.state,
                     proxyStateFlow = runtime.proxyServer.state,
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
@@ -113,14 +99,46 @@ class MainActivity : ComponentActivity() {
                     otaStateFlow = runtime.otaManager.state,
                     onToggleAutoCarBt = { enabled ->
                         runtime.carBluetoothPrefs.setAutoTriggerEnabled(enabled)
+                        if (enabled) {
+                            lifecycleScope.launch {
+                                val connected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
+                                carBtConnected = connected
+                                if (connected && runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
+                                    CompanionForegroundService.startAutoConnect(this@MainActivity)
+                                }
+                            }
+                        }
                     },
                     onToggleTargetCarBtDevice = { dev ->
-                        runtime.carBluetoothPrefs.toggleTargetDevice(dev)
-                        carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+                        val nowSelected = runtime.carBluetoothPrefs.toggleTargetDevice(dev)
+                        lifecycleScope.launch {
+                            val connected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
+                            carBtConnected = connected
+                            if (nowSelected &&
+                                runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
+                                connected &&
+                                runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
+                            ) {
+                                CompanionForegroundService.startAutoConnect(this@MainActivity)
+                            }
+                        }
                     },
                     onRefreshBondedBtDevices = {
                         bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
-                        carBtConnected = runtime.carBluetoothPrefs.isAnyTargetBluetoothConnected()
+                        ignoringBatteryOptimizations = isIgnoringBatteryOptimizations()
+                        lifecycleScope.launch {
+                            val connected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
+                            carBtConnected = connected
+                            if (runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
+                                connected &&
+                                runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
+                            ) {
+                                CompanionForegroundService.startAutoConnect(this@MainActivity)
+                            }
+                        }
+                    },
+                    onRequestIgnoreBatteryOptimizations = {
+                        requestIgnoreBatteryOptimizations()
                     },
                     onSaveConfig = { ssid, passphrase, hostOverride, useExistingWifi ->
                         lifecycleScope.launch {
@@ -162,6 +180,16 @@ class MainActivity : ComponentActivity() {
                             runtime.preferences.saveOtaRepoUrl(repo)
                         }
                     },
+                    onSaveTomTomApiKey = { key ->
+                        lifecycleScope.launch {
+                            runtime.preferences.saveTomTomApiKey(key)
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (key.isBlank()) "TomTom API Key rimossa (fallback OSRM)" else "TomTom API Key salvata",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
                     onCheckOtaUpdates = { repo ->
                         runtime.otaManager.checkForUpdates(repo)
                     },
@@ -174,6 +202,19 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenNotificationAccess = {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    },
+                    hasLastCrash = !lastCrashText.isNullOrBlank(),
+                    onCopyLastCrash = {
+                        val crash = PhoneApplication.readLastCrash(this@MainActivity)
+                        if (!crash.isNullOrBlank()) {
+                            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("AutoDrive Crash", crash))
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Ultimo crash copiato negli appunti",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                 )
             }
@@ -267,6 +308,21 @@ class MainActivity : ComponentActivity() {
         val lat = parts[0].trim().toDoubleOrNull() ?: return null
         val lon = parts[1].trim().toDoubleOrNull() ?: return null
         return lat to lon
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(true)
+    }
+
+    private fun requestIgnoreBatteryOptimizations() {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName"),
+        )
+        runCatching { startActivity(intent) }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        }
     }
 
     private fun requestPhase1Permissions() {
