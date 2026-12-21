@@ -130,6 +130,12 @@ class GoogleMapsLauncher(
     private var routeJob: Job? = null
     @Volatile
     private var lastRerouteMs: Long = 0L
+    @Volatile
+    private var consecutiveOffRouteFixes: Int = 0
+    @Volatile
+    private var latestBearingDegrees: Float? = null
+    @Volatile
+    private var latestSpeedMps: Float = 0f
 
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.SearchResponse>>()
     private val pendingRoutes = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.RouteResponse>>()
@@ -153,6 +159,10 @@ class GoogleMapsLauncher(
                     }
 
                     is AutoMessage.LocationUpdate -> {
+                        if (message.speedMps > 1.0f && message.bearing.isFinite()) {
+                            latestBearingDegrees = message.bearing
+                        }
+                        latestSpeedMps = message.speedMps
                         _state.update {
                             it.copy(
                                 phoneGpsFix = message,
@@ -351,6 +361,7 @@ class GoogleMapsLauncher(
     fun stopNavigationAndReturn() {
         searchJob?.cancel()
         routeJob?.cancel()
+        consecutiveOffRouteFixes = 0
         QuickReturnOverlayService.hide(appContext)
         _state.update {
             it.copy(
@@ -365,7 +376,12 @@ class GoogleMapsLauncher(
         }
     }
 
-    private fun calculateRouteTo(destLabel: String, destLat: Double, destLon: Double) {
+    private fun calculateRouteTo(
+        destLabel: String,
+        destLat: Double,
+        destLon: Double,
+        headingDegrees: Float? = latestBearingDegrees,
+    ) {
         routeJob?.cancel()
         routeJob = scope.launch {
             val startLat = _state.value.currentLat ?: DEFAULT_START_LAT
@@ -376,12 +392,14 @@ class GoogleMapsLauncher(
                 destLat = destLat,
                 destLon = destLon,
                 destLabel = destLabel,
+                headingDegrees = headingDegrees,
             )
             if (route != null) {
+                consecutiveOffRouteFixes = 0
                 _state.update {
                     it.copy(
                         isRouting = false,
-                        activeRoute = route,
+                        activeRoute = route.copy(currentStepIndex = 0),
                         activeDestinationLabel = destLabel,
                         searchError = null,
                         lastActionStatus = "In navigazione verso $destLabel",
@@ -407,17 +425,28 @@ class GoogleMapsLauncher(
             return
         }
 
-        // Check off-route distance (> 50m triggers automatic reroute with 8s cooldown).
+        // Check off-route distance (> 35m for 2 consecutive fixes triggers heading-aware reroute).
         val offRouteMeters = minDistanceToPolylineMeters(lat, lon, route.geometry)
         val now = System.currentTimeMillis()
-        if (offRouteMeters > OFF_ROUTE_THRESHOLD_METERS &&
-            !_state.value.isRouting &&
-            now - lastRerouteMs > REROUTE_COOLDOWN_MS
-        ) {
-            lastRerouteMs = now
-            _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo percorso...") }
-            calculateRouteTo(route.destinationLabel, route.destinationLat, route.destinationLon)
-            return
+        if (offRouteMeters > OFF_ROUTE_THRESHOLD_METERS) {
+            consecutiveOffRouteFixes++
+            if (consecutiveOffRouteFixes >= OFF_ROUTE_CONSECUTIVE_FIXES &&
+                !_state.value.isRouting &&
+                now - lastRerouteMs > REROUTE_COOLDOWN_MS
+            ) {
+                consecutiveOffRouteFixes = 0
+                lastRerouteMs = now
+                _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo percorso nella tua direzione...") }
+                calculateRouteTo(
+                    destLabel = route.destinationLabel,
+                    destLat = route.destinationLat,
+                    destLon = route.destinationLon,
+                    headingDegrees = latestBearingDegrees,
+                )
+                return
+            }
+        } else {
+            consecutiveOffRouteFixes = 0
         }
 
         // Advance current maneuver step and update remaining distance/duration.
@@ -592,7 +621,11 @@ class GoogleMapsLauncher(
         destLat: Double,
         destLon: Double,
         destLabel: String,
+        headingDegrees: Float? = null,
     ): ActiveRoute? = withContext(Dispatchers.IO) {
+        val normalizedHeading = headingDegrees?.takeIf { it.isFinite() }?.let { h ->
+            (((h.toInt()) % 360) + 360) % 360
+        }
         // 1. Primary path: ask :phone over WebSocket (executes directly on 4G/5G in <1s).
         if (server.connectionState.value.status == ServerStatus.CONNECTED) {
             val reqId = UUID.randomUUID().toString()
@@ -606,6 +639,7 @@ class GoogleMapsLauncher(
                         fromLon = startLon,
                         toLat = destLat,
                         toLon = destLon,
+                        headingDegrees = normalizedHeading?.toFloat(),
                     ),
                 )
                 if (sent) {
@@ -621,8 +655,13 @@ class GoogleMapsLauncher(
 
         // 2. Fallback: direct HTTP/proxy call from tablet.
         runCatching {
+            val bearingsParam = if (normalizedHeading != null) {
+                "&bearings=$normalizedHeading,45;"
+            } else {
+                ""
+            }
             val url = "https://router.project-osrm.org/route/v1/driving/" +
-                "$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true"
+                "$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true$bearingsParam"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "AutoDriveHeadunit/1.0")
@@ -1053,7 +1092,8 @@ class GoogleMapsLauncher(
         const val GOOGLE_MAPS_PACKAGE: String = "com.google.android.apps.maps"
         private const val DEFAULT_START_LAT: Double = 45.4642
         private const val DEFAULT_START_LON: Double = 9.1900
-        private const val OFF_ROUTE_THRESHOLD_METERS: Double = 50.0
+        private const val OFF_ROUTE_THRESHOLD_METERS: Double = 35.0
+        private const val OFF_ROUTE_CONSECUTIVE_FIXES: Int = 2
         private const val STEP_ADVANCE_THRESHOLD_METERS: Double = 30.0
         private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
         private const val INCIDENT_ALERT_DISTANCE_METERS: Double = 500.0

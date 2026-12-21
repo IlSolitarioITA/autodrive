@@ -502,7 +502,7 @@ class DualNetworkConnector(
                     it.copy(
                         wifiStatus = WifiLinkStatus.UNAVAILABLE,
                         wsStatus = WsClientStatus.DISCONNECTED,
-                        errorMessage = "Rete '$ssid' non trovata nelle vicinanze (timeout 15s). Verifica l'hotspot sul tablet o abilita 'Usa Wi-Fi già connesso'.",
+                        errorMessage = "Rete '$ssid' non trovata nelle vicinanze (timeout 12s). Verifica l'hotspot sul tablet o abilita 'Usa Wi-Fi già connesso'.",
                     )
                 }
             }
@@ -793,7 +793,7 @@ class DualNetworkConnector(
     companion object {
         const val DEFAULT_GATEWAY_IP: String = "192.168.49.1"
         const val WS_PATH: String = "/ws"
-        private const val WIFI_CONNECT_TIMEOUT_MS: Long = 15_000L
+        private const val WIFI_CONNECT_TIMEOUT_MS: Long = 12_000L
         private const val AUTO_RECONNECT_INTERVAL_MS: Long = 3_000L
         private const val INITIAL_BACKOFF_MS: Long = 3_000L
         private const val MAX_BACKOFF_MS: Long = 3_000L

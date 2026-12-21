@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import androidx.core.content.ContextCompat
@@ -22,8 +24,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * Streams high-priority GPS updates (minTimeMs = 500ms, minDistanceM = 0f) from the phone
- * to the headunit over WebSocket whenever connected, giving smooth highway tracking.
+ * Streams high-priority GPS updates (interval=500ms, minInterval=250ms, maxDelay=0ms zero batching)
+ * from the phone to the headunit over WebSocket (tcpNoDelay=true) whenever connected,
+ * giving real-time highway tracking even with the screen off.
  */
 class PhoneGpsStreamer(
     context: Context,
@@ -40,12 +43,14 @@ class PhoneGpsStreamer(
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (!isStreaming) return
+            val ts = if (location.time > 0L) location.time else System.currentTimeMillis()
             val msg = AutoMessage.LocationUpdate(
                 lat = location.latitude,
                 lon = location.longitude,
                 speedMps = if (location.hasSpeed()) location.speed else 0f,
                 bearing = if (location.hasBearing()) location.bearing else 0f,
                 accuracy = if (location.hasAccuracy()) location.accuracy else 0f,
+                timestampMs = ts,
             )
             scope.launch {
                 connector.send(msg)
@@ -87,13 +92,28 @@ class PhoneGpsStreamer(
         scope.launch(Dispatchers.Main) {
             runCatching {
                 if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    lm.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        MIN_TIME_MS,
-                        MIN_DISTANCE_M,
-                        locationListener,
-                        Looper.getMainLooper(),
-                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val request = LocationRequest.Builder(INTERVAL_MS)
+                            .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                            .setMinUpdateIntervalMillis(MIN_UPDATE_INTERVAL_MS)
+                            .setMaxUpdateDelayMillis(0L)
+                            .setMinUpdateDistanceMeters(MIN_DISTANCE_M)
+                            .build()
+                        lm.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            request,
+                            appContext.mainExecutor,
+                            locationListener,
+                        )
+                    } else {
+                        lm.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            INTERVAL_MS,
+                            MIN_DISTANCE_M,
+                            locationListener,
+                            Looper.getMainLooper(),
+                        )
+                    }
                     lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { last ->
                         val ageMs = System.currentTimeMillis() - last.time
                         if (ageMs in 0..15_000L) {
@@ -115,7 +135,8 @@ class PhoneGpsStreamer(
     }
 
     companion object {
-        private const val MIN_TIME_MS: Long = 500L
+        private const val INTERVAL_MS: Long = 500L
+        private const val MIN_UPDATE_INTERVAL_MS: Long = 250L
         private const val MIN_DISTANCE_M: Float = 0f
     }
 }

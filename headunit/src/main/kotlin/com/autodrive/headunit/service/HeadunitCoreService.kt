@@ -38,6 +38,7 @@ class HeadunitCoreService : Service() {
     private lateinit var runtime: HeadunitRuntime
 
     private val needsPlayUnlockAfterDisconnect = AtomicBoolean(true)
+    private val unlockedForConfirmedCarBt = AtomicBoolean(false)
     private var observersAttached = false
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -175,6 +176,7 @@ class HeadunitCoreService : Service() {
                     updateNotification(wifi, server)
                     if (server.status != ServerStatus.CONNECTED) {
                         needsPlayUnlockAfterDisconnect.set(true)
+                        unlockedForConfirmedCarBt.set(false)
                     }
                 }
         }
@@ -195,26 +197,49 @@ class HeadunitCoreService : Service() {
         }
 
         // Smart MCU Bluetooth unlock:
-        // 1) Right after the phone completes the WebSocket Handshake
-        // 2) Or when the first PLAYING MediaState arrives after a disconnection
-        // (15s debounce is enforced inside McuBluetoothAudioManager).
+        // 1) Right after the phone completes the WebSocket Handshake (without locking 10m cooldown if carBT isn't true yet)
+        // 2) Again as soon as Heartbeat confirms carBluetoothConnected == true while WS is connected
+        // 3) Or when the first PLAYING MediaState arrives after a disconnection
         serviceScope.launch {
             runtime.server.incomingMessages.collect { message ->
                 when (message) {
                     is AutoMessage.Handshake -> {
                         if (message.role == DeviceRole.PHONE) {
+                            val carBtReady = runtime.server.connectionState.value.peerCarBluetoothConnected
+                            if (carBtReady) {
+                                unlockedForConfirmedCarBt.set(true)
+                            }
                             runtime.btAudioManager.unlockMcuAudioChannel(
                                 returnToActivity = MainActivity::class.java,
                                 force = false,
+                                carBtConfirmed = carBtReady,
+                            )
+                        }
+                    }
+
+                    is AutoMessage.Heartbeat -> {
+                        if (message.carBluetoothConnected == true &&
+                            runtime.server.connectionState.value.status == ServerStatus.CONNECTED &&
+                            unlockedForConfirmedCarBt.compareAndSet(false, true)
+                        ) {
+                            runtime.btAudioManager.unlockMcuAudioChannel(
+                                returnToActivity = MainActivity::class.java,
+                                force = false,
+                                carBtConfirmed = true,
                             )
                         }
                     }
 
                     is AutoMessage.MediaState -> {
                         if (message.isPlaying && needsPlayUnlockAfterDisconnect.compareAndSet(true, false)) {
+                            val carBtReady = runtime.server.connectionState.value.peerCarBluetoothConnected
+                            if (carBtReady) {
+                                unlockedForConfirmedCarBt.set(true)
+                            }
                             runtime.btAudioManager.unlockMcuAudioChannel(
                                 returnToActivity = MainActivity::class.java,
                                 force = false,
+                                carBtConfirmed = carBtReady,
                             )
                         }
                     }

@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class BondedBtDevice(
     val address: String,
@@ -27,6 +30,8 @@ data class BondedBtDevice(
 data class CarBluetoothSettings(
     val autoTriggerEnabled: Boolean = true,
     val selectedDevices: List<BondedBtDevice> = emptyList(),
+    val lastBtEventSummary: String = "",
+    val lastAttemptStatus: String = "",
 ) {
     val targetDisplayLabel: String
         get() = when {
@@ -57,6 +62,21 @@ class CarBluetoothPreferences(context: Context) {
     fun isCarBluetoothConnectedCached(): Boolean {
         if (lastKnownTargetConnected) return true
         return isAnyTargetBluetoothConnected()
+    }
+
+    fun recordBtEvent(eventLabel: String, attemptStatus: String? = null) {
+        val hhmm = SimpleDateFormat("HH:mm", Locale.ITALIAN).format(Date())
+        val summary = "$eventLabel $hhmm"
+        val current = _state.value
+        _state.value = current.copy(
+            lastBtEventSummary = summary,
+            lastAttemptStatus = attemptStatus ?: current.lastAttemptStatus,
+        )
+    }
+
+    fun updateAttemptStatus(status: String) {
+        val current = _state.value
+        _state.value = current.copy(lastAttemptStatus = status)
     }
 
     fun setAutoTriggerEnabled(enabled: Boolean) {

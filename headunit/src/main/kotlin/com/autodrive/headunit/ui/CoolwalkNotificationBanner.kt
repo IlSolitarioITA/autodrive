@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.autodrive.headunit.notifications.ActiveNotificationBanner
 import com.autodrive.headunit.notifications.HeadunitNotificationRepository
 
@@ -79,32 +81,33 @@ fun CoolwalkNotificationBannerOverlay(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 760.dp),
+                        .widthIn(max = 840.dp),
                     shape = RoundedCornerShape(24.dp),
-                    color = Color(0xFF1A2233),
-                    shadowElevation = 12.dp,
+                    color = Color(0xF51A2233),
+                    border = BorderStroke(2.dp, appAccentColor(event.appPackage).copy(alpha = 0.85f)),
+                    shadowElevation = 14.dp,
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(appAccentColor(event.appPackage)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = event.appName.take(1).uppercase().ifBlank { "N" },
-                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 20.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
                                 )
@@ -117,13 +120,13 @@ fun CoolwalkNotificationBannerOverlay(
                                 ) {
                                     Text(
                                         text = event.appName,
-                                        style = MaterialTheme.typography.labelMedium,
+                                        fontSize = 14.sp,
                                         color = Color(0xFF8AB4F8),
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
                                         text = "• ${event.title}",
-                                        style = MaterialTheme.typography.titleMedium,
+                                        fontSize = 19.sp,
                                         color = Color.White,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -133,8 +136,8 @@ fun CoolwalkNotificationBannerOverlay(
                                 if (event.text.isNotBlank()) {
                                     Text(
                                         text = event.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.88f),
+                                        fontSize = 17.sp,
+                                        color = Color.White.copy(alpha = 0.92f),
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )

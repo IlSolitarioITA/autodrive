@@ -244,6 +244,7 @@ sealed interface AutoMessage {
         val fromLon: Double,
         val toLat: Double,
         val toLon: Double,
+        val headingDegrees: Float? = null,
     ) : AutoMessage
 
     @Serializable
@@ -304,5 +305,6 @@ sealed interface AutoMessage {
         val speedMps: Float = 0f,
         val bearing: Float = 0f,
         val accuracy: Float = 0f,
+        val timestampMs: Long = 0L,
     ) : AutoMessage
 }

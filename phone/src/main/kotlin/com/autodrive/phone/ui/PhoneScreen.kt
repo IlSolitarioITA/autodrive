@@ -354,6 +354,19 @@ fun PhonePhase1Screen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val diagLine = listOf(
+                                carBtSettings.lastBtEventSummary,
+                                carBtSettings.lastAttemptStatus,
+                            ).filter { it.isNotBlank() }.joinToString(" → ")
+                            if (diagLine.isNotBlank()) {
+                                Text(
+                                    text = diagLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PhoneAutomotivePalette.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Surface(
                             onClick = onRefreshBondedBtDevices,

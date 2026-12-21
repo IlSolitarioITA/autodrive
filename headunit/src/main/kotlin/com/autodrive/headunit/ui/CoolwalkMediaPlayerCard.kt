@@ -303,6 +303,35 @@ private fun CompactMediaContent(
             .fillMaxSize()
             .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
+        // Discreet one-tap "Audio BT" MCU unlock pill on the split card
+        Surface(
+            onClick = onUnlockMcuAudio,
+            shape = CoolwalkPalette.PillShape,
+            color = Color.White.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+            modifier = Modifier.align(Alignment.TopStart),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = CoolwalkIcons.BluetoothAudio,
+                    contentDescription = "Sblocca Audio BT",
+                    tint = accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "Audio BT",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White.copy(alpha = 0.9f),
+                    maxLines = 1,
+                )
+            }
+        }
+
         IconButton(
             onClick = onToggleExpand,
             modifier = Modifier
@@ -520,6 +549,32 @@ private fun ExpandedMediaContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        Surface(
+                            onClick = onUnlockMcuAudio,
+                            shape = CoolwalkPalette.PillShape,
+                            color = Color.White.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = CoolwalkIcons.BluetoothAudio,
+                                    contentDescription = "Sblocca Audio BT",
+                                    tint = accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = "Audio BT",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                         Surface(
                             onClick = {
                                 showLibraryPanel = !showLibraryPanel
@@ -749,38 +804,57 @@ private fun MediaLibrarySideOverlay(
                 }
             }
 
-            // 2 Clean Tabs: In Coda | Cerca & Libreria
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val tabs = listOf(
-                    0 to "In Coda (${libraryState.queueItems.size})",
-                    1 to "Cerca & Libreria",
-                )
-                for ((idx, title) in tabs) {
-                    val selected = activeTab == idx
-                    Surface(
-                        onClick = { activeTab = idx },
-                        shape = CoolwalkPalette.PillShape,
-                        color = if (selected) accent else Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 9.dp, horizontal = 10.dp),
-                            contentAlignment = Alignment.Center,
+            // Tabs: show only working sections (hide library tab completely if browsing is unsupported/empty)
+            val visibleLibraryItems = remember(libraryState.libraryItems) {
+                libraryState.libraryItems.filter { it.isPlayable || it.isBrowsable }
+            }
+            val showLibraryTab = libraryState.supportsBrowsing && visibleLibraryItems.isNotEmpty()
+            LaunchedEffect(showLibraryTab) {
+                if (!showLibraryTab && activeTab == 1) {
+                    activeTab = 0
+                }
+            }
+
+            if (showLibraryTab) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val tabs = listOf(
+                        0 to "In Coda (${libraryState.queueItems.size})",
+                        1 to "Libreria",
+                    )
+                    for ((idx, title) in tabs) {
+                        val selected = activeTab == idx
+                        Surface(
+                            onClick = { activeTab = idx },
+                            shape = CoolwalkPalette.PillShape,
+                            color = if (selected) accent else Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (selected) Color(0xFF0A0D12) else Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Box(
+                                modifier = Modifier.padding(vertical = 9.dp, horizontal = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selected) Color(0xFF0A0D12) else Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
+            } else {
+                Text(
+                    text = "In Coda (${libraryState.queueItems.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                )
             }
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
@@ -891,64 +965,44 @@ private fun MediaLibrarySideOverlay(
                     }
                 }
             } else {
-                // Tab 1: Cerca & Libreria (zero Windows folder icons; only valid playable/browsable cards)
-                val visibleItems = remember(libraryState.libraryItems) {
-                    libraryState.libraryItems.filter { it.isPlayable || it.isBrowsable }
+                // Tab 1: Accessible library cards only (never shows blocked/empty folders)
+                if (libraryState.parentStack.isNotEmpty()) {
+                    Surface(
+                        onClick = onNavigateBack,
+                        shape = CoolwalkPalette.PillShape,
+                        color = Color.White.copy(alpha = 0.08f),
+                    ) {
+                        Text(
+                            text = "← Torna indietro",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
                 }
-
-                if (!libraryState.supportsBrowsing) {
+                if (visibleLibraryItems.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth()
-                            .padding(16.dp),
+                            .fillMaxWidth(),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "Libreria bloccata da ${libraryState.appName.ifBlank { "questa app" }}.\nUsa la barra di ricerca qui sopra o di' \"Ehi Jarvis, metti [canzone]\".",
+                            text = "Nessun brano disponibile qui. Usa la ricerca in alto.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = CoolwalkPalette.TextSecondary,
                             textAlign = TextAlign.Center,
                         )
                     }
                 } else {
-                    if (libraryState.parentStack.isNotEmpty()) {
-                        Surface(
-                            onClick = onNavigateBack,
-                            shape = CoolwalkPalette.PillShape,
-                            color = Color.White.copy(alpha = 0.08f),
-                        ) {
-                            Text(
-                                text = "← Torna indietro",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                            )
-                        }
-                    }
-                    if (visibleItems.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Nessun brano disponibile qui. Usa la ricerca in alto.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = CoolwalkPalette.TextSecondary,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            items(visibleItems, key = { it.mediaId }) { item ->
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(visibleLibraryItems, key = { it.mediaId }) { item ->
                                 Surface(
                                     onClick = {
                                         if (item.isPlayable && !item.isBrowsable) {
@@ -1030,7 +1084,6 @@ private fun MediaLibrarySideOverlay(
                                     }
                                 }
                             }
-                        }
                     }
                 }
             }

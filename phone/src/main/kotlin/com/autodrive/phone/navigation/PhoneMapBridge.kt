@@ -150,13 +150,22 @@ class PhoneMapBridge(
     private suspend fun handleRouteRequest(request: AutoMessage.RouteRequest) {
         val tomtomKey = runCatching { preferences.settings.first().tomtomApiKey.trim() }.getOrDefault("")
 
+        val normalizedHeading = request.headingDegrees?.let { h ->
+            (((h.toInt()) % 360) + 360) % 360
+        }
+
         if (tomtomKey.isNotBlank()) {
             val tomtomResult = runCatching {
                 val encodedKey = URLEncoder.encode(tomtomKey, "UTF-8")
+                val headingParam = if (normalizedHeading != null) {
+                    "&vehicleHeading=$normalizedHeading"
+                } else {
+                    ""
+                }
                 val routingUrl = "https://api.tomtom.com/routing/1/calculateRoute/" +
                     "${request.fromLat},${request.fromLon}:${request.toLat},${request.toLon}/json" +
                     "?traffic=true&routeType=fastest&instructionsType=text&language=it-IT" +
-                    "&sectionType=traffic&sectionType=roadworks&key=$encodedKey"
+                    "&sectionType=traffic&sectionType=roadworks$headingParam&key=$encodedKey"
                 val routingJson = executeCellularGet(routingUrl)
                 val incidentsJson = fetchTomTomIncidentsForRoute(routingJson, encodedKey)
 
@@ -183,9 +192,14 @@ class PhoneMapBridge(
         }
 
         val result = runCatching {
+            val bearingsParam = if (normalizedHeading != null) {
+                "&bearings=$normalizedHeading,45;"
+            } else {
+                ""
+            }
             val url = "https://router.project-osrm.org/route/v1/driving/" +
                 "${request.fromLon},${request.fromLat};${request.toLon},${request.toLat}" +
-                "?overview=full&geometries=geojson&steps=true"
+                "?overview=full&geometries=geojson&steps=true$bearingsParam"
             executeCellularGet(url)
         }
 

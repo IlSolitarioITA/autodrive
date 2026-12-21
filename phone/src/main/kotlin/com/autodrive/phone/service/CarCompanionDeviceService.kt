@@ -19,6 +19,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         if (!runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) return
         if (!runtime.carBluetoothPrefs.matchesTarget(address)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(true)
+        runtime.carBluetoothPrefs.recordBtEvent("BT connesso", "Avvio riconnessione rapida...")
         CompanionForegroundService.startAutoConnect(applicationContext)
     }
 
@@ -30,6 +31,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val name = associationInfo.displayName?.toString()
         if (!runtime.carBluetoothPrefs.matchesTarget(mac, name)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(true)
+        runtime.carBluetoothPrefs.recordBtEvent("BT connesso", "Avvio riconnessione rapida...")
         CompanionForegroundService.startAutoConnect(applicationContext)
     }
 
@@ -39,6 +41,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         if (!runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) return
         if (!runtime.carBluetoothPrefs.matchesTarget(address)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
+        runtime.carBluetoothPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 
@@ -50,6 +53,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         val name = associationInfo.displayName?.toString()
         if (!runtime.carBluetoothPrefs.matchesTarget(mac, name)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
+        runtime.carBluetoothPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 }

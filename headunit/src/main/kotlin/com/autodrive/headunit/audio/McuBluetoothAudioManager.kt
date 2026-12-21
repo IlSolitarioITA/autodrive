@@ -310,6 +310,7 @@ class McuBluetoothAudioManager(
     fun unlockMcuAudioChannel(
         returnToActivity: Class<*>? = returnActivityClass,
         force: Boolean = false,
+        carBtConfirmed: Boolean = true,
     ) {
         val currentState = _state.value
         val mode = currentState.unlockMode
@@ -346,8 +347,11 @@ class McuBluetoothAudioManager(
 
         val now = System.currentTimeMillis()
         val prev = lastUnlockAttemptMs.get()
-        if (!force && now - prev < UNLOCK_COOLDOWN_MS) return
-        lastUnlockAttemptMs.set(now)
+        if (!force && carBtConfirmed && now - prev < UNLOCK_COOLDOWN_MS) return
+        // Do NOT start the 10-minute cooldown until carBluetoothConnected == true (or manual force).
+        if (force || carBtConfirmed) {
+            lastUnlockAttemptMs.set(now)
+        }
 
         scope.launch {
             launchComponentAndReturn(targetPkg, targetAct, returnToActivity)

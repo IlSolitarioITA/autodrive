@@ -109,6 +109,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 private const val MAP_NIGHT_STYLE_URL = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
@@ -128,7 +129,9 @@ private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
 private const val GPS_MAX_ACCURACY_METERS = 25f
 private const val GPS_SMOOTH_ALPHA = 0.35
 private const val BEARING_SMOOTH_ALPHA = 0.30f
-private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 4.17f // ~15 km/h
+private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 2.78f // ~10 km/h
+private const val DEAD_RECKONING_FRAME_MS = 33L // ~30 fps
+private const val DEAD_RECKONING_MAX_MS = 1_200L
 private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
 private const val CAMERA_ANIM_DURATION_MS = 250
 private const val MANUAL_PAN_REALIGN_MS = 8_000L
@@ -206,6 +209,13 @@ fun CoolwalkMapPanel(
     latestActiveRoute = navState.activeRoute
     var latestPhoneGpsReceivedAtMs by remember { mutableLongStateOf(navState.phoneGpsReceivedAtMs) }
     latestPhoneGpsReceivedAtMs = navState.phoneGpsReceivedAtMs
+
+    // Dead-reckoning anchor for 30fps predictive highway interpolation (max 1.2s between fixes)
+    var anchorLat by remember { mutableStateOf(navState.currentLat) }
+    var anchorLon by remember { mutableStateOf(navState.currentLon) }
+    var anchorSpeedMps by remember { mutableFloatStateOf(0f) }
+    var anchorBearingDeg by remember { mutableFloatStateOf(0f) }
+    var anchorReceivedAtMs by remember { mutableLongStateOf(0L) }
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
@@ -326,7 +336,7 @@ fun CoolwalkMapPanel(
             return
         }
 
-        // Disable heavy smoothing above 15 km/h (4.17 m/s) for zero highway lag.
+        // Disable ALL smoothing above 10 km/h (2.78 m/s) for zero highway lag.
         val isMovingFast = speedMps > HIGHWAY_NO_SMOOTH_SPEED_MPS
         val prevLat = lastGpsLat
         val prevLon = lastGpsLon
@@ -341,7 +351,7 @@ fun CoolwalkMapPanel(
             longitude
         }
 
-        // Direct bearing above 15 km/h; light circular smoothing at low speeds (> 1.5 m/s).
+        // Direct bearing above 10 km/h; light circular smoothing at low speeds (> 1.5 m/s).
         if (hasBearing && speedMps > 1.5f) {
             currentBearing = if (isMovingFast) {
                 bearing
@@ -360,6 +370,11 @@ fun CoolwalkMapPanel(
 
         lastGpsLat = displayLat
         lastGpsLon = displayLon
+        anchorLat = displayLat
+        anchorLon = displayLon
+        anchorSpeedMps = speedMps
+        anchorBearingDeg = currentBearing
+        anchorReceivedAtMs = System.currentTimeMillis()
         if (notifyNavState) {
             onUpdateGpsLocation(displayLat, displayLon)
         }
@@ -414,6 +429,62 @@ fun CoolwalkMapPanel(
             durationMs = CAMERA_ANIM_DURATION_MS,
             notifyNavState = false, // GoogleMapsLauncher already updated route progress on receipt
         )
+    }
+
+    // 30fps predictive dead-reckoning interpolation between GPS fixes (max 1.2s) for highway smoothness.
+    LaunchedEffect(anchorReceivedAtMs, anchorSpeedMps, anchorBearingDeg, isTrackingGps) {
+        val baseLat = anchorLat ?: return@LaunchedEffect
+        val baseLon = anchorLon ?: return@LaunchedEffect
+        val speed = anchorSpeedMps
+        val startMs = anchorReceivedAtMs
+        if (startMs <= 0L || speed <= HIGHWAY_NO_SMOOTH_SPEED_MPS) return@LaunchedEffect
+
+        val bearingRad = Math.toRadians(anchorBearingDeg.toDouble())
+        val cosBearing = cos(bearingRad)
+        val sinBearing = sin(bearingRad)
+        val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
+
+        while (true) {
+            delay(DEAD_RECKONING_FRAME_MS)
+            val elapsedMs = System.currentTimeMillis() - startMs
+            if (elapsedMs > DEAD_RECKONING_MAX_MS) break
+
+            val distMeters = speed * (elapsedMs / 1000.0)
+            val predLat = baseLat + (distMeters * cosBearing) / 111_320.0
+            val predLon = baseLon + (distMeters * sinBearing) / lonScale
+            val activeRoute = latestActiveRoute
+            val (renderLat, renderLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
+                snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+            } else {
+                predLat to predLon
+            }
+
+            val map = mapRef ?: continue
+            if (!isMapSafe()) continue
+            mainHandler.post {
+                if (!isMapSafe()) return@post
+                runCatching {
+                    val style = map.style
+                    if (style != null && style.isFullyLoaded) {
+                        renderSnappedCarPuck(style, renderLat, renderLon, activeRoute != null)
+                    }
+                    if (isTrackingGps) {
+                        val targetTilt = if (orientationMode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+                        val targetBearing = if (orientationMode == MapOrientationMode.HEADING_UP) anchorBearingDeg.toDouble() else 0.0
+                        map.moveCamera(
+                            CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(LatLng(renderLat, renderLon))
+                                    .zoom(DRIVING_ZOOM)
+                                    .tilt(targetTilt)
+                                    .bearing(targetBearing)
+                                    .build(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Auto-realign camera 8 seconds after the last manual finger pan/gesture.
@@ -1078,43 +1149,43 @@ private fun TurnByTurnBanner(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Next turn glyph badge
+                // Next turn glyph badge (48dp icon presence)
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF29B6F6).copy(alpha = 0.22f)),
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF29B6F6).copy(alpha = 0.24f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = maneuverArrow,
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         color = Color(0xFF29B6F6),
                     )
                 }
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
                             text = if (isRerouting) "Ricalcolo..." else distanceText,
-                            style = MaterialTheme.typography.titleLarge,
+                            fontSize = 28.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = Color.White,
                         )
                         Text(
                             text = etaText,
-                            style = MaterialTheme.typography.labelMedium,
+                            fontSize = 16.sp,
                             color = Color(0xFF81D4FA),
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1123,17 +1194,18 @@ private fun TurnByTurnBanner(
                     }
                     Text(
                         text = step?.roadName?.ifBlank { step.instruction } ?: route.destinationLabel,
-                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = 20.sp,
+                        lineHeight = 24.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color.White.copy(alpha = 0.92f),
-                        maxLines = 1,
+                        color = Color.White,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (step != null && step.instruction.isNotBlank()) {
+                    if (step != null && step.instruction.isNotBlank() && step.roadName.isNotBlank()) {
                         Text(
                             text = step.instruction,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.68f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.78f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1147,10 +1219,10 @@ private fun TurnByTurnBanner(
                 ) {
                     Text(
                         text = "Termina",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
                 }
             }
@@ -1387,26 +1459,32 @@ private fun IncidentProximityBanner(
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isCritical) Color(0xEB5C1616) else Color(0xEB5A350E),
+        shape = RoundedCornerShape(20.dp),
+        color = if (isCritical) Color(0xF25C1616) else Color(0xF25A350E),
         border = BorderStroke(
-            1.dp,
+            2.dp,
             if (isCritical) Color(0xFFF44336) else Color(0xFFFF9800),
         ),
-        shadowElevation = 6.dp,
+        shadowElevation = 10.dp,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(text = glyph, fontSize = 18.sp)
+            Box(
+                modifier = Modifier.size(34.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = glyph, fontSize = 26.sp)
+            }
             Text(
                 text = "Tra ${formatDistanceMeters(distanceMeters)}: ${incident.description}",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 19.sp,
+                lineHeight = 23.sp,
+                fontWeight = FontWeight.Bold,
                 color = Color.White,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1716,30 +1794,46 @@ private fun enhanceNightRoadContrast(style: Style) {
         val id = layer.id.lowercase()
         when (layer) {
             is LineLayer -> {
+                val isRoadLayer = id.contains("road") ||
+                    id.contains("street") ||
+                    id.contains("highway") ||
+                    id.contains("motorway") ||
+                    id.contains("trunk") ||
+                    id.contains("primary") ||
+                    id.contains("secondary") ||
+                    id.contains("tertiary") ||
+                    id.contains("link") ||
+                    id.contains("tunnel") ||
+                    id.contains("bridge")
+                if (!isRoadLayer) continue
+
                 when {
                     id.contains("motorway") || id.contains("trunk") || id.contains("highway") -> {
                         runCatching {
                             layer.setProperties(
-                                PropertyFactory.lineColor("#60A5FA"),
+                                PropertyFactory.lineColor("#38BDF8"),
+                                PropertyFactory.lineWidth(3.8f),
+                                PropertyFactory.lineOpacity(0.98f),
+                            )
+                        }
+                    }
+
+                    id.contains("primary") || id.contains("major") -> {
+                        runCatching {
+                            layer.setProperties(
+                                PropertyFactory.lineColor("#94A3B8"),
+                                PropertyFactory.lineWidth(3.0f),
                                 PropertyFactory.lineOpacity(0.95f),
                             )
                         }
                     }
 
-                    id.contains("primary") || id.contains("secondary") || id.contains("major") -> {
+                    else -> {
                         runCatching {
                             layer.setProperties(
-                                PropertyFactory.lineColor("#93C5FD"),
-                                PropertyFactory.lineOpacity(0.9f),
-                            )
-                        }
-                    }
-
-                    id.contains("road") || id.contains("street") || id.contains("tertiary") || id.contains("minor") -> {
-                        runCatching {
-                            layer.setProperties(
-                                PropertyFactory.lineColor("#64748B"),
-                                PropertyFactory.lineOpacity(0.88f),
+                                PropertyFactory.lineColor("#6E7B8B"),
+                                PropertyFactory.lineWidth(2.2f),
+                                PropertyFactory.lineOpacity(0.92f),
                             )
                         }
                     }
@@ -1747,12 +1841,13 @@ private fun enhanceNightRoadContrast(style: Style) {
             }
 
             is SymbolLayer -> {
-                if (id.contains("label") || id.contains("road") || id.contains("place") || id.contains("name")) {
+                if (id.contains("road") || id.contains("label") || id.contains("place") || id.contains("name")) {
                     runCatching {
                         layer.setProperties(
-                            PropertyFactory.textColor("#F1F5F9"),
+                            PropertyFactory.textSize(15f),
+                            PropertyFactory.textColor("#FFFFFF"),
                             PropertyFactory.textHaloColor("#0B0E14"),
-                            PropertyFactory.textHaloWidth(1.4f),
+                            PropertyFactory.textHaloWidth(2.0f),
                         )
                     }
                 }

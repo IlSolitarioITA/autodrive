@@ -313,7 +313,7 @@ class MediaBridgeListener :
         val filteredItems = if (request.parentId.isNullOrBlank()) {
             filterValidRootItems(pkg, rawItems)
         } else {
-            rawItems.filter { it.isPlayable || (it.isBrowsable && it.mediaId !in emptyOrFailedBrowsableIds) }
+            filterValidChildren(pkg, rawItems)
         }
 
         // Kick off background indexing of accessible library nodes for Level-1 fuzzy search.
@@ -324,10 +324,38 @@ class MediaBridgeListener :
                 appName = appName,
                 parentId = request.parentId,
                 items = filteredItems,
-                supportsBrowsing = supportsBrowsing,
+                supportsBrowsing = supportsBrowsing && filteredItems.isNotEmpty(),
                 queueItems = queueItems,
             ),
         )
+    }
+
+    private suspend fun filterValidChildren(
+        packageName: String,
+        rawItems: List<MediaLibraryItem>,
+    ): List<MediaLibraryItem> {
+        val result = mutableListOf<MediaLibraryItem>()
+        for (item in rawItems) {
+            if (item.isPlayable) {
+                result.add(item)
+                continue
+            }
+            if (!item.isBrowsable || item.mediaId in emptyOrFailedBrowsableIds) continue
+            if (item.mediaId in nonEmptyBrowsableIds) {
+                result.add(item)
+                continue
+            }
+            val (ok, children) = browseActiveMediaService(packageName, item.mediaId)
+            val playableChildren = children.filter { it.isPlayable }
+            if (ok && playableChildren.isNotEmpty()) {
+                nonEmptyBrowsableIds.add(item.mediaId)
+                cachePlayableItems(playableChildren)
+                result.add(item)
+            } else {
+                emptyOrFailedBrowsableIds.add(item.mediaId)
+            }
+        }
+        return result
     }
 
     private suspend fun filterValidRootItems(
@@ -346,12 +374,33 @@ class MediaBridgeListener :
                 result.add(item)
                 continue
             }
-            // Probe root category quickly to hide empty/inaccessible folders automatically.
+            // Probe root category and verify it actually leads to playable tracks (not empty/blocked subfolders).
             val (ok, children) = browseActiveMediaService(packageName, item.mediaId)
-            val usableChildren = children.filter { it.isPlayable || it.isBrowsable }
-            if (ok && usableChildren.isNotEmpty()) {
+            val playableChildren = children.filter { it.isPlayable }
+            if (ok && playableChildren.isNotEmpty()) {
                 nonEmptyBrowsableIds.add(item.mediaId)
-                cachePlayableItems(usableChildren)
+                cachePlayableItems(playableChildren)
+                result.add(item)
+                continue
+            }
+            val subFolders = children.filter { it.isBrowsable && it.mediaId !in emptyOrFailedBrowsableIds }.take(4)
+            var foundPlayableSub = false
+            if (ok && subFolders.isNotEmpty()) {
+                for (sub in subFolders) {
+                    val (subOk, subChildren) = browseActiveMediaService(packageName, sub.mediaId)
+                    val subPlayable = subChildren.filter { it.isPlayable }
+                    if (subOk && subPlayable.isNotEmpty()) {
+                        nonEmptyBrowsableIds.add(sub.mediaId)
+                        cachePlayableItems(subPlayable)
+                        foundPlayableSub = true
+                        break
+                    } else {
+                        emptyOrFailedBrowsableIds.add(sub.mediaId)
+                    }
+                }
+            }
+            if (foundPlayableSub) {
+                nonEmptyBrowsableIds.add(item.mediaId)
                 result.add(item)
             } else {
                 emptyOrFailedBrowsableIds.add(item.mediaId)
