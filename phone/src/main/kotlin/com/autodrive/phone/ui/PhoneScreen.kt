@@ -15,33 +15,43 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -58,10 +68,16 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.phone.data.BondedBtDevice
@@ -79,7 +95,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class PhoneTab(
+    val label: String,
+    val icon: ImageVector,
+) {
+    HOME("Home", PhoneIcons.Home),
+    AUTO("Auto", PhoneIcons.Car),
+    SETTINGS("Impostazioni", PhoneIcons.Settings),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhonePhase1Screen(
     settingsFlow: Flow<PhoneSettings>,
@@ -112,6 +137,7 @@ fun PhonePhase1Screen(
     onOpenNotificationAccess: () -> Unit,
     hasLastCrash: Boolean = false,
     onCopyLastCrash: () -> Unit = {},
+    onClearLastCrash: () -> Unit = {},
 ) {
     val savedSettings by settingsFlow.collectAsState(initial = PhoneSettings())
     val carBtSettings by carBluetoothFlow.collectAsState()
@@ -121,11 +147,16 @@ fun PhonePhase1Screen(
     val places by placesFlow.collectAsState()
     val otaState by otaStateFlow.collectAsState()
 
+    var activeTab by remember { mutableStateOf(PhoneTab.HOME) }
+    var showBtPickerSheet by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
+
     var destinationInput by remember { mutableStateOf("") }
     var otaRepoInput by remember { mutableStateOf("") }
     var otaRepoInitialized by remember { mutableStateOf(false) }
     var tomtomKeyInput by remember { mutableStateOf("") }
     var tomtomKeyInitialized by remember { mutableStateOf(false) }
+    var tomtomKeyVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings.otaRepoUrl) {
         if (!otaRepoInitialized && savedSettings.otaRepoUrl.isNotBlank()) {
@@ -145,9 +176,8 @@ fun PhonePhase1Screen(
     var passphrase by remember { mutableStateOf("") }
     var hostOverride by remember { mutableStateOf("") }
     var useExistingWifi by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
     var initializedFromStore by remember { mutableStateOf(false) }
-    var wifiCardExpanded by remember { mutableStateOf(true) }
+    var wifiCardExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings) {
         if (!initializedFromStore &&
@@ -184,90 +214,121 @@ fun PhonePhase1Screen(
         focusedTextColor = PhoneAutomotivePalette.TextPrimary,
         unfocusedTextColor = PhoneAutomotivePalette.TextPrimary,
         cursorColor = PhoneAutomotivePalette.AccentCyan,
-        focusedContainerColor = Color(0xFF0F131B),
-        unfocusedContainerColor = Color(0xFF0F131B),
+        focusedContainerColor = Color(0xFF0E131D),
+        unfocusedContainerColor = Color(0xFF0E131D),
     )
 
-    Surface(
+    Scaffold(
         modifier = Modifier.fillMaxSize(),
-        color = PhoneAutomotivePalette.CarbonBackground,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            // 1. Modern Header (single-line title + logo + Permessi badge)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        containerColor = PhoneAutomotivePalette.CarbonBackground,
+        topBar = {
+            Surface(
+                color = PhoneAutomotivePalette.CarbonBackground,
             ) {
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 40.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    AutoDriveBrandBadge(modifier = Modifier.size(36.dp))
-                    Text(
-                        text = "AutoDrive",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = PhoneAutomotivePalette.TextPrimary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        AutoDriveBrandBadge(modifier = Modifier.size(34.dp))
+                        Text(
+                            text = "AutoDrive",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = PhoneAutomotivePalette.TextPrimary,
+                            maxLines = 1,
+                        )
+                    }
 
-                Surface(
-                    onClick = onRequestPermissions,
-                    shape = PhoneAutomotivePalette.PillShape,
-                    color = PhoneAutomotivePalette.CardSurface,
-                    border = PhoneAutomotivePalette.GlassBorder,
-                ) {
-                    Text(
-                        text = "Permessi",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PhoneAutomotivePalette.AccentCyan,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    Surface(
+                        onClick = onRequestPermissions,
+                        shape = PhoneAutomotivePalette.PillShape,
+                        color = PhoneAutomotivePalette.CardSurface,
+                        border = PhoneAutomotivePalette.GlassBorder,
+                    ) {
+                        Text(
+                            text = "Permessi",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PhoneAutomotivePalette.AccentCyan,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = Color(0xFF0F141D),
+                tonalElevation = 0.dp,
+            ) {
+                PhoneTab.entries.forEach { tab ->
+                    val selected = activeTab == tab
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = { activeTab = tab },
+                        icon = {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = PhoneAutomotivePalette.AccentCyan,
+                            selectedTextColor = PhoneAutomotivePalette.AccentCyan,
+                            unselectedIconColor = PhoneAutomotivePalette.TextMuted,
+                            unselectedTextColor = PhoneAutomotivePalette.TextMuted,
+                            indicatorColor = PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.14f),
+                        ),
                     )
                 }
             }
-
-            // Top OTA update banner for Phone app when a newer GitHub Release is available
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // OTA Update banner (shown above tab content if a phone update is available)
             val phoneUpdate = otaState.phoneUpdateAvailable
             if (phoneUpdate != null) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = PhoneAutomotivePalette.CardShape,
                     color = Color(0xFF132A45),
-                    border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.65f)),
+                    border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.55f)),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Nuovo aggiornamento disponibile: v${phoneUpdate.versionName}",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "Aggiornamento disponibile: v${phoneUpdate.versionName}",
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                         )
-                        otaState.phoneUpdateMessage?.let { msg ->
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = PhoneAutomotivePalette.TextSecondary,
-                            )
-                        }
                         if (otaState.phoneUpdateDownloading) {
                             LinearProgressIndicator(
                                 progress = { otaState.phoneUpdateProgress },
@@ -275,24 +336,18 @@ fun PhonePhase1Screen(
                                 trackColor = Color.White.copy(alpha = 0.16f),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(5.dp),
+                                    .height(5.dp)
+                                    .clip(PhoneAutomotivePalette.PillShape),
                             )
                         }
                         Button(
                             onClick = onInstallPhoneUpdate,
                             enabled = !otaState.phoneUpdateDownloading,
+                            shape = PhoneAutomotivePalette.ButtonShape,
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PhoneAutomotivePalette.AccentBlue,
-                                contentColor = Color.White,
-                            ),
                         ) {
                             Text(
-                                text = if (otaState.phoneUpdateDownloading) {
-                                    "Download in corso..."
-                                } else {
-                                    "Aggiorna AutoDrive Telefono"
-                                },
+                                text = if (otaState.phoneUpdateDownloading) "Download in corso..." else "Aggiorna ora",
                                 fontWeight = FontWeight.Bold,
                             )
                         }
@@ -300,48 +355,209 @@ fun PhonePhase1Screen(
                 }
             }
 
-            // 2. Hero Card: Live Connection Status + QR Scan + Connect/Disconnect
-            ConnectionHeroCard(
-                state = state,
-                proxyState = proxyState,
-                heartbeatAge = heartbeatAge,
-                canConnect = useExistingWifi || ssid.isNotBlank(),
-                onScanQr = { showQrScanner = true },
-                onConnect = {
-                    onSaveConfig(ssid, passphrase, hostOverride, useExistingWifi)
-                    onStartService(ssid, passphrase, hostOverride, useExistingWifi)
-                },
-                onDisconnect = onStopService,
-            )
+            when (activeTab) {
+                PhoneTab.HOME -> {
+                    // Tab 1 — Home: Hero Connection Card + Send Destination
+                    ConnectionHeroCard(
+                        state = state,
+                        proxyState = proxyState,
+                        heartbeatAge = heartbeatAge,
+                        canConnect = useExistingWifi || ssid.isNotBlank(),
+                        onScanQr = { showQrScanner = true },
+                        onConnect = {
+                            onSaveConfig(ssid, passphrase, hostOverride, useExistingWifi)
+                            onStartService(ssid, passphrase, hostOverride, useExistingWifi)
+                        },
+                        onDisconnect = onStopService,
+                    )
 
-            // 2b. Compact Target Car Bluetooth Auto-Start/Stop Section
-            DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Invia destinazione all'auto",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PhoneAutomotivePalette.TextPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = destinationInput,
+                            onValueChange = { destinationInput = it },
+                            label = { Text("Indirizzo o luogo") },
+                            singleLine = true,
+                            colors = textFieldColors,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                if (destinationInput.isNotBlank()) {
+                                    onSendDestination(destinationInput)
+                                    destinationInput = ""
+                                }
+                            },
+                            enabled = destinationInput.isNotBlank(),
+                            shape = PhoneAutomotivePalette.ButtonShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PhoneAutomotivePalette.AccentBlue,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                        ) {
+                            Text("Invia all'auto", fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val home = places.firstOrNull { it.category == PlaceCategory.HOME }
+                        val work = places.firstOrNull { it.category == PlaceCategory.WORK }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (home != null && destinationInput.isBlank()) {
+                                        onSendPlace(home)
+                                    } else if (destinationInput.isNotBlank()) {
+                                        onSaveHome(destinationInput)
+                                        destinationInput = ""
+                                    }
+                                },
+                                enabled = home != null || destinationInput.isNotBlank(),
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (home != null) PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f) else PhoneAutomotivePalette.GlassBorderColor,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = if (home != null && destinationInput.isBlank()) "Casa" else "Salva Casa",
+                                    color = if (home != null) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.TextPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (work != null && destinationInput.isBlank()) {
+                                        onSendPlace(work)
+                                    } else if (destinationInput.isNotBlank()) {
+                                        onSaveWork(destinationInput)
+                                        destinationInput = ""
+                                    }
+                                },
+                                enabled = work != null || destinationInput.isNotBlank(),
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (work != null) PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f) else PhoneAutomotivePalette.GlassBorderColor,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = if (work != null && destinationInput.isBlank()) "Lavoro" else "Salva Lavoro",
+                                    color = if (work != null) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.TextPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                PhoneTab.AUTO -> {
+                    // Tab 2 — Auto: Clean Bluetooth Auto Card (ModalBottomSheet picker) + Media & Notifiche
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
-                                text = "Bluetooth Auto per avvio automatico",
+                                text = "Bluetooth Auto",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = PhoneAutomotivePalette.TextPrimary,
                             )
+
+                            // Selected device single row with "Cambia" button
+                            Surface(
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                color = Color(0xFF0E131D),
+                                border = PhoneAutomotivePalette.GlassBorder,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Dispositivo selezionato",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PhoneAutomotivePalette.TextMuted,
+                                        )
+                                        Text(
+                                            text = carBtSettings.selectedDevices.firstOrNull()?.name ?: "Nessuno (qualsiasi BT)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onRefreshBondedBtDevices()
+                                            showBtPickerSheet = true
+                                        },
+                                        shape = PhoneAutomotivePalette.PillShape,
+                                        border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.55f)),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "Cambia",
+                                            color = PhoneAutomotivePalette.AccentCyan,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Avvio automatico con Bluetooth",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                )
+                                Switch(
+                                    checked = carBtSettings.autoTriggerEnabled,
+                                    onCheckedChange = onToggleAutoCarBt,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = PhoneAutomotivePalette.AccentBlue,
+                                    ),
+                                )
+                            }
+
                             val btStatusLine = when {
                                 !carBtSettings.autoTriggerEnabled ->
-                                    "Stato BT Auto: Avvio automatico disattivato (usa Collega ora)"
+                                    "Avvio automatico disattivato"
                                 carBtConnected && state.wsStatus == WsClientStatus.CONNECTED ->
-                                    "Stato BT Auto: Connesso → Collegato al tablet"
+                                    "Connesso → Collegato al tablet"
                                 carBtConnected && state.serviceRunning ->
-                                    "Stato BT Auto: Connesso → Ricerca avviata"
+                                    "Connesso → Ricerca attiva"
                                 carBtConnected ->
-                                    "Stato BT Auto: Connesso → Avvio ricerca..."
+                                    "Connesso → Avvio ricerca..."
                                 state.serviceRunning ->
-                                    "Stato BT Auto: Ricerca manuale attiva"
+                                    "Ricerca manuale attiva"
                                 else ->
-                                    "Stato BT Auto: In attesa di ${carBtSettings.targetDisplayLabel}"
+                                    "In attesa di ${carBtSettings.targetDisplayLabel}"
                             }
                             Text(
                                 text = btStatusLine,
@@ -351,9 +567,8 @@ fun PhonePhase1Screen(
                                 } else {
                                     PhoneAutomotivePalette.TextSecondary
                                 },
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
                             )
+
                             val diagLine = listOf(
                                 carBtSettings.lastBtEventSummary,
                                 carBtSettings.lastAttemptStatus,
@@ -367,608 +582,491 @@ fun PhonePhase1Screen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                        Surface(
-                            onClick = onRefreshBondedBtDevices,
-                            shape = PhoneAutomotivePalette.PillShape,
-                            color = Color.White.copy(alpha = 0.06f),
-                        ) {
-                            Text(
-                                text = "Aggiorna",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = PhoneAutomotivePalette.AccentCyan,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
-                        }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Avvia e ferma ricerca automaticamente col Bluetooth auto",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PhoneAutomotivePalette.TextPrimary,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 8.dp),
-                        )
-                        Switch(
-                            checked = carBtSettings.autoTriggerEnabled,
-                            onCheckedChange = onToggleAutoCarBt,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = PhoneAutomotivePalette.AccentBlue,
-                            ),
-                        )
-                    }
-
-                    if (bondedBtDevices.isEmpty()) {
-                        Text(
-                            text = "Nessun dispositivo Bluetooth abbinato visibile. Concedi il permesso Bluetooth o abbina l'auto dalle Impostazioni.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PhoneAutomotivePalette.TextMuted,
-                        )
-                    } else {
-                        val selectedAddrs = carBtSettings.selectedDevices.map { it.address.uppercase() }.toSet()
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            for (dev in bondedBtDevices) {
-                                val isSelected = dev.address.uppercase() in selectedAddrs
-                                Surface(
-                                    onClick = { onToggleTargetCarBtDevice(dev) },
-                                    shape = PhoneAutomotivePalette.PillShape,
-                                    color = if (isSelected) {
-                                        PhoneAutomotivePalette.AccentBlue
-                                    } else {
-                                        Color.White.copy(alpha = 0.06f)
-                                    },
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isSelected) {
-                                            PhoneAutomotivePalette.AccentCyan
-                                        } else {
-                                            PhoneAutomotivePalette.GlassBorderColor
-                                        },
-                                    ),
+                            if (!ignoringBatteryOptimizations) {
+                                OutlinedButton(
+                                    onClick = onRequestIgnoreBatteryOptimizations,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.65f)),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        text = if (isSelected) "✓ ${dev.name}" else dev.name,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        text = "Disattiva ottimizzazione batteria",
+                                        color = PhoneAutomotivePalette.AccentCyan,
                                     )
                                 }
                             }
                         }
                     }
 
-                    if (!ignoringBatteryOptimizations) {
-                        OutlinedButton(
-                            onClick = onRequestIgnoreBatteryOptimizations,
-                            shape = PhoneAutomotivePalette.ButtonShape,
-                            border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.65f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "Disattiva ottimizzazione batteria",
-                                color = PhoneAutomotivePalette.AccentCyan,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. Collapsible Wi-Fi Credentials Card
-            DarkAutomotiveCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { wifiCardExpanded = !wifiCardExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Credenziali Wi-Fi Tablet",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = PhoneAutomotivePalette.TextPrimary,
-                        )
-                        val summary = when {
-                            useExistingWifi && ssid.isBlank() -> "Usa Wi-Fi già connesso"
-                            ssid.isNotBlank() -> "$ssid${if (hostOverride.isNotBlank()) " • $hostOverride" else ""}"
-                            else -> "Nessuna rete configurata"
-                        }
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = PhoneAutomotivePalette.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Surface(
-                        shape = PhoneAutomotivePalette.PillShape,
-                        color = Color.White.copy(alpha = 0.06f),
-                    ) {
-                        Text(
-                            text = if (wifiCardExpanded) "Nascondi" else "Modifica",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = PhoneAutomotivePalette.AccentCyan,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = wifiCardExpanded) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = ssid,
-                            onValueChange = { ssid = it },
-                            label = { Text("SSID Wi-Fi Tablet") },
-                            singleLine = true,
-                            colors = textFieldColors,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = passphrase,
-                            onValueChange = { passphrase = it },
-                            label = { Text("Passphrase") },
-                            singleLine = true,
-                            colors = textFieldColors,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = hostOverride,
-                            onValueChange = { hostOverride = it },
-                            label = { Text("IP Tablet (opzionale, default auto / 192.168.49.1)") },
-                            singleLine = true,
-                            colors = textFieldColors,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    // Media & Notifiche Card
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "Usa Wi-Fi già connesso",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = PhoneAutomotivePalette.TextPrimary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = useExistingWifi,
-                                onCheckedChange = { checked ->
-                                    useExistingWifi = checked
-                                    onSaveConfig(ssid, passphrase, hostOverride, checked)
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = PhoneAutomotivePalette.CarbonBackground,
-                                    checkedTrackColor = PhoneAutomotivePalette.AccentCyan,
-                                ),
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Media & Notifiche",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                Text(
+                                    text = if (mediaBridgeActive) {
+                                        "Bridge attivo per musica e messaggi"
+                                    } else {
+                                        "Abilita l'accesso notifiche"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                )
+                            }
+                            StatusPill(
+                                label = if (mediaBridgeActive) "Attivo" else "Disattivo",
+                                color = if (mediaBridgeActive) PhoneAutomotivePalette.StatusOnline else PhoneAutomotivePalette.StatusOffline,
                             )
                         }
+                        Spacer(modifier = Modifier.height(12.dp))
                         OutlinedButton(
-                            onClick = {
-                                onSaveConfig(ssid, passphrase, hostOverride, useExistingWifi)
-                                if (ssid.isNotBlank()) wifiCardExpanded = false
-                            },
+                            onClick = onOpenNotificationAccess,
                             shape = PhoneAutomotivePalette.ButtonShape,
-                            border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f)),
+                            border = PhoneAutomotivePalette.GlassBorder,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Salva Credenziali", color = PhoneAutomotivePalette.AccentCyan)
-                        }
-                    }
-                }
-            }
-
-            // 4. Media & Notifications Bridge Card
-            DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Media & Notifiche",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = PhoneAutomotivePalette.TextPrimary,
-                        )
-                        Text(
-                            text = if (mediaBridgeActive) {
-                                "Bridge attivo: controlli musica e risposte rapide pronti"
-                            } else {
-                                "Accesso notifiche richiesto per musica e messaggi"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PhoneAutomotivePalette.TextSecondary,
-                        )
-                    }
-                    StatusPill(
-                        label = if (mediaBridgeActive) "Attivo" else "Richiesto",
-                        color = if (mediaBridgeActive) PhoneAutomotivePalette.StatusOnline else PhoneAutomotivePalette.ErrorRed,
-                    )
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onOpenNotificationAccess,
-                    shape = PhoneAutomotivePalette.ButtonShape,
-                    border = PhoneAutomotivePalette.GlassBorder,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "Impostazioni Accesso Notifiche & Media",
-                        color = PhoneAutomotivePalette.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            // 5. Send Destination to Car Card (full-width primary button + Casa/Lavoro below)
-            DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "Invia destinazione all'auto",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = PhoneAutomotivePalette.TextPrimary,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = destinationInput,
-                    onValueChange = { destinationInput = it },
-                    label = { Text("Indirizzo, luogo o link Google Maps") },
-                    singleLine = true,
-                    colors = textFieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Button(
-                    onClick = {
-                        if (destinationInput.isNotBlank()) {
-                            onSendDestination(destinationInput)
-                            destinationInput = ""
-                        }
-                    },
-                    enabled = destinationInput.isNotBlank(),
-                    shape = PhoneAutomotivePalette.ButtonShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PhoneAutomotivePalette.AccentBlue,
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                ) {
-                    Text("Invia all'auto", fontWeight = FontWeight.SemiBold)
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            if (destinationInput.isNotBlank()) {
-                                onSaveHome(destinationInput)
-                                destinationInput = ""
-                            }
-                        },
-                        enabled = destinationInput.isNotBlank(),
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        border = PhoneAutomotivePalette.GlassBorder,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Salva Casa", maxLines = 1, softWrap = false)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            if (destinationInput.isNotBlank()) {
-                                onSaveWork(destinationInput)
-                                destinationInput = ""
-                            }
-                        },
-                        enabled = destinationInput.isNotBlank(),
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        border = PhoneAutomotivePalette.GlassBorder,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Salva Lavoro", maxLines = 1, softWrap = false)
-                    }
-                }
-
-                val home = places.firstOrNull { it.category == PlaceCategory.HOME }
-                val work = places.firstOrNull { it.category == PlaceCategory.WORK }
-                if (home != null || work != null) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (home != null) {
-                            OutlinedButton(
-                                onClick = { onSendPlace(home) },
-                                shape = PhoneAutomotivePalette.ButtonShape,
-                                border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.4f)),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(
-                                    text = "Vai a Casa",
-                                    color = PhoneAutomotivePalette.AccentCyan,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                        if (work != null) {
-                            OutlinedButton(
-                                onClick = { onSendPlace(work) },
-                                shape = PhoneAutomotivePalette.ButtonShape,
-                                border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.4f)),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(
-                                    text = "Vai al Lavoro",
-                                    color = PhoneAutomotivePalette.AccentCyan,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Preferiti sincronizzati: ${places.size} • Puoi anche condividere un luogo da Google Maps.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PhoneAutomotivePalette.TextMuted,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = tomtomKeyInput,
-                        onValueChange = { tomtomKeyInput = it },
-                        label = { Text("TomTom API Key (gratuita per traffico/lavori)") },
-                        singleLine = true,
-                        colors = textFieldColors,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(
-                        onClick = { onSaveTomTomApiKey(tomtomKeyInput) },
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        border = PhoneAutomotivePalette.GlassBorder,
-                    ) {
-                        Text("Salva", maxLines = 1, softWrap = false)
-                    }
-                }
-            }
-
-            // 6. GitHub OTA Updates Card
-            DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Aggiornamenti OTA GitHub",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PhoneAutomotivePalette.TextPrimary,
-                    )
-                    StatusPill(
-                        label = otaState.status.name,
-                        color = when (otaState.status) {
-                            PhoneOtaStatus.COMPLETED, PhoneOtaStatus.UP_TO_DATE -> PhoneAutomotivePalette.StatusOnline
-                            PhoneOtaStatus.ERROR -> PhoneAutomotivePalette.ErrorRed
-                            else -> PhoneAutomotivePalette.AccentCyan
-                        },
-                    )
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = otaRepoInput,
-                    onValueChange = { otaRepoInput = it },
-                    label = { Text("Repository GitHub (es. utente/autodrive)") },
-                    singleLine = true,
-                    colors = textFieldColors,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onSaveOtaRepo(otaRepoInput) },
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        border = PhoneAutomotivePalette.GlassBorder,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Salva Repo", maxLines = 1, softWrap = false)
-                    }
-                    Button(
-                        onClick = {
-                            onSaveOtaRepo(otaRepoInput)
-                            onCheckOtaUpdates(otaRepoInput)
-                        },
-                        enabled = otaRepoInput.isNotBlank() &&
-                            otaState.status != PhoneOtaStatus.CHECKING &&
-                            otaState.status != PhoneOtaStatus.DOWNLOADING &&
-                            otaState.status != PhoneOtaStatus.TRANSFERRING,
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PhoneAutomotivePalette.AccentBlue,
-                            contentColor = Color.White,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Controlla OTA", maxLines = 1, softWrap = false)
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = otaState.statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PhoneAutomotivePalette.TextSecondary,
-                )
-                if (otaState.tabletVersionRaw != null) {
-                    Text(
-                        text = "Tablet: ${otaState.tabletVersionRaw} • Remoto: ${otaState.remoteVersionName ?: "—"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = PhoneAutomotivePalette.TextMuted,
-                    )
-                }
-                Text(
-                    text = "Telefono locale: v${otaState.phoneLocalVersionName} (${otaState.phoneLocalVersionCode})",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = PhoneAutomotivePalette.TextMuted,
-                )
-                if (otaState.status == PhoneOtaStatus.DOWNLOADING) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { otaState.downloadProgress },
-                        color = PhoneAutomotivePalette.AccentCyan,
-                        trackColor = Color.White.copy(alpha = 0.12f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(PhoneAutomotivePalette.PillShape),
-                    )
-                }
-                if (otaState.status == PhoneOtaStatus.TRANSFERRING) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { otaState.transferProgress },
-                        color = PhoneAutomotivePalette.StatusOnline,
-                        trackColor = Color.White.copy(alpha = 0.12f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(PhoneAutomotivePalette.PillShape),
-                    )
-                }
-
-                val phoneUpdate = otaState.phoneUpdateAvailable
-                if (phoneUpdate != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = onInstallPhoneUpdate,
-                        enabled = !otaState.phoneUpdateDownloading,
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PhoneAutomotivePalette.AccentCyan,
-                            contentColor = PhoneAutomotivePalette.CarbonBackground,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                    ) {
-                        Text(
-                            text = if (otaState.phoneUpdateDownloading) {
-                                "Download App Telefono..."
-                            } else {
-                                "Aggiorna App Telefono (v${phoneUpdate.versionName})"
-                            },
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-                if (otaState.phoneUpdateDownloading) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { otaState.phoneUpdateProgress },
-                        color = PhoneAutomotivePalette.AccentCyan,
-                        trackColor = Color.White.copy(alpha = 0.12f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(PhoneAutomotivePalette.PillShape),
-                    )
-                }
-                otaState.phoneUpdateMessage?.let { msg ->
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = PhoneAutomotivePalette.AccentCyan,
-                    )
-                }
-            }
-
-            // 7. Crash Diagnostics Card (visible only if last_crash.txt exists)
-            if (hasLastCrash) {
-                DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Diagnostica Crash",
+                                text = "Apri Accesso Notifiche",
+                                color = PhoneAutomotivePalette.TextPrimary,
+                            )
+                        }
+                    }
+                }
+
+                PhoneTab.SETTINGS -> {
+                    // Tab 3 — Impostazioni: Wi-Fi, TomTom (masked), OTA, Crash Diagnostics
+                    DarkAutomotiveCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { wifiCardExpanded = !wifiCardExpanded },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Credenziali Wi-Fi Tablet",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                val summary = when {
+                                    useExistingWifi && ssid.isBlank() -> "Usa Wi-Fi già connesso"
+                                    ssid.isNotBlank() -> "$ssid${if (hostOverride.isNotBlank()) " • $hostOverride" else ""}"
+                                    else -> "Nessuna rete configurata"
+                                }
+                                Text(
+                                    text = summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Surface(
+                                shape = PhoneAutomotivePalette.PillShape,
+                                color = Color.White.copy(alpha = 0.06f),
+                            ) {
+                                Text(
+                                    text = if (wifiCardExpanded) "Chiudi" else "Modifica",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = PhoneAutomotivePalette.AccentCyan,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = wifiCardExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = ssid,
+                                    onValueChange = { ssid = it },
+                                    label = { Text("SSID Wi-Fi Tablet") },
+                                    singleLine = true,
+                                    colors = textFieldColors,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = passphrase,
+                                    onValueChange = { passphrase = it },
+                                    label = { Text("Passphrase") },
+                                    singleLine = true,
+                                    colors = textFieldColors,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = hostOverride,
+                                    onValueChange = { hostOverride = it },
+                                    label = { Text("IP Tablet (opzionale)") },
+                                    singleLine = true,
+                                    colors = textFieldColors,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Usa Wi-Fi già connesso",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = PhoneAutomotivePalette.TextPrimary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(
+                                        checked = useExistingWifi,
+                                        onCheckedChange = { checked ->
+                                            useExistingWifi = checked
+                                            onSaveConfig(ssid, passphrase, hostOverride, checked)
+                                        },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = PhoneAutomotivePalette.CarbonBackground,
+                                            checkedTrackColor = PhoneAutomotivePalette.AccentCyan,
+                                        ),
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        onSaveConfig(ssid, passphrase, hostOverride, useExistingWifi)
+                                        wifiCardExpanded = false
+                                    },
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Salva Credenziali", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // TomTom API Key Card (masked by default with eye toggle)
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Navigazione & Traffico (TomTom)",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PhoneAutomotivePalette.ErrorRed,
+                                color = PhoneAutomotivePalette.TextPrimary,
                             )
-                            Text(
-                                text = "È stato salvato lo stacktrace dell'ultimo arresto anomalo.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = PhoneAutomotivePalette.TextSecondary,
+                            OutlinedTextField(
+                                value = tomtomKeyInput,
+                                onValueChange = { tomtomKeyInput = it },
+                                label = { Text("TomTom API Key") },
+                                singleLine = true,
+                                visualTransformation = if (tomtomKeyVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { tomtomKeyVisible = !tomtomKeyVisible }) {
+                                        Icon(
+                                            imageVector = if (tomtomKeyVisible) PhoneIcons.EyeOff else PhoneIcons.Eye,
+                                            contentDescription = if (tomtomKeyVisible) "Nascondi chiave" else "Mostra chiave",
+                                            tint = PhoneAutomotivePalette.TextSecondary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                },
+                                colors = textFieldColors,
+                                modifier = Modifier.fillMaxWidth(),
                             )
+                            Button(
+                                onClick = { onSaveTomTomApiKey(tomtomKeyInput) },
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PhoneAutomotivePalette.AccentBlue,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Salva API Key", fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = onCopyLastCrash,
-                            shape = PhoneAutomotivePalette.ButtonShape,
-                            border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.65f)),
-                        ) {
-                            Text(
-                                text = "Copia ultimo crash",
-                                color = PhoneAutomotivePalette.ErrorRed,
-                                maxLines = 1,
-                                softWrap = false,
+                    }
+
+                    // GitHub OTA Updates Card
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Aggiornamenti OTA GitHub",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                StatusPill(
+                                    label = otaState.status.name,
+                                    color = when (otaState.status) {
+                                        PhoneOtaStatus.COMPLETED, PhoneOtaStatus.UP_TO_DATE -> PhoneAutomotivePalette.StatusOnline
+                                        PhoneOtaStatus.ERROR -> PhoneAutomotivePalette.ErrorRed
+                                        else -> PhoneAutomotivePalette.AccentCyan
+                                    },
+                                )
+                            }
+                            OutlinedTextField(
+                                value = otaRepoInput,
+                                onValueChange = { otaRepoInput = it },
+                                label = { Text("Repository GitHub") },
+                                singleLine = true,
+                                colors = textFieldColors,
+                                modifier = Modifier.fillMaxWidth(),
                             )
+                            Text(
+                                text = "Locale: v${otaState.phoneLocalVersionName} (${otaState.phoneLocalVersionCode}) • Remoto: ${otaState.remoteVersionName ?: "—"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = PhoneAutomotivePalette.TextMuted,
+                            )
+                            if (otaState.status == PhoneOtaStatus.DOWNLOADING) {
+                                LinearProgressIndicator(
+                                    progress = { otaState.downloadProgress },
+                                    color = PhoneAutomotivePalette.AccentCyan,
+                                    trackColor = Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(PhoneAutomotivePalette.PillShape),
+                                )
+                            }
+                            if (otaState.status == PhoneOtaStatus.TRANSFERRING) {
+                                LinearProgressIndicator(
+                                    progress = { otaState.transferProgress },
+                                    color = PhoneAutomotivePalette.StatusOnline,
+                                    trackColor = Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(PhoneAutomotivePalette.PillShape),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onSaveOtaRepo(otaRepoInput) },
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    border = PhoneAutomotivePalette.GlassBorder,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Salva Repo", maxLines = 1)
+                                }
+                                Button(
+                                    onClick = {
+                                        onSaveOtaRepo(otaRepoInput)
+                                        onCheckOtaUpdates(otaRepoInput)
+                                    },
+                                    enabled = otaRepoInput.isNotBlank() &&
+                                        otaState.status != PhoneOtaStatus.CHECKING &&
+                                        otaState.status != PhoneOtaStatus.DOWNLOADING &&
+                                        otaState.status != PhoneOtaStatus.TRANSFERRING,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Controlla OTA", maxLines = 1)
+                                }
+                            }
+                            if (otaState.statusMessage.isNotBlank()) {
+                                Text(
+                                    text = otaState.statusMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                )
+                            }
+                        }
+                    }
+
+                    // Discreet red Crash Diagnostics Card (visible ONLY when last_crash.txt exists)
+                    if (hasLastCrash) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = PhoneAutomotivePalette.CardShape,
+                            color = Color(0xFF23131A),
+                            border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.45f)),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "Diagnostica Crash",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.ErrorRed,
+                                )
+                                Text(
+                                    text = "È stato registrato un arresto anomalo recente.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onCopyLastCrash,
+                                        shape = PhoneAutomotivePalette.ButtonShape,
+                                        border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.65f)),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = "Copia ultimo crash",
+                                            color = PhoneAutomotivePalette.ErrorRed,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Button(
+                                        onClick = onClearLastCrash,
+                                        shape = PhoneAutomotivePalette.ButtonShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF3A1A25),
+                                            contentColor = Color(0xFFFF8BA0),
+                                        ),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = "Pulisci log",
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Scrollable ModalBottomSheet for selecting paired car Bluetooth device
+    if (showBtPickerSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showBtPickerSheet = false },
+            sheetState = sheetState,
+            containerColor = PhoneAutomotivePalette.CardSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Scegli Bluetooth Auto",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    TextButton(onClick = onRefreshBondedBtDevices) {
+                        Text("Aggiorna", color = PhoneAutomotivePalette.AccentCyan)
+                    }
+                }
+
+                if (bondedBtDevices.isEmpty()) {
+                    Text(
+                        text = "Nessun dispositivo Bluetooth abbinato disponibile.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PhoneAutomotivePalette.TextMuted,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                } else {
+                    val selectedAddrs = carBtSettings.selectedDevices.map { it.address.uppercase() }.toSet()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(bondedBtDevices, key = { it.address }) { dev ->
+                            val isSelected = dev.address.uppercase() in selectedAddrs
+                            Surface(
+                                onClick = {
+                                    onToggleTargetCarBtDevice(dev)
+                                    showBtPickerSheet = false
+                                },
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                color = if (isSelected) {
+                                    PhoneAutomotivePalette.AccentBlue.copy(alpha = 0.24f)
+                                } else {
+                                    Color(0xFF0E131D)
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.GlassBorderColor,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = dev.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = dev.address,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = PhoneAutomotivePalette.TextMuted,
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Text(
+                                            text = "Attivo",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = PhoneAutomotivePalette.AccentCyan,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
@@ -1006,7 +1104,7 @@ private fun ConnectionHeroCard(
 
     val statusLabel = when {
         isConnected -> "Connesso"
-        isSearching -> "In ricerca..."
+        isSearching -> "In attesa..."
         else -> "Disconnesso"
     }
     val statusColor = when {
@@ -1035,7 +1133,7 @@ private fun ConnectionHeroCard(
             color = if (isConnected) {
                 PhoneAutomotivePalette.StatusOnline.copy(alpha = 0.35f)
             } else {
-                PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.22f)
+                PhoneAutomotivePalette.GlassBorderColor
             },
         ),
     ) {
@@ -1052,7 +1150,7 @@ private fun ConnectionHeroCard(
                 )
                 .padding(16.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1060,14 +1158,14 @@ private fun ConnectionHeroCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(statusColor.copy(alpha = haloAlpha)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(16.dp)
+                                .size(18.dp)
                                 .clip(CircleShape)
                                 .background(statusColor),
                         )
@@ -1076,17 +1174,17 @@ private fun ConnectionHeroCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = statusLabel,
-                            style = MaterialTheme.typography.titleLarge,
+                            style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
                             color = PhoneAutomotivePalette.TextPrimary,
                         )
                         Text(
                             text = if (isConnected) {
-                                "${state.peerName ?: "AutoDrive Tablet"} • Ping $heartbeatAge"
+                                "${state.peerName ?: "AutoDrive Tablet"} • $heartbeatAge"
                             } else if (isSearching) {
                                 "Connessione a ${state.wifiGatewayIp}..."
                             } else {
-                                "Inquadra il QR sul tablet o premi Collega"
+                                "Pronto al collegamento"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = PhoneAutomotivePalette.TextSecondary,
@@ -1096,7 +1194,7 @@ private fun ConnectionHeroCard(
                     }
                 }
 
-                // Live telemetry metrics row: 4G/5G, Proxy, Ping RTT
+                // Compact telemetry pills: 4G/5G, Proxy, Ping
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1108,13 +1206,13 @@ private fun ConnectionHeroCard(
                         modifier = Modifier.weight(1f),
                     )
                     MetricBadge(
-                        title = "Proxy :8766",
-                        value = if (proxyState.running) "Attivo (${proxyState.activeConnections})" else "Spento",
+                        title = "Proxy",
+                        value = if (proxyState.running) "Attivo" else "Spento",
                         accent = if (proxyState.running) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.TextMuted,
                         modifier = Modifier.weight(1f),
                     )
                     MetricBadge(
-                        title = "Ping RTT",
+                        title = "Ping",
                         value = state.lastPingRttMs?.let { "${it} ms" } ?: "—",
                         accent = PhoneAutomotivePalette.TextPrimary,
                         modifier = Modifier.weight(1f),
@@ -1126,49 +1224,31 @@ private fun ConnectionHeroCard(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
                         color = PhoneAutomotivePalette.ErrorRed,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
                 HorizontalDivider(color = PhoneAutomotivePalette.GlassBorderColor)
 
-                // Primary Hero Actions: Scansiona QR Tablet + Collega / Disconnetti
+                // Primary action: Collega / Disconnetti; Secondary: Scansiona QR
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Button(
-                        onClick = onScanQr,
-                        shape = PhoneAutomotivePalette.ButtonShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PhoneAutomotivePalette.AccentCyan,
-                            contentColor = PhoneAutomotivePalette.CarbonBackground,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = "Scansiona QR Tablet",
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-
                     if (state.serviceRunning) {
-                        OutlinedButton(
+                        Button(
                             onClick = onDisconnect,
                             shape = PhoneAutomotivePalette.ButtonShape,
-                            border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.6f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                            modifier = Modifier.weight(0.85f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF3A1A25),
+                                contentColor = PhoneAutomotivePalette.ErrorRed,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
                         ) {
-                            Text(
-                                text = "Disconnetti",
-                                color = PhoneAutomotivePalette.ErrorRed,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                            Text("Disconnetti", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     } else {
                         Button(
@@ -1179,16 +1259,28 @@ private fun ConnectionHeroCard(
                                 containerColor = PhoneAutomotivePalette.AccentBlue,
                                 contentColor = Color.White,
                             ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                            modifier = Modifier.weight(0.85f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
                         ) {
-                            Text(
-                                text = "Collega",
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                            Text("Collega", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onScanQr,
+                        shape = PhoneAutomotivePalette.ButtonShape,
+                        border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                    ) {
+                        Text(
+                            text = "Scansiona QR",
+                            color = PhoneAutomotivePalette.AccentCyan,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
@@ -1205,8 +1297,8 @@ private fun MetricBadge(
 ) {
     Surface(
         modifier = modifier,
-        shape = PhoneAutomotivePalette.ButtonShape,
-        color = Color(0xFF0E121B),
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF0E131D),
         border = PhoneAutomotivePalette.GlassBorder,
     ) {
         Column(
@@ -1247,7 +1339,6 @@ private fun StatusPill(
             fontWeight = FontWeight.SemiBold,
             color = color,
             maxLines = 1,
-            softWrap = false,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
@@ -1306,5 +1397,157 @@ private fun AutoDriveBrandBadge(modifier: Modifier = Modifier) {
             }
             drawPath(path = arrowPath, brush = gradient)
         }
+    }
+}
+
+private object PhoneIcons {
+    val Home: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneHome",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = SolidColor(Color.White),
+            ) {
+                moveTo(12f, 3f)
+                lineTo(4f, 9f)
+                verticalLineTo(20f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(14f)
+                horizontalLineTo(14.5f)
+                verticalLineTo(20f)
+                horizontalLineTo(20f)
+                verticalLineTo(9f)
+                close()
+            }
+        }.build()
+    }
+
+    val Car: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneCar",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5f, 11f)
+                lineTo(6.8f, 6.2f)
+                curveTo(7.1f, 5.5f, 7.8f, 5f, 8.6f, 5f)
+                horizontalLineTo(15.4f)
+                curveTo(16.2f, 5f, 16.9f, 5.5f, 17.2f, 6.2f)
+                lineTo(19f, 11f)
+                verticalLineTo(17f)
+                horizontalLineTo(5f)
+                close()
+                moveTo(4f, 17f)
+                verticalLineTo(19f)
+                horizontalLineTo(7f)
+                verticalLineTo(17f)
+                moveTo(17f, 17f)
+                verticalLineTo(19f)
+                horizontalLineTo(20f)
+                verticalLineTo(17f)
+            }
+        }.build()
+    }
+
+    val Settings: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneSettings",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 15.5f)
+                arcTo(3.5f, 3.5f, 0f, true, false, 12f, 8.5f)
+                arcTo(3.5f, 3.5f, 0f, true, false, 12f, 15.5f)
+                moveTo(12f, 3f)
+                verticalLineTo(5.5f)
+                moveTo(12f, 18.5f)
+                verticalLineTo(21f)
+                moveTo(3f, 12f)
+                horizontalLineTo(5.5f)
+                moveTo(18.5f, 12f)
+                horizontalLineTo(21f)
+                moveTo(5.6f, 5.6f)
+                lineTo(7.4f, 7.4f)
+                moveTo(16.6f, 16.6f)
+                lineTo(18.4f, 18.4f)
+                moveTo(18.4f, 5.6f)
+                lineTo(16.6f, 7.4f)
+                moveTo(7.4f, 16.6f)
+                lineTo(5.6f, 18.4f)
+            }
+        }.build()
+    }
+
+    val Eye: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneEye",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(2f, 12f)
+                curveTo(4.5f, 7f, 8f, 5f, 12f, 5f)
+                curveTo(16f, 5f, 19.5f, 7f, 22f, 12f)
+                curveTo(19.5f, 17f, 16f, 19f, 12f, 19f)
+                curveTo(8f, 19f, 4.5f, 17f, 2f, 12f)
+                close()
+                moveTo(12f, 15f)
+                arcTo(3f, 3f, 0f, true, false, 12f, 9f)
+                arcTo(3f, 3f, 0f, true, false, 12f, 15f)
+            }
+        }.build()
+    }
+
+    val EyeOff: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneEyeOff",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(2f, 12f)
+                curveTo(4.5f, 7f, 8f, 5f, 12f, 5f)
+                curveTo(16f, 5f, 19.5f, 7f, 22f, 12f)
+                curveTo(19.5f, 17f, 16f, 19f, 12f, 19f)
+                curveTo(8f, 19f, 4.5f, 17f, 2f, 12f)
+                close()
+                moveTo(4f, 4f)
+                lineTo(20f, 20f)
+            }
+        }.build()
     }
 }

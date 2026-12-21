@@ -42,5 +42,12 @@ class PhoneApplication : Application() {
                 }
             }.getOrNull()
         }
+
+        fun clearLastCrash(context: Context): Boolean {
+            return runCatching {
+                val file = File(context.applicationContext.filesDir, CRASH_FILE_NAME)
+                if (file.exists()) file.delete() else true
+            }.getOrDefault(false)
+        }
     }
 }

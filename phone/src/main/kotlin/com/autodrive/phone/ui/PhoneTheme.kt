@@ -8,9 +8,9 @@ import androidx.compose.ui.unit.dp
 
 object PhoneAutomotivePalette {
     val CarbonBackground = Color(0xFF0B0E14)
-    val CardSurface = Color(0xFF151922)
-    val CardSurfaceAlt = Color(0xFF1B212E)
-    val GlassBorderColor = Color.White.copy(alpha = 0.08f)
+    val CardSurface = Color(0xFF141923)
+    val CardSurfaceAlt = Color(0xFF1A2230)
+    val GlassBorderColor = Color(0xFF1F2937)
     val GlassBorder = BorderStroke(1.dp, GlassBorderColor)
     val AccentCyan = Color(0xFF00D2FF)
     val AccentBlue = Color(0xFF2979FF)

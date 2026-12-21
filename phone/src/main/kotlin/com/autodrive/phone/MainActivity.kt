@@ -101,7 +101,9 @@ class MainActivity : ComponentActivity() {
             var ignoringBatteryOptimizations by remember {
                 mutableStateOf(isIgnoringBatteryOptimizations())
             }
-            val lastCrashText = remember { PhoneApplication.readLastCrash(this@MainActivity) }
+            var hasLastCrash by remember {
+                mutableStateOf(!PhoneApplication.readLastCrash(this@MainActivity).isNullOrBlank())
+            }
 
             LaunchedEffect(Unit) {
                 bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
@@ -236,7 +238,7 @@ class MainActivity : ComponentActivity() {
                     onOpenNotificationAccess = {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     },
-                    hasLastCrash = !lastCrashText.isNullOrBlank(),
+                    hasLastCrash = hasLastCrash,
                     onCopyLastCrash = {
                         val crash = PhoneApplication.readLastCrash(this@MainActivity)
                         if (!crash.isNullOrBlank()) {
@@ -248,6 +250,15 @@ class MainActivity : ComponentActivity() {
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
+                    },
+                    onClearLastCrash = {
+                        PhoneApplication.clearLastCrash(this@MainActivity)
+                        hasLastCrash = false
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Log crash eliminato",
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     },
                 )
             }

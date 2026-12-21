@@ -32,6 +32,7 @@ import com.autodrive.protocol.MediaLibraryItem
 import com.autodrive.protocol.MediaQueueItem
 import com.autodrive.protocol.NotificationActionType
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,7 +73,8 @@ class MediaBridgeListener :
         val artist: String,
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     private lateinit var runtime: PhoneRuntime
     private lateinit var audioManager: AudioManager
@@ -195,8 +197,10 @@ class MediaBridgeListener :
         if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val isCall = notification.category == Notification.CATEGORY_CALL
-        val isMediaNotif = notification.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true ||
-            (activeController != null && pkg == activeController?.packageName && sbn.isOngoing)
+        val isMediaNotif = runCatching {
+            notification.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true ||
+                (activeController != null && pkg == activeController?.packageName && sbn.isOngoing)
+        }.getOrDefault(false)
         if (isMediaNotif) {
             pushCurrentMediaState(forceIncludeArtwork = false)
             return
@@ -215,11 +219,15 @@ class MediaBridgeListener :
             notification.category == Notification.CATEGORY_MESSAGE
         if (!isAllowedApp) return
 
-        val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
-        val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
-        val text = (bigText ?: rawText).orEmpty()
+        val (title, text) = try {
+            val extras = notification.extras ?: return
+            val t = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+            val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+            t to (bigText ?: rawText).orEmpty()
+        } catch (_: Throwable) {
+            return
+        }
         if (title.isBlank() && text.isBlank()) return
 
         val replyAction = findReplyAction(notification)
@@ -964,73 +972,77 @@ class MediaBridgeListener :
 
     private fun pushCurrentMediaState(forceIncludeArtwork: Boolean) {
         scope.launch {
-            val controller = activeController
-            val metadata = controller?.metadata
-            val playback = controller?.playbackState
+            try {
+                val controller = activeController
+                val metadata = controller?.metadata
+                val playback = controller?.playbackState
 
-            val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
-            val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-                ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
-                ?: ""
-            val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
-            val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)
-                ?.coerceAtLeast(0L) ?: 0L
+                val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+                val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                    ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                    ?: ""
+                val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+                val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)
+                    ?.coerceAtLeast(0L) ?: 0L
 
-            val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
-            val positionMs = computeCurrentPositionMs(playback, durationMs)
+                val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
+                val positionMs = computeCurrentPositionMs(playback, durationMs)
 
-            val titleChanged = title != lastTitle
-            val bitmap = extractArtworkBitmap(controller, metadata)
-            val currentArtHash = bitmap?.let { computeArtworkHash(it) } ?: 0L
+                val titleChanged = title != lastTitle
+                val bitmap = extractArtworkBitmap(controller, metadata)
+                val currentArtHash = bitmap?.let { computeArtworkHash(it) } ?: 0L
 
-            val artworkToSend: String? = when {
-                titleChanged -> {
-                    lastTitle = title
-                    scheduleArtworkRechecks()
-                    if (bitmap != null && currentArtHash != 0L && currentArtHash != lastArtworkHash) {
+                val artworkToSend: String? = when {
+                    titleChanged -> {
+                        lastTitle = title
+                        scheduleArtworkRechecks()
+                        if (bitmap != null && currentArtHash != 0L && currentArtHash != lastArtworkHash) {
+                            val encoded = encodeArtworkBase64(bitmap)
+                            lastArtworkHash = currentArtHash
+                            lastSentArtworkHash = currentArtHash
+                            cachedArtworkBase64 = encoded
+                            encoded
+                        } else {
+                            // New cover not ready yet (or still showing previous track's bitmap): clear immediately.
+                            cachedArtworkBase64 = null
+                            lastSentArtworkHash = 0L
+                            ""
+                        }
+                    }
+
+                    bitmap != null && currentArtHash != 0L && currentArtHash != lastSentArtworkHash -> {
                         val encoded = encodeArtworkBase64(bitmap)
                         lastArtworkHash = currentArtHash
                         lastSentArtworkHash = currentArtHash
                         cachedArtworkBase64 = encoded
                         encoded
-                    } else {
-                        // New cover not ready yet (or still showing previous track's bitmap): clear immediately.
-                        cachedArtworkBase64 = null
-                        lastSentArtworkHash = 0L
-                        ""
                     }
+
+                    forceIncludeArtwork -> cachedArtworkBase64
+                    else -> null
                 }
 
-                bitmap != null && currentArtHash != 0L && currentArtHash != lastSentArtworkHash -> {
-                    val encoded = encodeArtworkBase64(bitmap)
-                    lastArtworkHash = currentArtHash
-                    lastSentArtworkHash = currentArtHash
-                    cachedArtworkBase64 = encoded
-                    encoded
-                }
+                val volume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val isFavorite = localFavoriteOverride ?: resolveFavoriteState(metadata)
 
-                forceIncludeArtwork -> cachedArtworkBase64
-                else -> null
+                val stateMessage = AutoMessage.MediaState(
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    isPlaying = isPlaying,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    artworkBase64 = artworkToSend,
+                    volume = volume,
+                    maxVolume = maxVolume,
+                    isFavorite = isFavorite,
+                )
+
+                runtime.connector.send(stateMessage)
+            } catch (_: Throwable) {
+                // Guard against vendor ArrayMap / RemoteException / Binder errors on Dispatchers.IO.
             }
-
-            val volume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val isFavorite = localFavoriteOverride ?: resolveFavoriteState(metadata)
-
-            val stateMessage = AutoMessage.MediaState(
-                title = title,
-                artist = artist,
-                album = album,
-                isPlaying = isPlaying,
-                positionMs = positionMs,
-                durationMs = durationMs,
-                artworkBase64 = artworkToSend,
-                volume = volume,
-                maxVolume = maxVolume,
-                isFavorite = isFavorite,
-            )
-
-            runtime.connector.send(stateMessage)
         }
     }
 
@@ -1068,43 +1080,59 @@ class MediaBridgeListener :
         controller: MediaController?,
         metadata: MediaMetadata?,
     ): Bitmap? {
-        val fromMetadata = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-        if (fromMetadata != null) return fromMetadata
+        return try {
+            val fromMetadata = metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+            if (fromMetadata != null) return fromMetadata
 
-        return extractNotificationLargeIcon(controller)
+            extractNotificationLargeIcon(controller)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun extractNotificationLargeIcon(controller: MediaController?): Bitmap? {
-        val activeNotifs = runCatching { activeNotifications }.getOrNull() ?: return null
-        val targetPkg = controller?.packageName
-        val mediaSbn = activeNotifs.firstOrNull { sbn ->
-            val extras = sbn.notification?.extras ?: return@firstOrNull false
-            val hasMediaSession = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
-            val matchesPkg = targetPkg != null && sbn.packageName == targetPkg
-            (matchesPkg && (hasMediaSession || sbn.isOngoing))
-        } ?: activeNotifs.firstOrNull { sbn ->
-            sbn.notification?.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true
-        } ?: return null
+        return try {
+            val activeNotifs = runCatching { activeNotifications }.getOrNull() ?: return null
+            val targetPkg = controller?.packageName
+            val mediaSbn = activeNotifs.firstOrNull { sbn ->
+                runCatching {
+                    val extras = sbn.notification?.extras ?: return@runCatching false
+                    val hasMediaSession = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+                    val matchesPkg = targetPkg != null && sbn.packageName == targetPkg
+                    matchesPkg && (hasMediaSession || sbn.isOngoing)
+                }.getOrDefault(false)
+            } ?: activeNotifs.firstOrNull { sbn ->
+                runCatching {
+                    sbn.notification?.extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true
+                }.getOrDefault(false)
+            } ?: return null
 
-        val notification = mediaSbn.notification ?: return null
-        val largeIcon = notification.getLargeIcon()
-        if (largeIcon != null) {
-            val drawable = runCatching { largeIcon.loadDrawable(applicationContext) }.getOrNull()
-            if (drawable != null) {
-                return drawableToBitmap(drawable)
+            val notification = mediaSbn.notification ?: return null
+            val largeIcon = runCatching { notification.getLargeIcon() }.getOrNull()
+            if (largeIcon != null) {
+                val drawable = runCatching { largeIcon.loadDrawable(applicationContext) }.getOrNull()
+                if (drawable != null) {
+                    return drawableToBitmap(drawable)
+                }
             }
+
+            val extras = notification.extras ?: return null
+            val extraBitmap = runCatching {
+                extras.getParcelable<Bitmap>(Notification.EXTRA_LARGE_ICON)
+            }.getOrNull()
+            if (extraBitmap != null) return extraBitmap
+
+            val extraIcon = runCatching {
+                extras.getParcelable<android.graphics.drawable.Icon>(Notification.EXTRA_LARGE_ICON)
+            }.getOrNull()
+            val extraDrawable = extraIcon?.let { runCatching { it.loadDrawable(applicationContext) }.getOrNull() }
+            extraDrawable?.let { drawableToBitmap(it) }
+        } catch (_: Throwable) {
+            null
         }
-
-        val extras = notification.extras ?: return null
-        val extraBitmap = extras.getParcelable<Bitmap>(Notification.EXTRA_LARGE_ICON)
-        if (extraBitmap != null) return extraBitmap
-
-        val extraIcon = extras.getParcelable<android.graphics.drawable.Icon>(Notification.EXTRA_LARGE_ICON)
-        val extraDrawable = extraIcon?.let { runCatching { it.loadDrawable(applicationContext) }.getOrNull() }
-        return extraDrawable?.let { drawableToBitmap(it) }
     }
 
     private fun drawableToBitmap(drawable: android.graphics.drawable.Drawable): Bitmap? {
