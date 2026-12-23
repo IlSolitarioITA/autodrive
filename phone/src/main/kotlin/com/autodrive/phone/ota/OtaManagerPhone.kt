@@ -842,7 +842,19 @@ class OtaManagerPhone(
         targetFile: File,
         onProgress: (Float) -> Unit,
     ) {
-        val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        val parentDir = targetFile.parentFile
+        if (parentDir != null && !parentDir.exists()) {
+            parentDir.mkdirs()
+        }
+        if (parentDir != null && !parentDir.exists()) {
+            throw IllegalStateException("Impossibile creare la cartella OTA: ${parentDir.absolutePath}")
+        }
+
+        val tempFile = File(parentDir, "${targetFile.name}.part")
+        if (tempFile.exists()) {
+            tempFile.delete()
+        }
+
         val request = Request.Builder()
             .url(apkUrl)
             .header("User-Agent", "AutoDrive-Phone-OTA")
@@ -855,6 +867,16 @@ class OtaManagerPhone(
             val body = response.body ?: throw IllegalStateException("Empty APK response body")
             val totalLength = body.contentLength()
             var downloaded = 0L
+
+            if (parentDir != null && !parentDir.exists()) {
+                parentDir.mkdirs()
+            }
+            if (parentDir != null && !parentDir.exists()) {
+                throw IllegalStateException("Cartella OTA non disponibile: ${parentDir.absolutePath}")
+            }
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
 
             body.byteStream().use { input ->
                 FileOutputStream(tempFile).use { output ->
@@ -873,6 +895,9 @@ class OtaManagerPhone(
             }
         }
 
+        if (parentDir != null && !parentDir.exists()) {
+            parentDir.mkdirs()
+        }
         if (targetFile.exists()) targetFile.delete()
         if (!tempFile.renameTo(targetFile)) {
             tempFile.copyTo(targetFile, overwrite = true)
