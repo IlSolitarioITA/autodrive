@@ -1457,6 +1457,7 @@ private fun VolumeControlBar(
                 isDragging = false
             },
             valueRange = 0f..safeMax.toFloat(),
+            steps = (safeMax - 1).coerceAtLeast(0),
             colors = SliderDefaults.colors(
                 thumbColor = accent,
                 activeTrackColor = accent,

@@ -212,6 +212,12 @@ sealed interface AutoMessage {
     ) : AutoMessage
 
     @Serializable
+    @SerialName("trigger_voice_command")
+    data class TriggerVoiceCommand(
+        val timestamp: Long = 0L,
+    ) : AutoMessage
+
+    @Serializable
     @SerialName("voice_transcript")
     data class VoiceTranscript(
         val text: String,

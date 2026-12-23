@@ -5,7 +5,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -44,11 +47,13 @@ class PhoneRemoteMicStreamer(
     private val connector: DualNetworkConnector,
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     private var streamJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     @Volatile
     private var micMode: VoiceMicMode = VoiceMicMode.PHONE
@@ -73,14 +78,13 @@ class PhoneRemoteMicStreamer(
                     }
 
                     is AutoMessage.VoiceMicControl -> {
-                        wakeStreamRequested = message.active
-                        if (message.active && !speechRecognitionActive) {
-                            startStreaming()
-                        } else if (!message.active) {
-                            stopStreaming()
-                        }
+                        // Continuous background PCM/Vosk wake-word streaming disabled;
+                        // voice assistant uses on-demand native Google SpeechRecognizer.
+                        wakeStreamRequested = false
+                        stopStreaming()
                     }
 
+                    is AutoMessage.TriggerVoiceCommand,
                     is AutoMessage.TriggerManualVoiceListen -> {
                         startNativeSpeechRecognition()
                     }
@@ -121,7 +125,8 @@ class PhoneRemoteMicStreamer(
             return
         }
 
-        // Pause wake-word PCM AudioRecord while SpeechRecognizer owns the microphone.
+        // Pause/duck music temporarily via transient audio focus while listening.
+        requestTransientDuckFocus()
         speechRecognitionActive = true
         stopStreaming()
 
@@ -274,12 +279,33 @@ class PhoneRemoteMicStreamer(
         }
     }
 
+    private fun requestTransientDuckFocus() {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .build()
+        audioFocusRequest = request
+        runCatching { audioManager.requestAudioFocus(request) }
+    }
+
+    private fun abandonTransientDuckFocus() {
+        audioFocusRequest?.let { req ->
+            runCatching { audioManager.abandonAudioFocusRequest(req) }
+        }
+        audioFocusRequest = null
+    }
+
     private fun destroySpeechRecognizerOnMain() {
         runCatching {
             speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         }
         speechRecognizer = null
+        abandonTransientDuckFocus()
     }
 
     private fun resumeWakeStreamIfRequested() {

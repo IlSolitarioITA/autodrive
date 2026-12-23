@@ -11,6 +11,7 @@ import android.location.LocationRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
@@ -24,9 +25,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * Streams high-priority GPS updates (interval=500ms, minInterval=250ms, maxDelay=0ms zero batching)
- * from the phone to the headunit over WebSocket (tcpNoDelay=true) whenever connected,
- * giving real-time highway tracking even with the screen off.
+ * Zero-latency GPS streamer on `:phone`.
+ * Uses direct LocationManager.GPS_PROVIDER (minTimeMs = 200L, minDistanceM = 0f, maxUpdateDelayMillis = 0L),
+ * discards fixes older than 2000ms using elapsedRealtimeNanos(), and sends LocationUpdate immediately
+ * over WebSocket (tcpNoDelay = true) with zero debounce or throttling.
  */
 class PhoneGpsStreamer(
     context: Context,
@@ -43,6 +45,10 @@ class PhoneGpsStreamer(
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (!isStreaming) return
+            // Discard stale fixes older than 2000ms using monotonic elapsedRealtimeNanos().
+            val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+            if (ageNanos > MAX_FIX_AGE_NANOS) return
+
             val ts = if (location.time > 0L) location.time else System.currentTimeMillis()
             val msg = AutoMessage.LocationUpdate(
                 lat = location.latitude,
@@ -135,8 +141,9 @@ class PhoneGpsStreamer(
     }
 
     companion object {
-        private const val INTERVAL_MS: Long = 500L
-        private const val MIN_UPDATE_INTERVAL_MS: Long = 250L
+        private const val INTERVAL_MS: Long = 200L
+        private const val MIN_UPDATE_INTERVAL_MS: Long = 200L
         private const val MIN_DISTANCE_M: Float = 0f
+        private const val MAX_FIX_AGE_NANOS: Long = 2_000_000_000L // 2000ms
     }
 }

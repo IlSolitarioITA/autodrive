@@ -3,6 +3,10 @@ package com.autodrive.phone.media
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -26,6 +30,7 @@ import android.util.Base64
 import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.data.PhoneSettings
 import com.autodrive.phone.network.WsClientStatus
+import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.MediaLibraryItem
@@ -82,6 +87,7 @@ class MediaBridgeListener :
 
     private var activeController: MediaController? = null
     private var volumeReceiverRegistered: Boolean = false
+    private var bluetoothReceiverRegistered: Boolean = false
     private var mediaBrowser: MediaBrowserCompat? = null
     private var mediaBrowserPackage: String? = null
     private val indexedLibraryTracks = CopyOnWriteArrayList<IndexedTrack>()
@@ -142,6 +148,58 @@ class MediaBridgeListener :
         }
     }
 
+    /**
+     * Dynamic Bluetooth receiver hosted inside the OS-kept-alive NotificationListenerService.
+     * Bypasses Samsung/OEM background wake restrictions so car BT ignition triggers auto-connect reliably.
+     */
+    private val carBluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val action = intent.action ?: return
+            val isConnectedEvent = when (action) {
+                BluetoothDevice.ACTION_ACL_CONNECTED -> true
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                -> intent.getIntExtra(
+                    BluetoothProfile.EXTRA_STATE,
+                    BluetoothProfile.STATE_DISCONNECTED,
+                ) == BluetoothProfile.STATE_CONNECTED
+                else -> false
+            }
+            val isDisconnectedEvent = when (action) {
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> true
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+                -> intent.getIntExtra(
+                    BluetoothProfile.EXTRA_STATE,
+                    BluetoothProfile.STATE_DISCONNECTED,
+                ) == BluetoothProfile.STATE_DISCONNECTED
+                else -> false
+            }
+            if (!isConnectedEvent && !isDisconnectedEvent) return
+
+            val btDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+
+            val carBtPrefs = runtime.carBluetoothPrefs
+            if (!carBtPrefs.state.value.autoTriggerEnabled) return
+            if (!carBtPrefs.matchesTargetDevice(btDevice)) return
+
+            if (isConnectedEvent) {
+                carBtPrefs.setLastKnownTargetConnected(true)
+                carBtPrefs.recordBtEvent("BT connesso", "Avvio riconnessione rapida...")
+                CompanionForegroundService.startAutoConnect(applicationContext)
+            } else {
+                carBtPrefs.setLastKnownTargetConnected(false)
+                carBtPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+                CompanionForegroundService.stopAutoConnect(applicationContext)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         runtime = PhoneRuntime.getInstance(applicationContext)
@@ -149,6 +207,7 @@ class MediaBridgeListener :
         mediaSessionManager =
             getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
 
+        registerCarBluetoothReceiver()
         observeAllowedPackages()
         observeIncomingCommands()
         observeWebSocketReconnects()
@@ -174,6 +233,7 @@ class MediaBridgeListener :
 
     override fun onDestroy() {
         _listenerConnected.value = false
+        unregisterCarBluetoothReceiver()
         unregisterMediaSessionListener()
         unregisterVolumeReceiver()
         disconnectMediaBrowser()
@@ -1210,6 +1270,31 @@ class MediaBridgeListener :
         if (!volumeReceiverRegistered) return
         runCatching { unregisterReceiver(volumeReceiver) }
         volumeReceiverRegistered = false
+    }
+
+    private fun registerCarBluetoothReceiver() {
+        if (bluetoothReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(carBluetoothReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(carBluetoothReceiver, filter)
+            }
+            bluetoothReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterCarBluetoothReceiver() {
+        if (!bluetoothReceiverRegistered) return
+        runCatching { unregisterReceiver(carBluetoothReceiver) }
+        bluetoothReceiverRegistered = false
     }
 
     companion object {

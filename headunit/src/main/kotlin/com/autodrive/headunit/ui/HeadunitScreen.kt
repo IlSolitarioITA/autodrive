@@ -716,34 +716,6 @@ private fun AudioVoiceSettingsPane(
     onUnlockMcuAudio: () -> Unit,
 ) {
     SettingsSectionCard(
-        title = "Controllo Slider Volume",
-        subtitle = "Scegli se la barra volume regola il Bluetooth A2DP del telefono o l'audio locale del tablet.",
-    ) {
-        SettingsSegmentedRow(
-            options = listOf(
-                VolumeControlTarget.PHONE_BLUETOOTH to "Bluetooth Telefono (Consigliato)",
-                VolumeControlTarget.LOCAL_TABLET to "Locale Tablet",
-            ),
-            selected = volumeControlTarget,
-            onSelect = onSelectVolumeControlTarget,
-        )
-    }
-
-    SettingsSectionCard(
-        title = "Microfono Assistente \"Ehi Jarvis\"",
-        subtitle = "In modalità Smartphone sfrutta i microfoni con cancellazione rumore del telefono e il riconoscimento nativo Android.",
-    ) {
-        SettingsSegmentedRow(
-            options = listOf(
-                VoiceMicSource.SMARTPHONE to "Smartphone (Consigliato)",
-                VoiceMicSource.TABLET to "Tablet Auto",
-            ),
-            selected = voiceMicSource,
-            onSelect = onSelectVoiceMicSource,
-        )
-    }
-
-    SettingsSectionCard(
         title = "Sblocco Audio Bluetooth Auto (MCU)",
         subtitle = "Alcune autoradio Android richiedono l'avvio iniziale dell'app Musica Bluetooth per aprire il canale A2DP.",
     ) {

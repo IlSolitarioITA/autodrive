@@ -10,7 +10,9 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.Choreographer
 import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -130,12 +132,34 @@ private const val GPS_MAX_ACCURACY_METERS = 25f
 private const val GPS_SMOOTH_ALPHA = 0.35
 private const val BEARING_SMOOTH_ALPHA = 0.30f
 private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 2.78f // ~10 km/h
-private const val DEAD_RECKONING_FRAME_MS = 33L // ~30 fps
-private const val DEAD_RECKONING_MAX_MS = 1_200L
+private const val DEAD_RECKONING_MAX_MS = 1_000L // max 1.0s linear interpolation between fixes
 private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
 private const val CAMERA_ANIM_DURATION_MS = 250
 private const val MANUAL_PAN_REALIGN_MS = 8_000L
 private const val ROAD_SNAP_MAX_METERS = 25.0
+
+/**
+ * Plain non-Compose state holder for zero-overhead native MapLibre puck & camera updates.
+ * Driven by a Choreographer frame callback (30-60fps) between GPS fixes without triggering
+ * Compose recompositions.
+ */
+private class NativeMapTracker(
+    initialLat: Double?,
+    initialLon: Double?,
+) {
+    @Volatile var lastLat: Double? = initialLat
+    @Volatile var lastLon: Double? = initialLon
+    @Volatile var currentBearing: Float = 0f
+    @Volatile var anchorLat: Double? = initialLat
+    @Volatile var anchorLon: Double? = initialLon
+    @Volatile var anchorSpeedMps: Float = 0f
+    @Volatile var anchorBearingDeg: Float = 0f
+    @Volatile var anchorElapsedMs: Long = 0L
+    @Volatile var latestPhoneGpsReceivedAtMs: Long = 0L
+    @Volatile var latestActiveRoute: ActiveRoute? = null
+    @Volatile var isTrackingGps: Boolean = true
+    @Volatile var orientationMode: MapOrientationMode = MapOrientationMode.HEADING_UP
+}
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
   "version": 8,
@@ -203,19 +227,18 @@ fun CoolwalkMapPanel(
     var lastManualGestureMs by remember { mutableLongStateOf(0L) }
     var orientationMode by remember { mutableStateOf(MapOrientationMode.HEADING_UP) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
-    var lastGpsLat by remember { mutableStateOf(navState.currentLat) }
-    var lastGpsLon by remember { mutableStateOf(navState.currentLon) }
-    var latestActiveRoute by remember { mutableStateOf(navState.activeRoute) }
-    latestActiveRoute = navState.activeRoute
-    var latestPhoneGpsReceivedAtMs by remember { mutableLongStateOf(navState.phoneGpsReceivedAtMs) }
-    latestPhoneGpsReceivedAtMs = navState.phoneGpsReceivedAtMs
 
-    // Dead-reckoning anchor for 30fps predictive highway interpolation (max 1.2s between fixes)
-    var anchorLat by remember { mutableStateOf(navState.currentLat) }
-    var anchorLon by remember { mutableStateOf(navState.currentLon) }
-    var anchorSpeedMps by remember { mutableFloatStateOf(0f) }
-    var anchorBearingDeg by remember { mutableFloatStateOf(0f) }
-    var anchorReceivedAtMs by remember { mutableLongStateOf(0L) }
+    // Non-Compose holder: high-frequency GPS updates NEVER trigger Compose recompositions.
+    val nativeTracker = remember {
+        NativeMapTracker(
+            initialLat = navState.currentLat,
+            initialLon = navState.currentLon,
+        )
+    }
+    nativeTracker.latestActiveRoute = navState.activeRoute
+    nativeTracker.latestPhoneGpsReceivedAtMs = navState.phoneGpsReceivedAtMs
+    nativeTracker.isTrackingGps = isTrackingGps
+    nativeTracker.orientationMode = orientationMode
 
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
@@ -314,7 +337,7 @@ fun CoolwalkMapPanel(
                     }
                     enableGpsTrackingIfPermitted(context, map, style)
                     renderRouteOnStyle(style, activeRoute)
-                    renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, activeRoute != null)
+                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, activeRoute != null)
                 }
             }
         }
@@ -338,8 +361,8 @@ fun CoolwalkMapPanel(
 
         // Disable ALL smoothing above 10 km/h (2.78 m/s) for zero highway lag.
         val isMovingFast = speedMps > HIGHWAY_NO_SMOOTH_SPEED_MPS
-        val prevLat = lastGpsLat
-        val prevLon = lastGpsLon
+        val prevLat = nativeTracker.lastLat
+        val prevLon = nativeTracker.lastLon
         val smoothLat = if (!isMovingFast && prevLat != null) {
             prevLat + GPS_SMOOTH_ALPHA * (latitude - prevLat)
         } else {
@@ -353,28 +376,28 @@ fun CoolwalkMapPanel(
 
         // Direct bearing above 10 km/h; light circular smoothing at low speeds (> 1.5 m/s).
         if (hasBearing && speedMps > 1.5f) {
-            currentBearing = if (isMovingFast) {
+            nativeTracker.currentBearing = if (isMovingFast) {
                 bearing
             } else {
-                smoothBearing(currentBearing, bearing, BEARING_SMOOTH_ALPHA)
+                smoothBearing(nativeTracker.currentBearing, bearing, BEARING_SMOOTH_ALPHA)
             }
         }
 
         // Snap-to-route (< 25m) when a navigation route is active.
-        val activeRoute = latestActiveRoute
+        val activeRoute = nativeTracker.latestActiveRoute
         val (displayLat, displayLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
             snapToRouteIfClose(smoothLat, smoothLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
         } else {
             smoothLat to smoothLon
         }
 
-        lastGpsLat = displayLat
-        lastGpsLon = displayLon
-        anchorLat = displayLat
-        anchorLon = displayLon
-        anchorSpeedMps = speedMps
-        anchorBearingDeg = currentBearing
-        anchorReceivedAtMs = System.currentTimeMillis()
+        nativeTracker.lastLat = displayLat
+        nativeTracker.lastLon = displayLon
+        nativeTracker.anchorLat = displayLat
+        nativeTracker.anchorLon = displayLon
+        nativeTracker.anchorSpeedMps = speedMps
+        nativeTracker.anchorBearingDeg = nativeTracker.currentBearing
+        nativeTracker.anchorElapsedMs = SystemClock.elapsedRealtime()
         if (notifyNavState) {
             onUpdateGpsLocation(displayLat, displayLon)
         }
@@ -383,20 +406,28 @@ fun CoolwalkMapPanel(
         if (map != null && isMapSafe()) {
             mainHandler.post {
                 if (!isMapSafe()) return@post
-                val style = map.style
-                if (style != null && style.isFullyLoaded) {
-                    renderSnappedCarPuck(style, displayLat, displayLon, activeRoute != null)
+                runCatching {
+                    val style = map.style
+                    if (style != null && style.isFullyLoaded) {
+                        renderSnappedCarPuck(style, displayLat, displayLon, activeRoute != null)
+                    }
+                    // Direct moveCamera() for zero accumulated animation lag.
+                    if (nativeTracker.isTrackingGps) {
+                        val mode = nativeTracker.orientationMode
+                        val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+                        val targetBearing = if (mode == MapOrientationMode.HEADING_UP) nativeTracker.currentBearing.toDouble() else 0.0
+                        map.moveCamera(
+                            CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(LatLng(displayLat, displayLon))
+                                    .zoom(DRIVING_ZOOM)
+                                    .tilt(targetTilt)
+                                    .bearing(targetBearing)
+                                    .build(),
+                            ),
+                        )
+                    }
                 }
-            }
-            if (isTrackingGps) {
-                animateToDrivingCamera(
-                    map = map,
-                    lat = displayLat,
-                    lon = displayLon,
-                    mode = orientationMode,
-                    bearingDeg = currentBearing,
-                    durationMs = durationMs,
-                )
             }
         }
     }
@@ -431,59 +462,69 @@ fun CoolwalkMapPanel(
         )
     }
 
-    // 30fps predictive dead-reckoning interpolation between GPS fixes (max 1.2s) for highway smoothness.
-    LaunchedEffect(anchorReceivedAtMs, anchorSpeedMps, anchorBearingDeg, isTrackingGps) {
-        val baseLat = anchorLat ?: return@LaunchedEffect
-        val baseLon = anchorLon ?: return@LaunchedEffect
-        val speed = anchorSpeedMps
-        val startMs = anchorReceivedAtMs
-        if (startMs <= 0L || speed <= HIGHWAY_NO_SMOOTH_SPEED_MPS) return@LaunchedEffect
+    // Native Choreographer 30-60fps linear dead-reckoning loop OUTSIDE Compose (zero recompositions).
+    DisposableEffect(Unit) {
+        val choreographer = Choreographer.getInstance()
+        val frameCallback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                val speed = nativeTracker.anchorSpeedMps
+                val startMs = nativeTracker.anchorElapsedMs
+                val baseLat = nativeTracker.anchorLat
+                val baseLon = nativeTracker.anchorLon
+                val map = mapRef
 
-        val bearingRad = Math.toRadians(anchorBearingDeg.toDouble())
-        val cosBearing = cos(bearingRad)
-        val sinBearing = sin(bearingRad)
-        val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
+                if (map != null &&
+                    isMapSafe() &&
+                    baseLat != null &&
+                    baseLon != null &&
+                    startMs > 0L &&
+                    speed > HIGHWAY_NO_SMOOTH_SPEED_MPS
+                ) {
+                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    if (elapsedMs in 1..DEAD_RECKONING_MAX_MS) {
+                        val dtSec = elapsedMs / 1000.0
+                        val distMeters = speed * dtSec
+                        val bearingDeg = nativeTracker.anchorBearingDeg
+                        val bearingRad = Math.toRadians(bearingDeg.toDouble())
+                        val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
+                        val predLat = baseLat + (distMeters * cos(bearingRad)) / 111_320.0
+                        val predLon = baseLon + (distMeters * sin(bearingRad)) / lonScale
+                        val activeRoute = nativeTracker.latestActiveRoute
+                        val (renderLat, renderLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
+                            snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+                        } else {
+                            predLat to predLon
+                        }
 
-        while (true) {
-            delay(DEAD_RECKONING_FRAME_MS)
-            val elapsedMs = System.currentTimeMillis() - startMs
-            if (elapsedMs > DEAD_RECKONING_MAX_MS) break
-
-            val distMeters = speed * (elapsedMs / 1000.0)
-            val predLat = baseLat + (distMeters * cosBearing) / 111_320.0
-            val predLon = baseLon + (distMeters * sinBearing) / lonScale
-            val activeRoute = latestActiveRoute
-            val (renderLat, renderLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
-                snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
-            } else {
-                predLat to predLon
-            }
-
-            val map = mapRef ?: continue
-            if (!isMapSafe()) continue
-            mainHandler.post {
-                if (!isMapSafe()) return@post
-                runCatching {
-                    val style = map.style
-                    if (style != null && style.isFullyLoaded) {
-                        renderSnappedCarPuck(style, renderLat, renderLon, activeRoute != null)
-                    }
-                    if (isTrackingGps) {
-                        val targetTilt = if (orientationMode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
-                        val targetBearing = if (orientationMode == MapOrientationMode.HEADING_UP) anchorBearingDeg.toDouble() else 0.0
-                        map.moveCamera(
-                            CameraUpdateFactory.newCameraPosition(
-                                CameraPosition.Builder()
-                                    .target(LatLng(renderLat, renderLon))
-                                    .zoom(DRIVING_ZOOM)
-                                    .tilt(targetTilt)
-                                    .bearing(targetBearing)
-                                    .build(),
-                            ),
-                        )
+                        runCatching {
+                            val style = map.style
+                            if (style != null && style.isFullyLoaded) {
+                                renderSnappedCarPuck(style, renderLat, renderLon, activeRoute != null)
+                            }
+                            if (nativeTracker.isTrackingGps) {
+                                val mode = nativeTracker.orientationMode
+                                val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+                                val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+                                map.moveCamera(
+                                    CameraUpdateFactory.newCameraPosition(
+                                        CameraPosition.Builder()
+                                            .target(LatLng(renderLat, renderLon))
+                                            .zoom(DRIVING_ZOOM)
+                                            .tilt(targetTilt)
+                                            .bearing(targetBearing)
+                                            .build(),
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
+                choreographer.postFrameCallback(this)
             }
+        }
+        choreographer.postFrameCallback(frameCallback)
+        onDispose {
+            choreographer.removeFrameCallback(frameCallback)
         }
     }
 
@@ -494,8 +535,8 @@ fun CoolwalkMapPanel(
             isTrackingGps = true
             animateToDrivingCamera(
                 map = mapRef,
-                lat = lastGpsLat ?: navState.currentLat,
-                lon = lastGpsLon ?: navState.currentLon,
+                lat = nativeTracker.lastLat ?: navState.currentLat,
+                lon = nativeTracker.lastLon ?: navState.currentLon,
                 mode = orientationMode,
                 bearingDeg = currentBearing,
                 durationMs = CAMERA_ANIM_DURATION_MS,
@@ -517,8 +558,8 @@ fun CoolwalkMapPanel(
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                val phoneFixAgeMs = System.currentTimeMillis() - latestPhoneGpsReceivedAtMs
-                if (latestPhoneGpsReceivedAtMs > 0L && phoneFixAgeMs <= PHONE_GPS_FALLBACK_TIMEOUT_MS) {
+                val phoneFixAgeMs = System.currentTimeMillis() - nativeTracker.latestPhoneGpsReceivedAtMs
+                if (nativeTracker.latestPhoneGpsReceivedAtMs > 0L && phoneFixAgeMs <= PHONE_GPS_FALLBACK_TIMEOUT_MS) {
                     return
                 }
                 processGpsFix(location)
@@ -577,8 +618,8 @@ fun CoolwalkMapPanel(
                     isLogoEnabled = false
                     isCompassEnabled = false
                 }
-                val initialLat = lastGpsLat ?: navState.currentLat ?: 45.4642
-                val initialLon = lastGpsLon ?: navState.currentLon ?: 9.1900
+                val initialLat = nativeTracker.lastLat ?: navState.currentLat ?: 45.4642
+                val initialLon = nativeTracker.lastLon ?: navState.currentLon ?: 9.1900
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(initialLat, initialLon))
                     .zoom(DRIVING_ZOOM)
@@ -618,8 +659,8 @@ fun CoolwalkMapPanel(
                             map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                                 if (!isDestroyed && style.isFullyLoaded) {
                                     enableGpsTrackingIfPermitted(context, map, style)
-                                    renderRouteOnStyle(style, latestActiveRoute)
-                                    renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, latestActiveRoute != null)
+                                    renderRouteOnStyle(style, nativeTracker.latestActiveRoute)
+                                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, nativeTracker.latestActiveRoute != null)
                                 }
                             }
                         }
@@ -634,7 +675,7 @@ fun CoolwalkMapPanel(
     LaunchedEffect(mapRef, effectiveNightMode) {
         val map = mapRef ?: return@LaunchedEffect
         if (lastAppliedNightMode != null && lastAppliedNightMode != effectiveNightMode) {
-            applyMapStyle(map, effectiveNightMode, latestActiveRoute)
+            applyMapStyle(map, effectiveNightMode, nativeTracker.latestActiveRoute)
         }
         lastAppliedNightMode = effectiveNightMode
     }
@@ -646,7 +687,7 @@ fun CoolwalkMapPanel(
         }
         val map = mapRef
         if (map != null && proxyHost.isNotBlank() && styleLoadFailed) {
-            applyMapStyle(map, effectiveNightMode, latestActiveRoute)
+            applyMapStyle(map, effectiveNightMode, nativeTracker.latestActiveRoute)
         }
     }
 
@@ -660,12 +701,12 @@ fun CoolwalkMapPanel(
             val style = map.style
             if (style != null && style.isFullyLoaded) {
                 renderRouteOnStyle(style, route)
-                renderSnappedCarPuck(style, lastGpsLat, lastGpsLon, route != null)
+                renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, route != null)
             }
         }
         if (route != null) {
-            val targetLat = lastGpsLat ?: route.geometry.firstOrNull()?.first ?: route.destinationLat
-            val targetLon = lastGpsLon ?: route.geometry.firstOrNull()?.second ?: route.destinationLon
+            val targetLat = nativeTracker.lastLat ?: route.geometry.firstOrNull()?.first ?: route.destinationLat
+            val targetLon = nativeTracker.lastLon ?: route.geometry.firstOrNull()?.second ?: route.destinationLon
             animateToDrivingCamera(
                 map = map,
                 lat = targetLat,
@@ -954,8 +995,8 @@ fun CoolwalkMapPanel(
                         }
                         orientationMode = nextMode
                         isTrackingGps = true
-                        val lat = lastGpsLat ?: navState.currentLat
-                        val lon = lastGpsLon ?: navState.currentLon
+                        val lat = nativeTracker.lastLat ?: navState.currentLat
+                        val lon = nativeTracker.lastLon ?: navState.currentLon
                         if (lat != null && lon != null) {
                             animateToDrivingCamera(
                                 map = mapRef,
@@ -1005,8 +1046,8 @@ fun CoolwalkMapPanel(
                     Surface(
                         onClick = {
                             isTrackingGps = true
-                            val lat = lastGpsLat ?: navState.currentLat
-                            val lon = lastGpsLon ?: navState.currentLon
+                            val lat = nativeTracker.lastLat ?: navState.currentLat
+                            val lon = nativeTracker.lastLon ?: navState.currentLon
                             if (lat != null && lon != null) {
                                 animateToDrivingCamera(
                                     map = mapRef,
@@ -1047,8 +1088,8 @@ fun CoolwalkMapPanel(
                     Surface(
                         onClick = {
                             isTrackingGps = true
-                            val lat = lastGpsLat ?: navState.currentLat
-                            val lon = lastGpsLon ?: navState.currentLon
+                            val lat = nativeTracker.lastLat ?: navState.currentLat
+                            val lon = nativeTracker.lastLon ?: navState.currentLon
                             if (lat != null && lon != null) {
                                 animateToDrivingCamera(
                                     map = mapRef,

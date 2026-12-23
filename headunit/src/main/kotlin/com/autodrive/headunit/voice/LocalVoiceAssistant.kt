@@ -141,9 +141,9 @@ class LocalVoiceAssistant(
 
     init {
         initTts()
-        observeWakeWordPreference()
-        observeServerConnectionForMicMode()
-        scope.launch { ensureModelLoaded() }
+        // Unified Android Auto-style voice flow: continuous Vosk background loop disabled.
+        // Tapping the mic button delegates directly to Google SpeechRecognizer on :phone.
+        _state.update { it.copy(status = VoiceStatus.IDLE, wakeWordEnabled = false, modelReady = true) }
     }
 
     fun speakNotification(appName: String, sender: String, text: String) {
@@ -158,49 +158,32 @@ class LocalVoiceAssistant(
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
+        // Continuous Vosk wake-word loop disabled in favor of unified push-to-talk via phone SpeechRecognizer.
         scope.launch {
-            preferences.saveWakeWordEnabled(enabled)
+            preferences.saveWakeWordEnabled(false)
         }
     }
 
     fun startCommandListening() {
-        val usePhone = shouldUsePhoneMic()
-        if (!usePhone && !hasRecordAudioPermission()) {
-            _state.update {
-                it.copy(
-                    status = VoiceStatus.ERROR,
-                    errorMessage = "Permesso microfono (RECORD_AUDIO) richiesto.",
-                )
-            }
-            scheduleOverlayAutoHide()
-            return
-        }
-
         wakeWordJob?.cancel()
         wakeWordJob = null
         commandListenJob?.cancel()
         autoHideJob?.cancel()
         lastWakeWordTriggerMs = System.currentTimeMillis()
 
+        if (server.connectionState.value.status != ServerStatus.CONNECTED) {
+            _state.update {
+                it.copy(
+                    status = VoiceStatus.ERROR,
+                    errorMessage = "Collega lo smartphone per usare l'assistente vocale.",
+                )
+            }
+            scheduleOverlayAutoHide()
+            return
+        }
+
         commandListenJob = scope.launch {
-            if (usePhone) {
-                runPhoneSpeechRecognizerCapture()
-                return@launch
-            }
-
-            val model = ensureModelLoaded()
-            if (model == null) {
-                _state.update {
-                    it.copy(
-                        status = VoiceStatus.ERROR,
-                        errorMessage = "Modello offline '$MODEL_DIR_NAME' non trovato in assets o filesDir.",
-                    )
-                }
-                scheduleOverlayAutoHide()
-                return@launch
-            }
-
-            runActiveCommandCapture(model)
+            runPhoneSpeechRecognizerCapture()
         }
     }
 
@@ -316,14 +299,8 @@ class LocalVoiceAssistant(
     }
 
     private fun startWakeWordLoopIfReady() {
-        if (wakeWordJob?.isActive == true || commandListenJob?.isActive == true) return
-        if (!_state.value.wakeWordEnabled) return
-        if (!shouldUsePhoneMic() && !hasRecordAudioPermission()) return
-
-        wakeWordJob = scope.launch {
-            val model = ensureModelLoaded() ?: return@launch
-            runWakeWordLoop(model)
-        }
+        // Continuous Vosk wake-word loop disabled in unified voice assistant mode.
+        return
     }
 
     @SuppressLint("MissingPermission")
@@ -488,8 +465,7 @@ class LocalVoiceAssistant(
             )
         }
 
-        server.send(AutoMessage.SetVoiceMicMode(mode = VoiceMicMode.PHONE))
-        server.send(AutoMessage.TriggerManualVoiceListen(timestamp = System.currentTimeMillis()))
+        server.send(AutoMessage.TriggerVoiceCommand(timestamp = System.currentTimeMillis()))
 
         var finalTranscript = ""
         var remoteError: String? = null

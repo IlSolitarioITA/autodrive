@@ -163,14 +163,15 @@ class HeadunitMediaRepository(
     }
 
     private fun syncLocalVolumeToState() {
-        if (volumeControlTarget != VolumeControlTarget.LOCAL_TABLET) return
         val currentVol = readLocalVolume()
         val maxVol = readLocalMaxVolume()
-        _mediaState.update { state ->
-            if (state.volume == currentVol && state.maxVolume == maxVol) {
-                state
-            } else {
-                state.copy(volume = currentVol, maxVolume = maxVol)
+        if (volumeControlTarget == VolumeControlTarget.LOCAL_TABLET) {
+            _mediaState.update { state ->
+                if (state.volume == currentVol && state.maxVolume == maxVol) {
+                    state
+                } else {
+                    state.copy(volume = currentVol, maxVolume = maxVol)
+                }
             }
         }
     }
