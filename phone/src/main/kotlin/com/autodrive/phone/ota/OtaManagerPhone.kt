@@ -16,6 +16,7 @@ import androidx.core.content.FileProvider
 import com.autodrive.phone.BuildConfig
 import com.autodrive.phone.MainActivity
 import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
@@ -283,6 +284,7 @@ class OtaManagerPhone(
 
                 sendUpdateReadyIfConnected()
             } catch (t: Throwable) {
+                DiagnosticLogger.logError("OTA", "Errore controllo OTA", t)
                 _state.update {
                     it.copy(
                         status = PhoneOtaStatus.ERROR,
@@ -376,6 +378,7 @@ class OtaManagerPhone(
                     )
                 }
             } catch (t: Throwable) {
+                DiagnosticLogger.logError("OTA", "Errore aggiornamento app telefono", t)
                 _state.update {
                     it.copy(
                         phoneUpdateDownloading = false,

@@ -138,6 +138,10 @@ fun PhonePhase1Screen(
     hasLastCrash: Boolean = false,
     onCopyLastCrash: () -> Unit = {},
     onClearLastCrash: () -> Unit = {},
+    diagnosticLogLineCountFlow: StateFlow<Int>? = null,
+    onCopyUnifiedLogs: () -> Unit = {},
+    onShareUnifiedLogs: () -> Unit = {},
+    onClearUnifiedLogs: () -> Unit = {},
 ) {
     val savedSettings by settingsFlow.collectAsState(initial = PhoneSettings())
     val carBtSettings by carBluetoothFlow.collectAsState()
@@ -146,6 +150,7 @@ fun PhonePhase1Screen(
     val mediaBridgeActive by mediaBridgeActiveFlow.collectAsState()
     val places by placesFlow.collectAsState()
     val otaState by otaStateFlow.collectAsState()
+    val diagnosticLogLines = diagnosticLogLineCountFlow?.collectAsState()?.value ?: 0
 
     var activeTab by remember { mutableStateOf(PhoneTab.HOME) }
     var showBtPickerSheet by remember { mutableStateOf(false) }
@@ -897,6 +902,82 @@ fun PhonePhase1Screen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = PhoneAutomotivePalette.TextSecondary,
                                 )
+                            }
+                        }
+                    }
+
+                    // Unified Diagnostic Logs Card (Phone + Headunit)
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Diagnostica",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                StatusPill(
+                                    label = "$diagnosticLogLines righe",
+                                    color = if (diagnosticLogLines > 0) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.StatusOffline,
+                                )
+                            }
+                            Text(
+                                text = "Log unificati di smartphone e autoradio (max 200KB).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PhoneAutomotivePalette.TextSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCopyUnifiedLogs,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    border = PhoneAutomotivePalette.GlassBorder,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Copia log",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Button(
+                                    onClick = onShareUnifiedLogs,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = PhoneAutomotivePalette.AccentBlue,
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Condividi .txt",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onClearUnifiedLogs,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    border = BorderStroke(1.dp, PhoneAutomotivePalette.ErrorRed.copy(alpha = 0.5f)),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Pulisci log",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = PhoneAutomotivePalette.ErrorRed,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }

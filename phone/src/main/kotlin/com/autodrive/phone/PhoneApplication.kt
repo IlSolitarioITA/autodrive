@@ -3,6 +3,7 @@ package com.autodrive.phone
 import android.app.Application
 import android.content.Context
 import android.util.Log
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -12,6 +13,7 @@ class PhoneApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLogger.init(this)
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
@@ -24,6 +26,7 @@ class PhoneApplication : Application() {
                     append(Log.getStackTraceString(throwable))
                 }
                 File(filesDir, CRASH_FILE_NAME).writeText(report, Charsets.UTF_8)
+                DiagnosticLogger.logError("CRASH", "Thread=${thread.name}", throwable)
             }
             previousHandler?.uncaughtException(thread, throwable)
         }

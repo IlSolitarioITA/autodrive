@@ -313,4 +313,16 @@ sealed interface AutoMessage {
         val accuracy: Float = 0f,
         val timestampMs: Long = 0L,
     ) : AutoMessage
+
+    @Serializable
+    @SerialName("diagnostic_log_batch")
+    data class DiagnosticLogBatch(
+        val entries: List<String>,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("diagnostic_log_ack")
+    data class DiagnosticLogAck(
+        val count: Int = 0,
+    ) : AutoMessage
 }

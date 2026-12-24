@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class CompanionForegroundService : Service() {
 
@@ -81,22 +82,60 @@ class CompanionForegroundService : Service() {
                 autoConnectLoopJob = serviceScope.launch(Dispatchers.IO) {
                     runCatching { runtime.proxyServer.stop() }
                     runCatching { runtime.connector.disconnectCleanly() }
-                    delay(300L)
+                    delay(200L)
 
-                    var attempt = 0
-                    while (isActive && runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) {
+                    // Run optional RFCOMM credential refresh in a separate cancellable coroutine (strict 2s timeout)
+                    // so it NEVER blocks the immediate Wi-Fi Direct + WebSocket reconnect loop.
+                    val rfcommJob = launch(Dispatchers.IO) {
+                        val sppCreds = runCatching {
+                            withTimeoutOrNull(RFCOMM_FALLBACK_TIMEOUT_MS) {
+                                BluetoothSppCredentialClient.fetchCredentials(applicationContext)
+                            }
+                        }.getOrNull()
+                        if (sppCreds != null) {
+                            runtime.preferences.saveWifiConfig(
+                                ssid = sppCreds.ssid,
+                                passphrase = sppCreds.pass,
+                                hostIpOverride = sppCreds.ip,
+                                useExistingWifi = false,
+                            )
+                        }
+                    }
+
+                    for (attempt in 1..MAX_AUTO_CONNECT_ATTEMPTS) {
+                        if (!isActive || !runtime.carBluetoothPrefs.state.value.autoTriggerEnabled) break
                         if (runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED) {
                             runtime.carBluetoothPrefs.updateAttemptStatus("Collegato al tablet ✓")
+                            rfcommJob.cancel()
                             break
                         }
 
-                        attempt++
-                        val useRfcommFirst = (attempt % 2 == 1)
-                        var startedConnect = false
+                        // Always clean up previous NetworkCallback before each new attempt.
+                        runCatching { runtime.connector.disconnectCleanly() }
 
-                        if (useRfcommFirst) {
-                            runtime.carBluetoothPrefs.updateAttemptStatus("Tentativo RFCOMM #$attempt...")
-                            val sppCreds = BluetoothSppCredentialClient.fetchCredentials(applicationContext)
+                        val saved = runtime.preferences.settings.first()
+                        val hasSavedCreds = saved.wifiSsid.isNotBlank() || saved.useExistingWifi
+
+                        if (hasSavedCreds) {
+                            runtime.carBluetoothPrefs.updateAttemptStatus(
+                                "Wi-Fi tentativo #$attempt/$MAX_AUTO_CONNECT_ATTEMPTS...",
+                            )
+                            runtime.connector.connect(
+                                ssid = saved.wifiSsid,
+                                passphrase = saved.wifiPassphrase,
+                                hostOverride = saved.hostIpOverride,
+                                useExistingWifi = saved.useExistingWifi,
+                            )
+                        } else {
+                            // No saved Wi-Fi credentials yet: try non-blocking 2s RFCOMM fallback.
+                            runtime.carBluetoothPrefs.updateAttemptStatus(
+                                "RFCOMM tentativo #$attempt/$MAX_AUTO_CONNECT_ATTEMPTS...",
+                            )
+                            val sppCreds = runCatching {
+                                withTimeoutOrNull(RFCOMM_FALLBACK_TIMEOUT_MS) {
+                                    BluetoothSppCredentialClient.fetchCredentials(applicationContext)
+                                }
+                            }.getOrNull()
                             if (sppCreds != null) {
                                 runtime.preferences.saveWifiConfig(
                                     ssid = sppCreds.ssid,
@@ -104,56 +143,41 @@ class CompanionForegroundService : Service() {
                                     hostIpOverride = sppCreds.ip,
                                     useExistingWifi = false,
                                 )
-                                runtime.carBluetoothPrefs.updateAttemptStatus("Tentativo Wi-Fi #$attempt")
+                                runtime.carBluetoothPrefs.updateAttemptStatus(
+                                    "Wi-Fi tentativo #$attempt/$MAX_AUTO_CONNECT_ATTEMPTS...",
+                                )
                                 runtime.connector.connect(
                                     ssid = sppCreds.ssid,
                                     passphrase = sppCreds.pass,
                                     hostOverride = sppCreds.ip,
                                     useExistingWifi = false,
                                 )
-                                startedConnect = true
                             }
                         }
 
-                        if (!startedConnect) {
-                            val saved = runtime.preferences.settings.first()
-                            if (saved.wifiSsid.isNotBlank() || saved.useExistingWifi) {
-                                runtime.carBluetoothPrefs.updateAttemptStatus("Tentativo Wi-Fi #$attempt")
-                                runtime.connector.connect(
-                                    ssid = saved.wifiSsid,
-                                    passphrase = saved.wifiPassphrase,
-                                    hostOverride = saved.hostIpOverride,
-                                    useExistingWifi = saved.useExistingWifi,
-                                )
-                                startedConnect = true
-                            } else {
-                                runtime.carBluetoothPrefs.updateAttemptStatus("Nessuna credenziale Wi-Fi — riprovo #$attempt")
-                            }
-                        }
-
-                        if (startedConnect) {
-                            // Give the Wi-Fi request up to 12s (or until WS connects) before alternating retry.
-                            var waitedMs = 0L
-                            while (isActive && waitedMs < 12_500L) {
-                                delay(500L)
-                                waitedMs += 500L
-                                val st = runtime.connector.state.value
-                                if (st.wsStatus == WsClientStatus.CONNECTED) {
-                                    runtime.carBluetoothPrefs.updateAttemptStatus("Collegato al tablet ✓")
-                                    return@launch
-                                }
-                                if (st.wifiStatus == com.autodrive.phone.network.WifiLinkStatus.UNAVAILABLE) {
-                                    break
-                                }
+                        // Poll every 500ms for up to 5s per cycle (total window >= 90s for cold boot).
+                        var waitedMs = 0L
+                        while (isActive && waitedMs < AUTO_RETRY_INTERVAL_MS) {
+                            delay(500L)
+                            waitedMs += 500L
+                            val st = runtime.connector.state.value
+                            if (st.wsStatus == WsClientStatus.CONNECTED) {
+                                runtime.carBluetoothPrefs.updateAttemptStatus("Collegato al tablet ✓")
+                                rfcommJob.cancel()
+                                return@launch
                             }
                         }
 
                         if (!runtime.carBluetoothPrefs.isCarBluetoothConnectedCached()) {
                             runtime.carBluetoothPrefs.updateAttemptStatus("Bluetooth auto scollegato")
+                            rfcommJob.cancel()
                             break
                         }
+                    }
 
-                        delay(AUTO_RETRY_INTERVAL_MS)
+                    rfcommJob.cancel()
+                    if (runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) {
+                        runtime.carBluetoothPrefs.updateAttemptStatus("Tablet non raggiunto ($MAX_AUTO_CONNECT_ATTEMPTS tentativi)")
                     }
                 }
                 return START_STICKY
@@ -301,7 +325,9 @@ class CompanionForegroundService : Service() {
         private const val TAG: String = "CompanionFgService"
         private const val CHANNEL_ID: String = "autodrive_companion_channel"
         private const val NOTIFICATION_ID: Int = 1001
-        private const val AUTO_RETRY_INTERVAL_MS: Long = 3_000L
+        private const val AUTO_RETRY_INTERVAL_MS: Long = 5_000L
+        private const val MAX_AUTO_CONNECT_ATTEMPTS: Int = 18 // 18 * 5s = 90s cold-boot window
+        private const val RFCOMM_FALLBACK_TIMEOUT_MS: Long = 2_000L
 
         fun start(
             context: Context,

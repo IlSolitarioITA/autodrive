@@ -3,4 +3,7 @@
     <cache-path
         name="ota_apks"
         path="ota/" />
+    <files-path
+        name="diagnostic_logs"
+        path="." />
 </paths>

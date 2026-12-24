@@ -18,6 +18,7 @@ import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.autodrive.headunit.data.HeadunitPreferences
 import com.autodrive.headunit.data.VoiceMicSource
+import com.autodrive.headunit.diagnostics.DiagnosticLogger
 import com.autodrive.headunit.media.HeadunitMediaRepository
 import com.autodrive.headunit.navigation.FavoritesRepository
 import com.autodrive.headunit.navigation.GoogleMapsLauncher
@@ -495,6 +496,7 @@ class LocalVoiceAssistant(
         }
 
         if (finalTranscript.isBlank() && !remoteError.isNullOrBlank()) {
+            DiagnosticLogger.logError("VOICE", remoteError!!)
             restoreAudioAfterCapture(wasPlayingMusic, shouldResumeMusic = true)
             _state.update {
                 it.copy(

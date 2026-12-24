@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.autodrive.headunit.audio.McuBluetoothAudioManager
 import com.autodrive.headunit.data.HeadunitPreferences
+import com.autodrive.headunit.diagnostics.DiagnosticLogger
 import com.autodrive.headunit.media.HeadunitMediaRepository
 import com.autodrive.headunit.navigation.FavoritesRepository
 import com.autodrive.headunit.navigation.GoogleMapsLauncher
@@ -53,6 +54,11 @@ class HeadunitRuntime private constructor(context: Context) {
         mapsLauncher = mapsLauncher,
         server = server,
     )
+
+    init {
+        DiagnosticLogger.init(appContext)
+        DiagnosticLogger.attachServer(server)
+    }
 
     private var started = false
 

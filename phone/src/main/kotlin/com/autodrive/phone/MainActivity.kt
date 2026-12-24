@@ -32,8 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.autodrive.phone.data.BondedBtDevice
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.WsClientStatus
@@ -259,6 +261,48 @@ class MainActivity : ComponentActivity() {
                             "Log crash eliminato",
                             Toast.LENGTH_SHORT,
                         ).show()
+                    },
+                    diagnosticLogLineCountFlow = DiagnosticLogger.unifiedLogLineCount,
+                    onCopyUnifiedLogs = {
+                        val logs = DiagnosticLogger.readUnifiedLogs(this@MainActivity)
+                        if (logs.isBlank()) {
+                            Toast.makeText(this@MainActivity, "Nessun log disponibile", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("AutoDrive Logs", logs))
+                            Toast.makeText(this@MainActivity, "Log copiati negli appunti", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onShareUnifiedLogs = {
+                        val logFile = DiagnosticLogger.getUnifiedLogFile(this@MainActivity)
+                        if (logFile.length() == 0L) {
+                            Toast.makeText(this@MainActivity, "Nessun log da condividere", Toast.LENGTH_SHORT).show()
+                        } else {
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(
+                                    this@MainActivity,
+                                    "${applicationContext.packageName}.fileprovider",
+                                    logFile,
+                                )
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    putExtra(Intent.EXTRA_SUBJECT, "AutoDrive Diagnostic Logs")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(shareIntent, "Condividi log AutoDrive"))
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Errore condivisione log: ${err.message}",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    },
+                    onClearUnifiedLogs = {
+                        DiagnosticLogger.clearUnifiedLogs(this@MainActivity)
+                        Toast.makeText(this@MainActivity, "Log unificati puliti", Toast.LENGTH_SHORT).show()
                     },
                 )
             }

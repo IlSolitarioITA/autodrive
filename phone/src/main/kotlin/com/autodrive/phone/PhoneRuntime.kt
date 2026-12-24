@@ -3,6 +3,7 @@ package com.autodrive.phone
 import android.content.Context
 import com.autodrive.phone.data.CarBluetoothPreferences
 import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.media.PhoneVolumeController
 import com.autodrive.phone.navigation.FavoritesRepository
 import com.autodrive.phone.navigation.PhoneGpsStreamer
@@ -32,6 +33,11 @@ class PhoneRuntime private constructor(context: Context) {
     val volumeController = PhoneVolumeController(appContext, connector)
     val otaManager = OtaManagerPhone(appContext, preferences, connector)
     val remoteMicStreamer = PhoneRemoteMicStreamer(appContext, connector)
+
+    init {
+        DiagnosticLogger.init(appContext)
+        DiagnosticLogger.attachConnector(connector)
+    }
 
     companion object {
         @Volatile
