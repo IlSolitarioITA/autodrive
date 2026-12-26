@@ -339,49 +339,53 @@ fun PhonePhase1Screen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // OTA Update banner (shown above tab content if a phone update is available)
+            // Compact OTA Update banner: shown ONLY on Home and Auto tabs (hidden in Settings where the OTA card lives)
             val phoneUpdate = otaState.phoneUpdateAvailable
-            if (phoneUpdate != null) {
+            if (phoneUpdate != null && activeTab != PhoneTab.SETTINGS) {
                 Surface(
+                    onClick = { activeTab = PhoneTab.SETTINGS },
                     modifier = Modifier.fillMaxWidth(),
                     shape = PhoneAutomotivePalette.CardShape,
                     color = Color(0xFF132A45),
                     border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.55f)),
                 ) {
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "Aggiornamento disponibile: v${phoneUpdate.versionName}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                        )
-                        if (otaState.phoneUpdateDownloading) {
-                            LinearProgressIndicator(
-                                progress = { otaState.phoneUpdateProgress },
-                                color = PhoneAutomotivePalette.AccentCyan,
-                                trackColor = Color.White.copy(alpha = 0.16f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(PhoneAutomotivePalette.PillShape),
-                            )
-                        }
-                        Button(
-                            onClick = onInstallPhoneUpdate,
-                            enabled = !otaState.phoneUpdateDownloading,
-                            shape = PhoneAutomotivePalette.ButtonShape,
-                            modifier = Modifier.fillMaxWidth(),
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
-                                text = if (otaState.phoneUpdateDownloading) "Download in corso..." else "Aggiorna ora",
+                                text = "Aggiornamento disponibile: v${phoneUpdate.versionName}",
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (otaState.phoneUpdateDownloading) {
+                                    "Download Telefono: ${(otaState.phoneUpdateProgress * 100).toInt()}%"
+                                } else {
+                                    "Tocca per aprire Impostazioni OTA"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                color = PhoneAutomotivePalette.AccentCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        StatusPill(
+                            label = if (otaState.phoneUpdateDownloading) "In corso" else "Aggiorna",
+                            color = PhoneAutomotivePalette.AccentCyan,
+                        )
                     }
                 }
             }
@@ -1143,38 +1147,44 @@ fun PhonePhase1Screen(
                                 fontFamily = FontFamily.Monospace,
                                 color = PhoneAutomotivePalette.TextMuted,
                             )
-                            if (otaState.status == PhoneOtaStatus.DOWNLOADING) {
-                                LinearProgressIndicator(
-                                    progress = { otaState.downloadProgress },
-                                    color = PhoneAutomotivePalette.AccentCyan,
-                                    trackColor = Color.White.copy(alpha = 0.12f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(5.dp)
-                                        .clip(PhoneAutomotivePalette.PillShape),
+                            // Single clean progress bar for whichever download/transfer is actively running
+                            val activeProgress: Triple<String, Float, Color>? = when {
+                                otaState.phoneUpdateDownloading -> Triple(
+                                    "Download Telefono: ${(otaState.phoneUpdateProgress * 100).toInt().coerceIn(0, 100)}%",
+                                    otaState.phoneUpdateProgress,
+                                    PhoneAutomotivePalette.AccentCyan,
                                 )
+                                otaState.status == PhoneOtaStatus.DOWNLOADING -> Triple(
+                                    "Download Tablet: ${(otaState.downloadProgress * 100).toInt().coerceIn(0, 100)}%",
+                                    otaState.downloadProgress,
+                                    PhoneAutomotivePalette.AccentCyan,
+                                )
+                                otaState.status == PhoneOtaStatus.TRANSFERRING -> Triple(
+                                    "Invio al Tablet: ${(otaState.transferProgress * 100).toInt().coerceIn(0, 100)}%",
+                                    otaState.transferProgress,
+                                    PhoneAutomotivePalette.StatusOnline,
+                                )
+                                else -> null
                             }
-                            if (otaState.status == PhoneOtaStatus.TRANSFERRING) {
-                                LinearProgressIndicator(
-                                    progress = { otaState.transferProgress },
-                                    color = PhoneAutomotivePalette.StatusOnline,
-                                    trackColor = Color.White.copy(alpha = 0.12f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(5.dp)
-                                        .clip(PhoneAutomotivePalette.PillShape),
-                                )
-                            }
-                            if (otaState.phoneUpdateDownloading) {
-                                LinearProgressIndicator(
-                                    progress = { otaState.phoneUpdateProgress },
-                                    color = PhoneAutomotivePalette.AccentCyan,
-                                    trackColor = Color.White.copy(alpha = 0.12f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(5.dp)
-                                        .clip(PhoneAutomotivePalette.PillShape),
-                                )
+                            if (activeProgress != null) {
+                                val (progressLabel, progressValue, progressColor) = activeProgress
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = progressLabel,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = progressColor,
+                                    )
+                                    LinearProgressIndicator(
+                                        progress = { progressValue },
+                                        color = progressColor,
+                                        trackColor = Color.White.copy(alpha = 0.12f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(5.dp)
+                                            .clip(PhoneAutomotivePalette.PillShape),
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),

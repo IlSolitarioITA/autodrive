@@ -1,5 +1,6 @@
 package com.autodrive.phone.ota
 
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -202,10 +203,14 @@ class OtaManagerPhone(
                             phoneUpdateMessage = "Nuova versione app telefono disponibile: v${phoneManifest.versionName}",
                         )
                     }
-                    showPhoneUpdateNotification(phoneManifest)
                     if (autoInstallPhoneUpdate) {
-                        // 1-Click automatic flow: immediately download and launch Android installer.
+                        // User manually clicked "Controlla aggiornamento" in foreground: no notification,
+                        // start download + installer immediately.
+                        cancelPhoneUpdateNotification()
                         downloadAndInstallPhoneUpdate()
+                    } else if (!isAppInForeground()) {
+                        // Background automatic check: show notification only when app is not in foreground.
+                        showPhoneUpdateNotification(phoneManifest)
                     }
                 } else {
                     _state.update {
@@ -328,6 +333,7 @@ class OtaManagerPhone(
             return
         }
 
+        cancelPhoneUpdateNotification()
         phoneUpdateJob = scope.launch {
             _state.update {
                 it.copy(
@@ -380,6 +386,7 @@ class OtaManagerPhone(
                     )
                 }
 
+                cancelPhoneUpdateNotification()
                 withContext(Dispatchers.Main) {
                     appContext.startActivity(installIntent)
                 }
@@ -698,6 +705,21 @@ class OtaManagerPhone(
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             }
         }.getOrNull()
+    }
+
+    private fun isAppInForeground(): Boolean {
+        return runCatching {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        }.getOrDefault(false)
+    }
+
+    private fun cancelPhoneUpdateNotification() {
+        runCatching {
+            val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(OTA_NOTIFICATION_ID)
+        }
     }
 
     private fun showPhoneUpdateNotification(manifest: RemoteOtaManifest) {
