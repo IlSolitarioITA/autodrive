@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.provider.Settings
 import android.util.Base64
@@ -22,6 +23,7 @@ import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NetworkConfig
 import com.autodrive.protocol.ProtocolJson
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.jsonObject
@@ -154,7 +157,10 @@ class OtaManagerPhone(
         checkForUpdates()
     }
 
-    fun checkForUpdates(explicitRepoUrl: String? = null) {
+    fun checkForUpdates(
+        explicitRepoUrl: String? = null,
+        autoInstallPhoneUpdate: Boolean = false,
+    ) {
         if (checkJob?.isActive == true) return
         checkJob = scope.launch {
             val rawRepo = explicitRepoUrl?.trim()?.takeIf { it.isNotEmpty() }
@@ -171,7 +177,8 @@ class OtaManagerPhone(
                 )
             }
 
-            val client = buildOutboundHttpClient(resolveCellularNetwork())
+            val (cellularNet, releaseCellularCallback) = acquireCellularNetworkForOta()
+            val client = buildOutboundHttpClient(cellularNet)
 
             try {
                 val bundle = fetchLatestReleaseBundle(client, ownerRepo)
@@ -196,6 +203,10 @@ class OtaManagerPhone(
                         )
                     }
                     showPhoneUpdateNotification(phoneManifest)
+                    if (autoInstallPhoneUpdate) {
+                        // 1-Click automatic flow: immediately download and launch Android installer.
+                        downloadAndInstallPhoneUpdate()
+                    }
                 } else {
                     _state.update {
                         it.copy(
@@ -291,6 +302,8 @@ class OtaManagerPhone(
                         statusMessage = "Errore controllo OTA: ${t.message}",
                     )
                 }
+            } finally {
+                releaseCellularCallback()
             }
         }
     }
@@ -324,7 +337,8 @@ class OtaManagerPhone(
                 )
             }
 
-            val client = buildOutboundHttpClient(resolveCellularNetwork())
+            val (cellularNet, releaseCellularCallback) = acquireCellularNetworkForOta()
+            val client = buildOutboundHttpClient(cellularNet)
 
             try {
                 val hasSha = manifest.sha256.isNotBlank()
@@ -385,6 +399,8 @@ class OtaManagerPhone(
                         phoneUpdateMessage = "Errore aggiornamento app telefono: ${t.message}",
                     )
                 }
+            } finally {
+                releaseCellularCallback()
             }
         }
     }
@@ -628,6 +644,49 @@ class OtaManagerPhone(
         }.getOrNull()
     }
 
+    /**
+     * Resolves an active cellular 4G/5G [Network], actively requesting one from [ConnectivityManager]
+     * if Android put mobile data on standby while connected to the tablet's local Wi-Fi Direct.
+     */
+    private suspend fun acquireCellularNetworkForOta(): Pair<Network?, () -> Unit> {
+        resolveCellularNetwork()?.let { existing ->
+            return existing to {}
+        }
+
+        val deferred = CompletableDeferred<Network?>()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!deferred.isCompleted) deferred.complete(network)
+            }
+
+            override fun onUnavailable() {
+                if (!deferred.isCompleted) deferred.complete(null)
+            }
+        }
+
+        val registered = runCatching {
+            connectivityManager.requestNetwork(request, callback, 3_000)
+            true
+        }.getOrDefault(false)
+
+        if (!registered) {
+            return null to {}
+        }
+
+        val acquired = withTimeoutOrNull(3_200L) { deferred.await() }
+        if (acquired == null) {
+            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+            return null to {}
+        }
+        return acquired to {
+            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun resolveCellularNetwork(): Network? {
         connector.getCellularNetwork()?.let { return it }
@@ -652,13 +711,16 @@ class OtaManagerPhone(
             manager.createNotificationChannel(channel)
 
             val openIntent = Intent(appContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra(EXTRA_OPEN_OTA_UPDATE, true)
             }
             val pendingIntent = PendingIntent.getActivity(
                 appContext,
                 OTA_NOTIFICATION_ID,
                 openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
 
             val notification = NotificationCompat.Builder(appContext, OTA_NOTIFICATION_CHANNEL_ID)
@@ -972,6 +1034,7 @@ class OtaManagerPhone(
     companion object {
         const val DEFAULT_OWNER_REPO: String = "IlSolitarioITA/autodrive"
         const val OTA_APK_ENDPOINT: String = "/headunit-release.apk"
+        const val EXTRA_OPEN_OTA_UPDATE: String = "extra_open_ota_update"
         private const val STREAM_BUFFER_SIZE: Int = 16 * 1024
         private const val OTA_NOTIFICATION_CHANNEL_ID: String = "autodrive_ota_updates"
         private const val OTA_NOTIFICATION_ID: Int = 3001

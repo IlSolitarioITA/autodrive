@@ -9,8 +9,6 @@ coreKtx = "1.15.0"
 lifecycle = "2.8.7"
 activityCompose = "1.9.3"
 composeBom = "2024.10.01"
-vosk = "0.3.47"
-jna = "5.13.0"
 zxing = "3.5.3"
 camerax = "1.4.0"
 maplibre = "11.6.1"
@@ -40,8 +38,6 @@ androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "u
 androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 
-vosk-android = { group = "com.alphacephei", name = "vosk-android", version.ref = "vosk" }
-jna-aar = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 androidx-camera-core = { group = "androidx.camera", name = "camera-core", version.ref = "camerax" }
 androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax" }

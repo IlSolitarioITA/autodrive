@@ -159,6 +159,11 @@ class FavoritesRepository(
         }
     }
 
+    suspend fun replacePlaces(imported: List<SavedPlace>) {
+        val normalized = normalizePlaces(imported)
+        persistAndSync(normalized)
+    }
+
     private fun upsertPlace(place: SavedPlace) {
         scope.launch {
             val current = _places.value.filterNot {

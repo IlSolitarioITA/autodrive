@@ -84,6 +84,18 @@ class CarBluetoothPreferences(context: Context) {
         _state.value = readSettings()
     }
 
+    fun restoreSettings(autoTriggerEnabled: Boolean, devices: List<BondedBtDevice>) {
+        val encoded = devices.map { "${it.address}$SEP${it.name}" }.toSet()
+        prefs.edit()
+            .putBoolean(KEY_AUTO_BT_ENABLED, autoTriggerEnabled)
+            .putStringSet(KEY_TARGET_DEVICES, encoded)
+            .apply()
+        _state.value = readSettings()
+        for (dev in devices) {
+            observeDevicePresenceIfSupported(dev.address)
+        }
+    }
+
     fun toggleTargetDevice(device: BondedBtDevice): Boolean {
         val current = _state.value.selectedDevices.toMutableList()
         val existingIndex = current.indexOfFirst { it.address.equals(device.address, ignoreCase = true) }

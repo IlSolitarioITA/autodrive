@@ -22,6 +22,8 @@ data class PhoneSettings(
     val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
     val tomtomApiKey: String = "",
+    val jarvisWakeWordEnabled: Boolean = false,
+    val picovoiceAccessKey: String = "",
     val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
 ) {
     companion object {
@@ -49,6 +51,8 @@ class PhonePreferences(private val context: Context) {
         val USE_EXISTING_WIFI = booleanPreferencesKey("use_existing_wifi")
         val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
         val TOMTOM_API_KEY = stringPreferencesKey("tomtom_api_key")
+        val JARVIS_WAKE_WORD_ENABLED = booleanPreferencesKey("jarvis_wake_word_enabled")
+        val PICOVOICE_ACCESS_KEY = stringPreferencesKey("picovoice_access_key")
         val ALLOWED_NOTIFICATION_PACKAGES = stringSetPreferencesKey("allowed_notification_packages")
     }
 
@@ -60,6 +64,8 @@ class PhonePreferences(private val context: Context) {
             useExistingWifi = prefs[Keys.USE_EXISTING_WIFI] ?: false,
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
             tomtomApiKey = prefs[Keys.TOMTOM_API_KEY].orEmpty(),
+            jarvisWakeWordEnabled = prefs[Keys.JARVIS_WAKE_WORD_ENABLED] ?: false,
+            picovoiceAccessKey = prefs[Keys.PICOVOICE_ACCESS_KEY].orEmpty(),
             allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
                 ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,
         )
@@ -88,6 +94,18 @@ class PhonePreferences(private val context: Context) {
     suspend fun saveTomTomApiKey(apiKey: String) {
         context.phoneDataStore.edit { prefs ->
             prefs[Keys.TOMTOM_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun saveJarvisWakeWordEnabled(enabled: Boolean) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.JARVIS_WAKE_WORD_ENABLED] = enabled
+        }
+    }
+
+    suspend fun savePicovoiceAccessKey(accessKey: String) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.PICOVOICE_ACCESS_KEY] = accessKey.trim()
         }
     }
 

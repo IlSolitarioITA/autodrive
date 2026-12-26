@@ -16,10 +16,15 @@ import com.autodrive.headunit.network.TabletProxyManager
 import com.autodrive.headunit.notifications.HeadunitNotificationRepository
 import com.autodrive.headunit.ota.OtaManagerHeadunit
 import com.autodrive.headunit.voice.LocalVoiceAssistant
+import com.autodrive.protocol.AutoMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -55,9 +60,29 @@ class HeadunitRuntime private constructor(context: Context) {
         server = server,
     )
 
+    private val _weatherState = MutableStateFlow<AutoMessage.WeatherUpdate?>(null)
+    val weatherState: StateFlow<AutoMessage.WeatherUpdate?> = _weatherState.asStateFlow()
+
+    private val _tripStatsState = MutableStateFlow<AutoMessage.TripStatsUpdate?>(null)
+    val tripStatsState: StateFlow<AutoMessage.TripStatsUpdate?> = _tripStatsState.asStateFlow()
+
     init {
         DiagnosticLogger.init(appContext)
         DiagnosticLogger.attachServer(server)
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.WeatherUpdate>()
+                .collect { update ->
+                    _weatherState.value = update
+                }
+        }
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.TripStatsUpdate>()
+                .collect { stats ->
+                    _tripStatsState.value = stats
+                }
+        }
     }
 
     private var started = false

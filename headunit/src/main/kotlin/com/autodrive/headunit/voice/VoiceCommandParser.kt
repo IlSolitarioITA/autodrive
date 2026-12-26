@@ -30,6 +30,32 @@ sealed interface VoiceIntent {
         override val spokenConfirmation: String,
     ) : VoiceIntent
 
+    data class CallContact(
+        val contactName: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
+    data class SendWhatsApp(
+        val recipientName: String,
+        val messageText: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
+    data class VoiceNavigateInstant(
+        val destination: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
+    data class SearchPoiAlongRoute(
+        val category: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
+    data class ShareEtaWhatsApp(
+        val recipientName: String,
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
     data class Unknown(
         val rawTranscript: String,
         override val spokenConfirmation: String = "Non ho capito il comando",
@@ -74,6 +100,39 @@ object VoiceCommandParser {
             return VoiceIntent.Unknown(rawTranscript)
         }
 
+        // 00. Share ETA on WhatsApp ("manda l'orario di arrivo a [nome]", "invia ETA a [nome]", "avvisa [nome] a che ora arrivo")
+        extractShareEtaRecipient(text)?.let { recipient ->
+            return VoiceIntent.ShareEtaWhatsApp(
+                recipientName = recipient,
+                spokenConfirmation = "Invio l'orario di arrivo a $recipient",
+            )
+        }
+
+        // 00b. Search POI along route ("cerca un benzinaio lungo il percorso", "trova un parcheggio vicino", "area di servizio lungo la rotta")
+        extractAlongRoutePoiCategory(text)?.let { category ->
+            return VoiceIntent.SearchPoiAlongRoute(
+                category = category,
+                spokenConfirmation = "Cerco $category lungo il percorso",
+            )
+        }
+
+        // 0a. Direct WhatsApp voice messaging ("manda un messaggio a [nome] su whatsapp [testo]", "scrivi a [nome] ...", etc.)
+        extractWhatsAppMessage(text)?.let { (recipient, body) ->
+            return VoiceIntent.SendWhatsApp(
+                recipientName = recipient,
+                messageText = body,
+                spokenConfirmation = "Invio messaggio a $recipient",
+            )
+        }
+
+        // 0b. Direct phone call to contact ("chiama [nome]", "telefona a [nome]", "fai una chiamata a [nome]")
+        extractCallContact(text)?.let { contact ->
+            return VoiceIntent.CallContact(
+                contactName = contact,
+                spokenConfirmation = "Chiamo $contact",
+            )
+        }
+
         // 1. Navigation stop commands (check before generic media/nav commands)
         if (text.contains("rimuovi destinazione") ||
             text.contains("annulla navigazione") ||
@@ -106,15 +165,11 @@ object VoiceCommandParser {
             )
         }
 
-        // 3. Free-form destination navigation / search
+        // 3. Free-form destination navigation (instant geocode + route push from :phone)
         extractDestination(text)?.let { destination ->
-            return VoiceIntent.Navigation(
-                command = AutoMessage.NavCommand(
-                    action = NavAction.START_NAVIGATION,
-                    query = destination,
-                    label = destination,
-                ),
-                spokenConfirmation = "Navigazione verso $destination",
+            return VoiceIntent.VoiceNavigateInstant(
+                destination = destination,
+                spokenConfirmation = "Calcolo percorso verso $destination",
             )
         }
 
@@ -214,8 +269,129 @@ object VoiceCommandParser {
         return null
     }
 
+    private fun extractShareEtaRecipient(normalized: String): String? {
+        val prefixPatterns = listOf(
+            "manda l orario di arrivo a ",
+            "manda orario di arrivo a ",
+            "invia l orario di arrivo a ",
+            "invia orario di arrivo a ",
+            "condividi l orario di arrivo con ",
+            "condividi orario di arrivo con ",
+            "manda eta a ",
+            "invia eta a ",
+            "condividi eta con ",
+        )
+        for (prefix in prefixPatterns) {
+            if (normalized.startsWith(prefix)) {
+                val target = normalized.removePrefix(prefix).removeSuffix(" su whatsapp").trim()
+                if (target.isNotEmpty()) return target
+            }
+        }
+        // "avvisa [nome] a che ora arrivo" / "di a [nome] a che ora arrivo"
+        val avvisaRegex = Regex("""^(?:avvisa|di a|dillo a)\s+(.+?)\s+(?:a che ora arrivo|quando arrivo|dell orario di arrivo)$""")
+        avvisaRegex.find(normalized)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            return it
+        }
+        return null
+    }
+
+    private fun extractAlongRoutePoiCategory(normalized: String): String? {
+        val mentionsRouteOrNearby = normalized.contains("lungo il percorso") ||
+            normalized.contains("lungo la rotta") ||
+            normalized.contains("lungo la strada") ||
+            normalized.contains("vicino") ||
+            normalized.contains("cerca") ||
+            normalized.contains("trova")
+        if (!mentionsRouteOrNearby) return null
+        return when {
+            normalized.contains("area di servizio") || normalized.contains("autogrill") -> "Area di servizio"
+            normalized.contains("benzinaio") || normalized.contains("distributore") || normalized.contains("carburante") -> "Benzinaio"
+            normalized.contains("parcheggio") -> "Parcheggio"
+            else -> null
+        }
+    }
+
+    private fun extractCallContact(normalized: String): String? {
+        val prefixes = listOf(
+            "fai una chiamata a ",
+            "fai una chiamata al ",
+            "fai una chiamata alla ",
+            "telefona a ",
+            "telefona al ",
+            "telefona alla ",
+            "telefona ",
+            "chiama a ",
+            "chiama ",
+        )
+        for (prefix in prefixes) {
+            if (normalized.startsWith(prefix)) {
+                val target = normalized.removePrefix(prefix).trim()
+                if (target.isNotEmpty()) return target
+            }
+        }
+        return null
+    }
+
+    private fun extractWhatsAppMessage(normalized: String): Pair<String, String>? {
+        val prefixes = listOf(
+            "manda un messaggio su whatsapp a ",
+            "invia un messaggio su whatsapp a ",
+            "manda messaggio su whatsapp a ",
+            "invia messaggio su whatsapp a ",
+            "scrivi su whatsapp a ",
+            "manda un messaggio a ",
+            "invia un messaggio a ",
+            "manda messaggio a ",
+            "invia messaggio a ",
+            "scrivi un messaggio a ",
+            "scrivi messaggio a ",
+            "scrivi a ",
+        )
+        val matchedPrefix = prefixes.firstOrNull { normalized.startsWith(it) } ?: return null
+        val remainder = normalized.removePrefix(matchedPrefix).trim()
+        if (remainder.isEmpty()) return null
+
+        // Pattern A: "[nome] su whatsapp [testo]"
+        val waIdx = remainder.indexOf(" su whatsapp ")
+        if (waIdx > 0) {
+            val name = remainder.substring(0, waIdx).trim()
+            val body = stripMessageFiller(remainder.substring(waIdx + " su whatsapp ".length).trim())
+            if (name.isNotEmpty() && body.isNotEmpty()) return name to body
+        }
+
+        // Pattern B: "[nome] dicendo [testo]" or "[nome] che [testo]"
+        for (sep in listOf(" dicendo ", " con testo ", " testo ", " che ")) {
+            val sepIdx = remainder.indexOf(sep)
+            if (sepIdx > 0) {
+                val name = remainder.substring(0, sepIdx).trim()
+                val body = remainder.substring(sepIdx + sep.length).trim()
+                if (name.isNotEmpty() && body.isNotEmpty()) return name to body
+            }
+        }
+
+        // Pattern C: "[nome] [testo...]" (first token = recipient name, rest = message text)
+        val firstSpace = remainder.indexOf(' ')
+        if (firstSpace > 0) {
+            val name = remainder.substring(0, firstSpace).trim()
+            val body = stripMessageFiller(remainder.substring(firstSpace + 1).trim())
+            if (name.isNotEmpty() && body.isNotEmpty()) return name to body
+        }
+        return null
+    }
+
+    private fun stripMessageFiller(raw: String): String {
+        val fillers = listOf("dicendo ", "che ", "testo ")
+        for (f in fillers) {
+            if (raw.startsWith(f) && raw.length > f.length) {
+                return raw.removePrefix(f).trim()
+            }
+        }
+        return raw
+    }
+
     private fun extractDestination(normalized: String): String? {
         val prefixes = listOf(
+            "indicazioni per ",
             "naviga verso ",
             "portami verso ",
             "portami alla ",
@@ -228,6 +404,11 @@ object VoiceCommandParser {
             "portami in ",
             "portami a ",
             "vai verso ",
+            "vai alla ",
+            "vai allo ",
+            "vai al ",
+            "vai in ",
+            "vai a ",
             "cerca ",
         )
         for (prefix in prefixes) {

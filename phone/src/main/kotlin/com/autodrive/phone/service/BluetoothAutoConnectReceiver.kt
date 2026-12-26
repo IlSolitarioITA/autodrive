@@ -79,9 +79,10 @@ class BluetoothAutoConnectReceiver : BroadcastReceiver() {
                 }
 
                 if (isDisconnectedEvent) {
-                    // Car turned off / target BT disconnected: immediately kill search loop, WS, proxy, and service.
+                    // Car turned off / target BT disconnected: save parking pin and immediately kill search loop, WS, proxy, and service.
                     carBtPrefs.setLastKnownTargetConnected(false)
                     carBtPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+                    runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
                     runCatching { runtime.proxyServer.stop() }
                     runCatching { runtime.connector.disconnectCleanly() }
                     runCatching { CompanionForegroundService.stop(appContext) }

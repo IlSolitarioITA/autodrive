@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.headunit.network.ServerStatus
+import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.NetworkConfig
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,6 +82,12 @@ data class TrafficIncident(
     val lon: Double,
 )
 
+data class SpeedLimitSegment(
+    val startPointIndex: Int,
+    val endPointIndex: Int,
+    val speedLimitKmh: Int,
+)
+
 data class ActiveRoute(
     val destinationLabel: String,
     val destinationLat: Double,
@@ -94,6 +102,7 @@ data class ActiveRoute(
     val distanceToNextManeuverMeters: Double = 0.0,
     val trafficSegments: List<TrafficSegment> = emptyList(),
     val incidents: List<TrafficIncident> = emptyList(),
+    val speedLimitSegments: List<SpeedLimitSegment> = emptyList(),
     val nearbyIncident: Pair<TrafficIncident, Double>? = null,
 ) {
     val currentStep: RouteStep?
@@ -112,8 +121,18 @@ data class NavigationUiState(
     val activeRoute: ActiveRoute? = null,
     val currentLat: Double? = null,
     val currentLon: Double? = null,
+    val currentSpeedMps: Float = 0f,
+    val currentSpeedLimitKmh: Int? = null,
     val phoneGpsFix: AutoMessage.LocationUpdate? = null,
     val phoneGpsReceivedAtMs: Long = 0L,
+    val voiceGuidanceMuted: Boolean = false,
+    val activeSpeedCameraAlert: AutoMessage.SpeedCameraAlert? = null,
+    val avoidTolls: Boolean = false,
+    val routePreviewOptions: List<ActiveRoute> = emptyList(),
+    val selectedPreviewIndex: Int = 0,
+    val isSearchingAlongRoutePoi: Boolean = false,
+    val alongRoutePois: List<AlongRoutePoi> = emptyList(),
+    val alongRoutePoiCategory: String? = null,
 )
 
 class GoogleMapsLauncher(
@@ -128,6 +147,7 @@ class GoogleMapsLauncher(
     private var returnActivityClass: Class<*>? = null
     private var searchJob: Job? = null
     private var routeJob: Job? = null
+    private var speedCameraClearJob: Job? = null
     @Volatile
     private var lastRerouteMs: Long = 0L
     @Volatile
@@ -137,8 +157,12 @@ class GoogleMapsLauncher(
     @Volatile
     private var latestSpeedMps: Float = 0f
 
+    private val spokenStepThresholds = ConcurrentHashMap.newKeySet<String>()
+    private val lastSpeedCameraTtsByType = ConcurrentHashMap<String, Long>()
+
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.SearchResponse>>()
     private val pendingRoutes = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.RouteResponse>>()
+    private val pendingAlongRoutePois = ConcurrentHashMap<String, CompletableDeferred<AutoMessage.AlongRoutePoiResponse>>()
 
     private val _state = MutableStateFlow(
         NavigationUiState(overlayPermissionGranted = canDrawOverlays()),
@@ -158,18 +182,57 @@ class GoogleMapsLauncher(
                         pendingRoutes.remove(message.requestId)?.complete(message)
                     }
 
+                    is AutoMessage.AlongRoutePoiResponse -> {
+                        pendingAlongRoutePois.remove(message.requestId)?.complete(message)
+                    }
+
                     is AutoMessage.LocationUpdate -> {
                         if (message.speedMps > 1.0f && message.bearing.isFinite()) {
                             latestBearingDegrees = message.bearing
                         }
                         latestSpeedMps = message.speedMps
+                        val activeRoute = _state.value.activeRoute
+                        // Priority 1: TomTom route speedLimit section (100% immune to overpasses).
+                        // Priority 2: Free-drive anti-overpass speedLimitKmh from :phone.
+                        val resolvedLimit = resolveRouteSpeedLimit(activeRoute, message.lat, message.lon)
+                            ?: message.speedLimitKmh
                         _state.update {
                             it.copy(
+                                currentSpeedMps = message.speedMps,
+                                currentSpeedLimitKmh = resolvedLimit ?: it.currentSpeedLimitKmh,
                                 phoneGpsFix = message,
                                 phoneGpsReceivedAtMs = System.currentTimeMillis(),
                             )
                         }
                         updateGpsLocation(message.lat, message.lon)
+                    }
+
+                    is AutoMessage.SpeedCameraAlert -> {
+                        handleIncomingSpeedCameraAlert(message)
+                    }
+
+                    is AutoMessage.DirectRoutePush -> {
+                        val route = parseRouteJson(
+                            body = message.rawRouteJson,
+                            destLat = message.destLat,
+                            destLon = message.destLon,
+                            destLabel = message.destinationLabel,
+                        )
+                        if (route != null) {
+                            consecutiveOffRouteFixes = 0
+                            spokenStepThresholds.clear()
+                            _state.update {
+                                it.copy(
+                                    isSearching = false,
+                                    searchResults = emptyList(),
+                                    searchError = null,
+                                    isRouting = false,
+                                    activeRoute = route.copy(currentStepIndex = 0),
+                                    activeDestinationLabel = message.destinationLabel,
+                                    lastActionStatus = "In navigazione verso ${message.destinationLabel}",
+                                )
+                            }
+                        }
                     }
 
                     else -> Unit
@@ -185,6 +248,143 @@ class GoogleMapsLauncher(
 
     fun refreshOverlayPermission() {
         _state.update { it.copy(overlayPermissionGranted = canDrawOverlays()) }
+    }
+
+    fun toggleVoiceGuidanceMuted() {
+        _state.update { it.copy(voiceGuidanceMuted = !it.voiceGuidanceMuted) }
+    }
+
+    fun toggleAvoidTolls() {
+        val nextAvoid = !_state.value.avoidTolls
+        _state.update { it.copy(avoidTolls = nextAvoid) }
+        val active = _state.value.activeRoute ?: return
+        val inPreview = _state.value.routePreviewOptions.isNotEmpty()
+        calculateRouteTo(
+            destLabel = active.destinationLabel,
+            destLat = active.destinationLat,
+            destLon = active.destinationLon,
+            showPreview = inPreview,
+        )
+    }
+
+    fun selectPreviewRoute(index: Int) {
+        val options = _state.value.routePreviewOptions
+        val chosen = options.getOrNull(index) ?: return
+        _state.update {
+            it.copy(
+                selectedPreviewIndex = index,
+                activeRoute = chosen.copy(currentStepIndex = 0),
+            )
+        }
+    }
+
+    fun confirmStartPreviewRoute() {
+        val chosen = _state.value.routePreviewOptions.getOrNull(_state.value.selectedPreviewIndex)
+            ?: _state.value.activeRoute
+            ?: return
+        spokenStepThresholds.clear()
+        _state.update {
+            it.copy(
+                routePreviewOptions = emptyList(),
+                selectedPreviewIndex = 0,
+                activeRoute = chosen.copy(currentStepIndex = 0),
+                lastActionStatus = "In navigazione verso ${chosen.destinationLabel}",
+            )
+        }
+    }
+
+    fun clearAlongRoutePois() {
+        _state.update {
+            it.copy(
+                isSearchingAlongRoutePoi = false,
+                alongRoutePois = emptyList(),
+                alongRoutePoiCategory = null,
+            )
+        }
+    }
+
+    fun searchPoiAlongRoute(category: String) {
+        val route = _state.value.activeRoute ?: return
+        if (route.geometry.size < 2) return
+        if (server.connectionState.value.status != ServerStatus.CONNECTED) return
+
+        _state.update {
+            it.copy(
+                isSearchingAlongRoutePoi = true,
+                alongRoutePois = emptyList(),
+                alongRoutePoiCategory = category,
+                lastActionStatus = "Ricerca $category lungo il percorso...",
+            )
+        }
+
+        scope.launch {
+            val curLat = _state.value.currentLat ?: route.geometry.first().first
+            val curLon = _state.value.currentLon ?: route.geometry.first().second
+            val corridor = sampleAheadCorridor(route.geometry, curLat, curLon, maxAheadMeters = 15_000.0)
+            val flatCoords = ArrayList<Double>(corridor.size * 2)
+            for ((lat, lon) in corridor) {
+                flatCoords.add(lat)
+                flatCoords.add(lon)
+            }
+
+            val reqId = UUID.randomUUID().toString()
+            val deferred = CompletableDeferred<AutoMessage.AlongRoutePoiResponse>()
+            pendingAlongRoutePois[reqId] = deferred
+            try {
+                val sent = server.send(
+                    AutoMessage.AlongRoutePoiRequest(
+                        requestId = reqId,
+                        category = category,
+                        routeSamplePoints = flatCoords,
+                    ),
+                )
+                if (!sent) {
+                    _state.update { it.copy(isSearchingAlongRoutePoi = false) }
+                    return@launch
+                }
+                val resp = withTimeoutOrNull(12_000L) { deferred.await() }
+                if (resp != null && resp.pois.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            isSearchingAlongRoutePoi = false,
+                            alongRoutePois = resp.pois,
+                            lastActionStatus = "${resp.pois.size} $category trovati lungo la rotta",
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            isSearchingAlongRoutePoi = false,
+                            alongRoutePois = emptyList(),
+                            lastActionStatus = resp?.error ?: "Nessun $category lungo i prossimi 15 km",
+                        )
+                    }
+                }
+            } finally {
+                pendingAlongRoutePois.remove(reqId)
+            }
+        }
+    }
+
+    fun addPoiAsWaypoint(poi: AlongRoutePoi) {
+        val current = _state.value.activeRoute ?: return
+        clearAlongRoutePois()
+        val combinedLabel = "${poi.name} → ${current.destinationLabel}"
+        _state.update {
+            it.copy(
+                isRouting = true,
+                routePreviewOptions = emptyList(),
+                lastActionStatus = "Aggiungo tappa ${poi.name}...",
+            )
+        }
+        calculateRouteTo(
+            destLabel = combinedLabel,
+            destLat = current.destinationLat,
+            destLon = current.destinationLon,
+            showPreview = false,
+            waypointLat = poi.lat,
+            waypointLon = poi.lon,
+        )
     }
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(appContext)
@@ -355,18 +555,24 @@ class GoogleMapsLauncher(
                 lastActionStatus = "Calcolo percorso verso ${place.name}...",
             )
         }
-        calculateRouteTo(place.name, place.lat, place.lon)
+        calculateRouteTo(place.name, place.lat, place.lon, showPreview = true)
     }
 
     fun stopNavigationAndReturn() {
         searchJob?.cancel()
         routeJob?.cancel()
         consecutiveOffRouteFixes = 0
+        spokenStepThresholds.clear()
         QuickReturnOverlayService.hide(appContext)
         _state.update {
             it.copy(
                 activeDestinationLabel = null,
                 activeRoute = null,
+                routePreviewOptions = emptyList(),
+                selectedPreviewIndex = 0,
+                isSearchingAlongRoutePoi = false,
+                alongRoutePois = emptyList(),
+                alongRoutePoiCategory = null,
                 isRouting = false,
                 isSearching = false,
                 searchResults = emptyList(),
@@ -381,28 +587,44 @@ class GoogleMapsLauncher(
         destLat: Double,
         destLon: Double,
         headingDegrees: Float? = latestBearingDegrees,
+        showPreview: Boolean = false,
+        waypointLat: Double? = null,
+        waypointLon: Double? = null,
     ) {
         routeJob?.cancel()
         routeJob = scope.launch {
             val startLat = _state.value.currentLat ?: DEFAULT_START_LAT
             val startLon = _state.value.currentLon ?: DEFAULT_START_LON
-            val route = queryOsrmRoute(
+            val avoidTolls = _state.value.avoidTolls
+            val routes = queryRouteOptions(
                 startLat = startLat,
                 startLon = startLon,
                 destLat = destLat,
                 destLon = destLon,
                 destLabel = destLabel,
                 headingDegrees = headingDegrees,
+                avoidTolls = avoidTolls,
+                maxAlternatives = if (showPreview && waypointLat == null) 1 else 0,
+                waypointLat = waypointLat,
+                waypointLon = waypointLon,
             )
-            if (route != null) {
+            val primary = routes.firstOrNull()
+            if (primary != null) {
                 consecutiveOffRouteFixes = 0
+                spokenStepThresholds.clear()
                 _state.update {
                     it.copy(
                         isRouting = false,
-                        activeRoute = route.copy(currentStepIndex = 0),
+                        activeRoute = primary.copy(currentStepIndex = 0),
+                        routePreviewOptions = if (showPreview) routes else emptyList(),
+                        selectedPreviewIndex = 0,
                         activeDestinationLabel = destLabel,
                         searchError = null,
-                        lastActionStatus = "In navigazione verso $destLabel",
+                        lastActionStatus = if (showPreview) {
+                            "Anteprima percorso verso $destLabel"
+                        } else {
+                            "In navigazione verso $destLabel"
+                        },
                     )
                 }
             } else {
@@ -436,6 +658,8 @@ class GoogleMapsLauncher(
             ) {
                 consecutiveOffRouteFixes = 0
                 lastRerouteMs = now
+                spokenStepThresholds.clear()
+                sendNavigationTts("Ricalcolo percorso", priority = true)
                 _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo percorso nella tua direzione...") }
                 calculateRouteTo(
                     destLabel = route.destinationLabel,
@@ -466,6 +690,10 @@ class GoogleMapsLauncher(
             haversineMeters(lat, lon, nextStep.maneuverLat, nextStep.maneuverLon)
         } else {
             distToDest
+        }
+
+        if (nextStep != null) {
+            maybeSpeakManeuverCue(stepIdx, nextStep, distToNext)
         }
 
         val remainingFromFollowingSteps = if (stepIdx + 1 < route.steps.size) {
@@ -615,14 +843,18 @@ class GoogleMapsLauncher(
         }.getOrDefault(emptyList())
     }
 
-    private suspend fun queryOsrmRoute(
+    private suspend fun queryRouteOptions(
         startLat: Double,
         startLon: Double,
         destLat: Double,
         destLon: Double,
         destLabel: String,
         headingDegrees: Float? = null,
-    ): ActiveRoute? = withContext(Dispatchers.IO) {
+        avoidTolls: Boolean = false,
+        maxAlternatives: Int = 1,
+        waypointLat: Double? = null,
+        waypointLon: Double? = null,
+    ): List<ActiveRoute> = withContext(Dispatchers.IO) {
         val normalizedHeading = headingDegrees?.takeIf { it.isFinite() }?.let { h ->
             (((h.toInt()) % 360) + 360) % 360
         }
@@ -640,12 +872,16 @@ class GoogleMapsLauncher(
                         toLat = destLat,
                         toLon = destLon,
                         headingDegrees = normalizedHeading?.toFloat(),
+                        avoidTolls = avoidTolls,
+                        maxAlternatives = maxAlternatives,
+                        waypointLat = waypointLat,
+                        waypointLon = waypointLon,
                     ),
                 )
                 if (sent) {
                     val response = withTimeoutOrNull(15_000L) { deferred.await() }
                     if (response != null && response.rawJson.isNotBlank()) {
-                        return@withContext parseRouteJson(response.rawJson, destLat, destLon, destLabel)
+                        return@withContext parseRouteAlternatives(response.rawJson, destLat, destLon, destLabel)
                     }
                 }
             } finally {
@@ -655,22 +891,51 @@ class GoogleMapsLauncher(
 
         // 2. Fallback: direct HTTP/proxy call from tablet.
         runCatching {
-            val bearingsParam = if (normalizedHeading != null) {
-                "&bearings=$normalizedHeading,45;"
+            val bearingsParam = if (normalizedHeading != null && waypointLat == null) "&bearings=$normalizedHeading,45;" else ""
+            val excludeParam = if (avoidTolls) "&exclude=toll" else ""
+            val altParam = if (maxAlternatives > 0 && waypointLat == null) "&alternatives=true" else ""
+            val coordsPath = if (waypointLat != null && waypointLon != null) {
+                "$startLon,$startLat;$waypointLon,$waypointLat;$destLon,$destLat"
             } else {
-                ""
+                "$startLon,$startLat;$destLon,$destLat"
             }
-            val url = "https://router.project-osrm.org/route/v1/driving/" +
-                "$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true$bearingsParam"
+            val url = "https://router.project-osrm.org/route/v1/driving/$coordsPath" +
+                "?overview=full&geometries=geojson&steps=true$bearingsParam$excludeParam$altParam"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "AutoDriveHeadunit/1.0")
                 .build()
             buildHttpClient().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                parseOsrmJson(resp.body?.string().orEmpty(), destLat, destLon, destLabel)
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                parseRouteAlternatives(resp.body?.string().orEmpty(), destLat, destLon, destLabel)
             }
-        }.getOrNull()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseRouteAlternatives(
+        body: String,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+    ): List<ActiveRoute> {
+        val isTomTom = runCatching {
+            JSONObject(body).optString("provider") == "tomtom"
+        }.getOrDefault(false)
+        return if (isTomTom) {
+            val count = runCatching {
+                JSONObject(body).optJSONObject("routing")?.optJSONArray("routes")?.length() ?: 0
+            }.getOrDefault(0).coerceAtMost(2)
+            (0 until count).mapNotNull { idx ->
+                parseTomTomBundleJson(body, destLat, destLon, destLabel, routeIndex = idx)
+            }
+        } else {
+            val count = runCatching {
+                JSONObject(body).optJSONArray("routes")?.length() ?: 0
+            }.getOrDefault(0).coerceAtMost(2)
+            (0 until count).mapNotNull { idx ->
+                parseOsrmJson(body, destLat, destLon, destLabel, routeIndex = idx)
+            }
+        }
     }
 
     private fun parseRouteJson(
@@ -679,14 +944,7 @@ class GoogleMapsLauncher(
         destLon: Double,
         destLabel: String,
     ): ActiveRoute? {
-        val isTomTom = runCatching {
-            JSONObject(body).optString("provider") == "tomtom"
-        }.getOrDefault(false)
-        return if (isTomTom) {
-            parseTomTomBundleJson(body, destLat, destLon, destLabel)
-        } else {
-            parseOsrmJson(body, destLat, destLon, destLabel)
-        }
+        return parseRouteAlternatives(body, destLat, destLon, destLabel).firstOrNull()
     }
 
     private fun parseTomTomBundleJson(
@@ -694,13 +952,14 @@ class GoogleMapsLauncher(
         destLat: Double,
         destLon: Double,
         destLabel: String,
+        routeIndex: Int = 0,
     ): ActiveRoute? {
         return runCatching {
             val bundle = JSONObject(body)
             val routing = bundle.optJSONObject("routing") ?: return@runCatching null
             val routes = routing.optJSONArray("routes") ?: return@runCatching null
-            if (routes.length() == 0) return@runCatching null
-            val routeObj = routes.getJSONObject(0)
+            if (routeIndex >= routes.length()) return@runCatching null
+            val routeObj = routes.getJSONObject(routeIndex)
 
             val summary = routeObj.optJSONObject("summary") ?: JSONObject()
             val totalDistance = summary.optDouble("lengthInMeters", 0.0)
@@ -708,9 +967,9 @@ class GoogleMapsLauncher(
 
             val geometry = mutableListOf<Pair<Double, Double>>()
             val legs = routeObj.optJSONArray("legs")
-            if (legs != null && legs.length() > 0) {
-                val points = legs.getJSONObject(0).optJSONArray("points")
-                if (points != null) {
+            if (legs != null) {
+                for (legIdx in 0 until legs.length()) {
+                    val points = legs.getJSONObject(legIdx).optJSONArray("points") ?: continue
                     for (i in 0 until points.length()) {
                         val pt = points.optJSONObject(i) ?: continue
                         val lat = pt.optDouble("latitude", Double.NaN)
@@ -722,18 +981,35 @@ class GoogleMapsLauncher(
                 }
             }
 
-            // Parse traffic & roadworks sections into orange/red polyline segments.
+            // Parse traffic, roadworks, and speedLimit sections.
             val trafficSegments = mutableListOf<TrafficSegment>()
+            val speedLimitSegments = mutableListOf<SpeedLimitSegment>()
             val sections = routeObj.optJSONArray("sections")
             if (sections != null && geometry.isNotEmpty()) {
                 for (i in 0 until sections.length()) {
                     val sec = sections.optJSONObject(i) ?: continue
                     val secType = sec.optString("sectionType", "").uppercase()
-                    if (secType != "TRAFFIC" && secType != "ROADWORKS") continue
-
                     val startIdx = sec.optInt("startPointIndex", -1).coerceIn(0, geometry.size - 1)
                     val endIdx = sec.optInt("endPointIndex", -1).coerceIn(startIdx, geometry.size - 1)
                     if (endIdx <= startIdx) continue
+
+                    if (secType == "SPEED_LIMIT" || secType == "SPEEDLIMIT") {
+                        val maxSpeed = sec.optInt("maxSpeedLimitInKmh", 0)
+                            .takeIf { it > 0 }
+                            ?: sec.optInt("speedLimitInKmh", 0)
+                        if (maxSpeed in 10..200) {
+                            speedLimitSegments.add(
+                                SpeedLimitSegment(
+                                    startPointIndex = startIdx,
+                                    endPointIndex = endIdx,
+                                    speedLimitKmh = maxSpeed,
+                                ),
+                            )
+                        }
+                        continue
+                    }
+
+                    if (secType != "TRAFFIC" && secType != "ROADWORKS") continue
 
                     val magnitude = sec.optInt("magnitudeOfDelay", 1)
                     val simpleCat = sec.optString("simpleCategory", "").uppercase()
@@ -809,6 +1085,7 @@ class GoogleMapsLauncher(
                 distanceToNextManeuverMeters = initialDist,
                 trafficSegments = trafficSegments,
                 incidents = incidents,
+                speedLimitSegments = speedLimitSegments,
             )
         }.getOrNull()
     }
@@ -888,12 +1165,13 @@ class GoogleMapsLauncher(
         destLat: Double,
         destLon: Double,
         destLabel: String,
+        routeIndex: Int = 0,
     ): ActiveRoute? {
         return runCatching {
             val root = JSONObject(body)
             val routes = root.optJSONArray("routes") ?: return@runCatching null
-            if (routes.length() == 0) return@runCatching null
-            val routeObj = routes.getJSONObject(0)
+            if (routeIndex >= routes.length()) return@runCatching null
+            val routeObj = routes.getJSONObject(routeIndex)
 
             val totalDistance = routeObj.optDouble("distance", 0.0)
             val totalDuration = routeObj.optDouble("duration", 0.0)
@@ -1050,10 +1328,65 @@ class GoogleMapsLauncher(
         }
     }
 
+    private fun sampleAheadCorridor(
+        geometry: List<Pair<Double, Double>>,
+        curLat: Double,
+        curLon: Double,
+        maxAheadMeters: Double,
+    ): List<Pair<Double, Double>> {
+        if (geometry.isEmpty()) return emptyList()
+        var closestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        for (i in geometry.indices) {
+            val d = haversineMeters(curLat, curLon, geometry[i].first, geometry[i].second)
+            if (d < bestDist) {
+                bestDist = d
+                closestIdx = i
+            }
+        }
+        val sampled = mutableListOf(geometry[closestIdx])
+        var accum = 0.0
+        var lastAdded = geometry[closestIdx]
+        for (i in (closestIdx + 1) until geometry.size) {
+            val prev = geometry[i - 1]
+            val cur = geometry[i]
+            accum += haversineMeters(prev.first, prev.second, cur.first, cur.second)
+            if (haversineMeters(lastAdded.first, lastAdded.second, cur.first, cur.second) >= 750.0) {
+                sampled.add(cur)
+                lastAdded = cur
+            }
+            if (accum >= maxAheadMeters) break
+        }
+        if (sampled.size == 1 && geometry.size > closestIdx + 1) {
+            sampled.add(geometry.last())
+        }
+        return sampled
+    }
+
     private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val out = FloatArray(1)
         Location.distanceBetween(lat1, lon1, lat2, lon2, out)
         return out[0].toDouble()
+    }
+
+    private fun resolveRouteSpeedLimit(route: ActiveRoute?, lat: Double, lon: Double): Int? {
+        if (route == null || route.speedLimitSegments.isEmpty() || route.geometry.isEmpty()) return null
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+        var closestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        for (i in route.geometry.indices) {
+            val (pLat, pLon) = route.geometry[i]
+            val d = hypot((pLon - lon) * lonScale, (pLat - lat) * latScale)
+            if (d < bestDist) {
+                bestDist = d
+                closestIdx = i
+            }
+        }
+        if (bestDist > 45.0) return null
+        return route.speedLimitSegments.firstOrNull { seg ->
+            closestIdx in seg.startPointIndex..seg.endPointIndex
+        }?.speedLimitKmh
     }
 
     private fun minDistanceToPolylineMeters(
@@ -1088,6 +1421,84 @@ class GoogleMapsLauncher(
         return best
     }
 
+    private fun handleIncomingSpeedCameraAlert(alert: AutoMessage.SpeedCameraAlert) {
+        speedCameraClearJob?.cancel()
+        if (alert.distanceMeters <= 0 || alert.type.isBlank()) {
+            _state.update { it.copy(activeSpeedCameraAlert = null) }
+            return
+        }
+
+        _state.update { it.copy(activeSpeedCameraAlert = alert) }
+
+        val now = System.currentTimeMillis()
+        val key = alert.type.uppercase()
+        val lastSpoken = lastSpeedCameraTtsByType[key] ?: 0L
+        if (now - lastSpoken >= SPEED_CAMERA_TTS_COOLDOWN_MS) {
+            lastSpeedCameraTtsByType[key] = now
+            val spokenKind = if (key == "TUTOR") "tutor" else "autovelox"
+            val spokenDist = ((alert.distanceMeters + 25) / 50) * 50
+            val limitSuffix = alert.maxSpeedKmh?.let { ", limite $it chilometri orari" }.orEmpty()
+            sendNavigationTts(
+                text = "Attenzione, $spokenKind tra ${spokenDist.coerceAtLeast(50)} metri$limitSuffix",
+                priority = true,
+            )
+        }
+
+        speedCameraClearJob = scope.launch {
+            delay(SPEED_CAMERA_BANNER_TIMEOUT_MS)
+            _state.update { it.copy(activeSpeedCameraAlert = null) }
+        }
+    }
+
+    private fun maybeSpeakManeuverCue(stepIdx: Int, step: RouteStep, distMeters: Double) {
+        if (_state.value.voiceGuidanceMuted) return
+        val spokenManeuver = formatSpokenManeuver(step)
+        if (spokenManeuver.isBlank()) return
+
+        when {
+            distMeters <= 40.0 -> {
+                if (spokenStepThresholds.add("$stepIdx:40")) {
+                    sendNavigationTts("$spokenManeuver ora", priority = true)
+                }
+            }
+
+            distMeters in 55.0..170.0 -> {
+                if (spokenStepThresholds.add("$stepIdx:150")) {
+                    val rounded = (((distMeters + 25.0) / 50.0).toInt() * 50).coerceIn(100, 200)
+                    sendNavigationTts("Tra $rounded metri $spokenManeuver", priority = false)
+                }
+            }
+
+            distMeters in 220.0..520.0 -> {
+                if (spokenStepThresholds.add("$stepIdx:500")) {
+                    val rounded = (((distMeters + 50.0) / 100.0).toInt() * 100).coerceIn(300, 500)
+                    sendNavigationTts("Tra $rounded metri $spokenManeuver", priority = false)
+                }
+            }
+        }
+    }
+
+    private fun formatSpokenManeuver(step: RouteStep): String {
+        val base = step.instruction.trim()
+        val road = step.roadName.trim()
+        if (base.isBlank()) return road
+        return if (road.isNotBlank() && !base.contains(road, ignoreCase = true)) {
+            "$base su $road"
+        } else {
+            base
+        }
+    }
+
+    private fun sendNavigationTts(text: String, priority: Boolean) {
+        if (_state.value.voiceGuidanceMuted) return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (server.connectionState.value.status != ServerStatus.CONNECTED) return
+        scope.launch {
+            server.send(AutoMessage.SpeakTts(text = clean, priority = priority))
+        }
+    }
+
     companion object {
         const val GOOGLE_MAPS_PACKAGE: String = "com.google.android.apps.maps"
         private const val DEFAULT_START_LAT: Double = 45.4642
@@ -1098,5 +1509,7 @@ class GoogleMapsLauncher(
         private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
         private const val INCIDENT_ALERT_DISTANCE_METERS: Double = 500.0
         private const val REROUTE_COOLDOWN_MS: Long = 8_000L
+        private const val SPEED_CAMERA_TTS_COOLDOWN_MS: Long = 60_000L
+        private const val SPEED_CAMERA_BANNER_TIMEOUT_MS: Long = 5_000L
     }
 }

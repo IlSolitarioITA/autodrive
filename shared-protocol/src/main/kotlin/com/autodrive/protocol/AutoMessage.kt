@@ -77,6 +77,17 @@ data class MediaQueueItem(
 )
 
 @Serializable
+data class AlongRoutePoi(
+    val name: String,
+    val category: String,
+    val lat: Double,
+    val lon: Double,
+    val detourKm: Double,
+    val detourMin: Int,
+    val address: String = "",
+)
+
+@Serializable
 sealed interface AutoMessage {
 
     @Serializable
@@ -251,6 +262,10 @@ sealed interface AutoMessage {
         val toLat: Double,
         val toLon: Double,
         val headingDegrees: Float? = null,
+        val avoidTolls: Boolean = false,
+        val maxAlternatives: Int = 1,
+        val waypointLat: Double? = null,
+        val waypointLon: Double? = null,
     ) : AutoMessage
 
     @Serializable
@@ -312,6 +327,7 @@ sealed interface AutoMessage {
         val bearing: Float = 0f,
         val accuracy: Float = 0f,
         val timestampMs: Long = 0L,
+        val speedLimitKmh: Int? = null,
     ) : AutoMessage
 
     @Serializable
@@ -324,5 +340,143 @@ sealed interface AutoMessage {
     @SerialName("diagnostic_log_ack")
     data class DiagnosticLogAck(
         val count: Int = 0,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("weather_update")
+    data class WeatherUpdate(
+        val temperatureC: Int,
+        val weatherCode: Int,
+        val isDay: Boolean,
+        val locationName: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("speak_tts")
+    data class SpeakTts(
+        val text: String,
+        val priority: Boolean = false,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("speed_camera_alert")
+    data class SpeedCameraAlert(
+        val type: String,
+        val distanceMeters: Int,
+        val maxSpeedKmh: Int? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("incoming_chat_message")
+    data class IncomingChatMessage(
+        val notificationKey: String,
+        val appName: String,
+        val sender: String,
+        val text: String,
+        val canReply: Boolean,
+        val timestampMs: Long,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("read_chat_message")
+    data class ReadChatMessage(
+        val notificationKey: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("reply_chat_message_voice")
+    data class ReplyChatMessageVoice(
+        val notificationKey: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("dismiss_chat_message")
+    data class DismissChatMessage(
+        val notificationKey: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("incoming_call_state")
+    data class IncomingCallState(
+        val state: String,
+        val callerName: String,
+        val callerNumber: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("call_control_action")
+    data class CallControlAction(
+        val action: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("wake_word_triggered")
+    data class WakeWordTriggered(
+        val keyword: String = "Jarvis",
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_call_contact")
+    data class VoiceCallContact(
+        val contactName: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_send_whatsapp")
+    data class VoiceSendWhatsApp(
+        val recipientName: String,
+        val messageText: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_navigate_destination")
+    data class VoiceNavigateDestination(
+        val query: String,
+        val fromLat: Double? = null,
+        val fromLon: Double? = null,
+        val headingDegrees: Float? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("direct_route_push")
+    data class DirectRoutePush(
+        val destinationLabel: String,
+        val destLat: Double,
+        val destLon: Double,
+        val rawRouteJson: String,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("along_route_poi_request")
+    data class AlongRoutePoiRequest(
+        val requestId: String,
+        val category: String,
+        val routeSamplePoints: List<Double>,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("along_route_poi_response")
+    data class AlongRoutePoiResponse(
+        val requestId: String,
+        val category: String,
+        val pois: List<AlongRoutePoi> = emptyList(),
+        val error: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_share_eta_whatsapp")
+    data class VoiceShareEtaWhatsApp(
+        val recipientName: String,
+        val destinationLabel: String? = null,
+        val remainingDurationSeconds: Double? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("trip_stats_update")
+    data class TripStatsUpdate(
+        val distanceKm: Double,
+        val durationSec: Long,
+        val avgSpeedKmh: Int,
+        val maxSpeedKmh: Int,
     ) : AutoMessage
 }

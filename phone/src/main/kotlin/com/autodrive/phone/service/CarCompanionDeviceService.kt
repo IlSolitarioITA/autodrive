@@ -42,6 +42,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         if (!runtime.carBluetoothPrefs.matchesTarget(address)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
         runtime.carBluetoothPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+        runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 
@@ -54,6 +55,7 @@ class CarCompanionDeviceService : CompanionDeviceService() {
         if (!runtime.carBluetoothPrefs.matchesTarget(mac, name)) return
         runtime.carBluetoothPrefs.setLastKnownTargetConnected(false)
         runtime.carBluetoothPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+        runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
         CompanionForegroundService.stopAutoConnect(applicationContext)
     }
 }

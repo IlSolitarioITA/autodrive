@@ -39,6 +39,7 @@ import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.WsClientStatus
+import com.autodrive.phone.ota.OtaManagerPhone
 import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.phone.ui.PhoneAutomotiveColorScheme
 import com.autodrive.phone.ui.PhonePhase1Screen
@@ -51,10 +52,58 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var runtime: PhoneRuntime
     private var pendingAssociationMac: String? = null
+    private var pendingBackupIncludeApiKeys: Boolean = false
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null || !::runtime.isInitialized) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val json = runtime.backupManager.exportToJson(pendingBackupIncludeApiKeys)
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: throw IllegalStateException("Impossibile scrivere il file")
+            }
+            launch(Dispatchers.Main) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (result.isSuccess) "Backup esportato con successo" else "Errore esportazione: ${result.exceptionOrNull()?.message}",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || !::runtime.isInitialized) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val outcome = runCatching {
+                val raw = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: throw IllegalStateException("Impossibile leggere il file")
+                runtime.backupManager.importFromJson(raw)
+            }.getOrElse { Result.failure(it) }
+            launch(Dispatchers.Main) {
+                Toast.makeText(
+                    this@MainActivity,
+                    outcome.getOrElse { it.message ?: "Errore importazione backup" },
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { _ -> }
+    ) { _ ->
+        if (::runtime.isInitialized) {
+            runtime.callManager.refreshListenerIfPermitted()
+            runtime.wakeWordManager.refreshAfterPermissionGrant()
+        }
+    }
 
     private val companionAssociationLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
@@ -228,7 +277,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onCheckOtaUpdates = { repo ->
-                        runtime.otaManager.checkForUpdates(repo)
+                        runtime.otaManager.checkForUpdates(repo, autoInstallPhoneUpdate = true)
                     },
                     onInstallPhoneUpdate = {
                         runtime.otaManager.downloadAndInstallPhoneUpdate()
@@ -304,6 +353,40 @@ class MainActivity : ComponentActivity() {
                         DiagnosticLogger.clearUnifiedLogs(this@MainActivity)
                         Toast.makeText(this@MainActivity, "Log unificati puliti", Toast.LENGTH_SHORT).show()
                     },
+                    parkedLocationFlow = runtime.parkingLocationStore.parkedLocation,
+                    onNavigateToParkedCar = { loc ->
+                        openWalkingNavigationToCar(loc.lat, loc.lon)
+                    },
+                    onClearParkedCar = {
+                        runtime.parkingLocationStore.clearParkingLocation()
+                    },
+                    jarvisWakeWordStatusFlow = runtime.wakeWordManager.statusText,
+                    onToggleJarvisWakeWord = { enabled ->
+                        lifecycleScope.launch {
+                            runtime.preferences.saveJarvisWakeWordEnabled(enabled)
+                        }
+                    },
+                    onSavePicovoiceAccessKey = { key ->
+                        lifecycleScope.launch {
+                            runtime.preferences.savePicovoiceAccessKey(key)
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (key.isBlank()) "Picovoice AccessKey rimossa" else "Picovoice AccessKey salvata",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                    tripHistoryFlow = runtime.tripRecorder.history,
+                    activeTripFlow = runtime.tripRecorder.activeTrip,
+                    onDeleteTrip = { id -> runtime.tripRecorder.deleteTrip(id) },
+                    onClearTripHistory = { runtime.tripRecorder.clearHistory() },
+                    onExportBackup = { includeKeys ->
+                        pendingBackupIncludeApiKeys = includeKeys
+                        exportBackupLauncher.launch("autodrive_backup.json")
+                    },
+                    onImportBackup = {
+                        importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
                 )
             }
         }
@@ -317,6 +400,15 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingNavigationIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(OtaManagerPhone.EXTRA_OPEN_OTA_UPDATE, false)) {
+            intent.removeExtra(OtaManagerPhone.EXTRA_OPEN_OTA_UPDATE)
+            if (runtime.otaManager.state.value.phoneUpdateAvailable != null) {
+                runtime.otaManager.downloadAndInstallPhoneUpdate()
+            } else {
+                runtime.otaManager.checkForUpdates(autoInstallPhoneUpdate = true)
+            }
+            return
+        }
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 val uri = intent.data ?: return
@@ -398,6 +490,26 @@ class MainActivity : ComponentActivity() {
         return lat to lon
     }
 
+    private fun openWalkingNavigationToCar(lat: Double, lon: Double) {
+        val navUri = Uri.parse("google.navigation:q=$lat,$lon&mode=w")
+        val mapsIntent = Intent(Intent.ACTION_VIEW, navUri).apply {
+            setPackage("com.google.android.apps.maps")
+        }
+        val launched = runCatching {
+            startActivity(mapsIntent)
+            true
+        }.getOrDefault(false)
+
+        if (!launched) {
+            val fallbackUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon(Auto+parcheggiata)")
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, fallbackUri))
+            }.onFailure {
+                Toast.makeText(this, "Nessuna app mappe disponibile", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
         return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(true)
@@ -474,6 +586,10 @@ class MainActivity : ComponentActivity() {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.READ_PHONE_STATE)
+            add(Manifest.permission.ANSWER_PHONE_CALLS)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.READ_CONTACTS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }

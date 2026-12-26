@@ -2,7 +2,9 @@ package com.autodrive.headunit.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -44,6 +47,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,9 +87,14 @@ import com.autodrive.headunit.navigation.SearchResultPlace
 import com.autodrive.headunit.navigation.SolarCalculator
 import com.autodrive.headunit.navigation.TrafficIncident
 import com.autodrive.headunit.navigation.TrafficSeverity
+import com.autodrive.protocol.AlongRoutePoi
+import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.PlaceCategory
 import com.autodrive.protocol.SavedPlace
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -96,22 +106,32 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.module.http.HttpRequestUtil
+import org.maplibre.android.offline.OfflineManager
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import okhttp3.Cache
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import com.autodrive.protocol.NetworkConfig
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 private const val MAP_NIGHT_STYLE_URL = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
@@ -133,6 +153,13 @@ private const val GPS_SMOOTH_ALPHA = 0.35
 private const val BEARING_SMOOTH_ALPHA = 0.30f
 private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 2.78f // ~10 km/h
 private const val DEAD_RECKONING_MAX_MS = 1_000L // max 1.0s linear interpolation between fixes
+private const val TUNNEL_DEAD_RECKONING_MAX_MS = 90_000L // max 90s extended tunnel dead-reckoning along route
+private const val TUNNEL_MIN_SPEED_MPS = 5.5f // ~20 km/h
+private const val TUNNEL_REALIGN_ANIM_MS = 400
+private const val MAP_AMBIENT_CACHE_BYTES = 150L * 1024L * 1024L // 150 MB MapLibre ambient cache
+private const val MAP_HTTP_DISK_CACHE_BYTES = 100L * 1024L * 1024L // 100 MB OkHttp tile cache
+private const val AUTO_DAY_BRIGHTNESS = 0.92f
+private const val AUTO_NIGHT_BRIGHTNESS = 0.28f
 private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
 private const val CAMERA_ANIM_DURATION_MS = 250
 private const val MANUAL_PAN_REALIGN_MS = 8_000L
@@ -159,6 +186,7 @@ private class NativeMapTracker(
     @Volatile var latestActiveRoute: ActiveRoute? = null
     @Volatile var isTrackingGps: Boolean = true
     @Volatile var orientationMode: MapOrientationMode = MapOrientationMode.HEADING_UP
+    @Volatile var isTunnelDeadReckoning: Boolean = false
 }
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
@@ -190,9 +218,11 @@ private enum class MapPlaceDialogMode {
 fun CoolwalkMapPanel(
     navState: NavigationUiState,
     places: List<SavedPlace>,
+    tripStats: AutoMessage.TripStatsUpdate? = null,
     expanded: Boolean,
     mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
     onQuickToggleDayNight: (nightMode: Boolean) -> Unit = {},
+    onToggleVoiceGuidanceMuted: () -> Unit = {},
     proxyActive: Boolean = false,
     proxyHost: String = "",
     onNavigateQuery: (String) -> Unit,
@@ -201,6 +231,12 @@ fun CoolwalkMapPanel(
     onSelectSearchResult: (SearchResultPlace) -> Unit,
     onClearSearchResults: () -> Unit,
     onStopNavigation: () -> Unit,
+    onToggleAvoidTolls: () -> Unit = {},
+    onSelectPreviewRoute: (Int) -> Unit = {},
+    onConfirmStartPreviewRoute: () -> Unit = {},
+    onSearchPoiAlongRoute: (String) -> Unit = {},
+    onAddPoiWaypoint: (AlongRoutePoi) -> Unit = {},
+    onClearAlongRoutePois: () -> Unit = {},
     onUpdateGpsLocation: (Double, Double) -> Unit,
     onSaveHome: (String) -> Unit,
     onSaveWork: (String) -> Unit,
@@ -227,6 +263,10 @@ fun CoolwalkMapPanel(
     var lastManualGestureMs by remember { mutableLongStateOf(0L) }
     var orientationMode by remember { mutableStateOf(MapOrientationMode.HEADING_UP) }
     var currentBearing by remember { mutableFloatStateOf(0f) }
+    var isTunnelEstimatedGps by remember { mutableStateOf(false) }
+    var manualBrightnessOverride by remember { mutableStateOf<Float?>(null) }
+    var brightnessPillOpen by remember { mutableStateOf(false) }
+    var mapOkHttpClient by remember { mutableStateOf<OkHttpClient?>(null) }
 
     // Non-Compose holder: high-frequency GPS updates NEVER trigger Compose recompositions.
     val nativeTracker = remember {
@@ -243,6 +283,13 @@ fun CoolwalkMapPanel(
     var autoIsNight by remember {
         mutableStateOf(!SolarCalculator.isDaytime(navState.currentLat, navState.currentLon))
     }
+    // Tapping the Sun/Moon button on the map acts as a session-only manual override without
+    // permanently overwriting AUTO (Sunrise/Sunset) in preferences.
+    var sessionNightOverride by remember { mutableStateOf<Boolean?>(null) }
+
+    LaunchedEffect(mapThemeMode) {
+        sessionNightOverride = null
+    }
 
     // Periodically recompute astronomical sunrise/sunset in AUTO mode (every 60s or on GPS update).
     LaunchedEffect(mapThemeMode, navState.currentLat, navState.currentLon) {
@@ -254,14 +301,34 @@ fun CoolwalkMapPanel(
         }
     }
 
-    val effectiveNightMode = when (mapThemeMode) {
+    val effectiveNightMode = sessionNightOverride ?: when (mapThemeMode) {
         MapThemePreference.AUTO -> autoIsNight
         MapThemePreference.DAY -> false
         MapThemePreference.NIGHT -> true
     }
 
+    // Automatic Window-level screen brightness (Sunrise/Sunset via NOAA SolarCalculator) + session override.
+    val effectiveBrightness = (manualBrightnessOverride ?: if (autoIsNight) AUTO_NIGHT_BRIGHTNESS else AUTO_DAY_BRIGHTNESS)
+        .coerceIn(0.10f, 1.0f)
+    LaunchedEffect(effectiveBrightness) {
+        runCatching {
+            val window = context.findHostActivity()?.window ?: return@runCatching
+            val lp = window.attributes
+            if (lp.screenBrightness != effectiveBrightness) {
+                lp.screenBrightness = effectiveBrightness
+                window.attributes = lp
+            }
+        }
+    }
+
     val homePlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.HOME } }
     val workPlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.WORK } }
+    val recentTwoPlaces = remember(places) {
+        places
+            .filter { it.category == PlaceCategory.RECENT }
+            .sortedByDescending { it.updatedAtMs }
+            .take(2)
+    }
     val quickPlaces = remember(places) {
         places
             .filter { it.category != PlaceCategory.HOME && it.category != PlaceCategory.WORK }
@@ -270,15 +337,84 @@ fun CoolwalkMapPanel(
 
     fun ensureMapLibreProxyClient(host: String) {
         val cleaned = host.trim()
-        if (cleaned.isNotBlank() && cleaned != lastProxyAppliedHost) {
+        val needsInit = mapOkHttpClient == null || (cleaned.isNotBlank() && cleaned != lastProxyAppliedHost)
+        if (needsInit) {
             runCatching {
-                val client = OkHttpClient.Builder()
-                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(cleaned, NetworkConfig.PROXY_PORT)))
+                val cacheDir = File(context.cacheDir, "map_tiles_cache").apply { mkdirs() }
+                val diskCache = Cache(cacheDir, MAP_HTTP_DISK_CACHE_BYTES)
+                val builder = OkHttpClient.Builder()
+                    .cache(diskCache)
                     .connectTimeout(10, TimeUnit.SECONDS)
                     .readTimeout(20, TimeUnit.SECONDS)
-                    .build()
+                    .addInterceptor { chain ->
+                        val request = chain.request()
+                        try {
+                            chain.proceed(request)
+                        } catch (ioe: java.io.IOException) {
+                            // Offline fallback: serve cached vector tiles when cellular/proxy is unavailable.
+                            val offlineReq = request.newBuilder()
+                                .cacheControl(
+                                    CacheControl.Builder()
+                                        .onlyIfCached()
+                                        .maxStale(30, TimeUnit.DAYS)
+                                        .build(),
+                                )
+                                .build()
+                            chain.proceed(offlineReq)
+                        }
+                    }
+                    .addNetworkInterceptor { chain ->
+                        val response = chain.proceed(chain.request())
+                        if (response.header("Cache-Control").isNullOrBlank()) {
+                            response.newBuilder()
+                                .header("Cache-Control", "public, max-age=604800")
+                                .build()
+                        } else {
+                            response
+                        }
+                    }
+
+                if (cleaned.isNotBlank()) {
+                    builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(cleaned, NetworkConfig.PROXY_PORT)))
+                    lastProxyAppliedHost = cleaned
+                }
+                val client = builder.build()
+                mapOkHttpClient = client
                 HttpRequestUtil.setOkHttpClient(client)
-                lastProxyAppliedHost = cleaned
+            }
+        }
+    }
+
+    // Low-priority background tile pre-fetch along newly calculated routes (zoom 13 & 15)
+    // so vector tiles stay warmed in the 100MB HTTP disk cache through tunnels / dead zones.
+    LaunchedEffect(navState.activeRoute?.destinationLabel, navState.activeRoute?.geometry?.size) {
+        val route = navState.activeRoute ?: return@LaunchedEffect
+        if (route.geometry.size < 2) return@LaunchedEffect
+        val client = mapOkHttpClient ?: return@LaunchedEffect
+        val isNight = effectiveNightMode
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val sampled = samplePolylinePoints(route.geometry, maxSamples = 20)
+                val tileKeys = LinkedHashSet<Triple<Int, Int, Int>>()
+                for ((lat, lon) in sampled) {
+                    tileKeys.add(latLonToTile(lat, lon, 13))
+                    tileKeys.add(latLonToTile(lat, lon, 15))
+                }
+                for ((z, x, y) in tileKeys) {
+                    if (!isActive) break
+                    val tileUrl = if (isNight) {
+                        "https://tiles.basemaps.cartocdn.com/vectortiles/carto.streets/v1/$z/$x/$y.mvt"
+                    } else {
+                        "https://tiles.openfreemap.org/planet/20241106_001001_pt/$z/$x/$y.pbf"
+                    }
+                    runCatching {
+                        val req = Request.Builder().url(tileUrl).build()
+                        client.newCall(req).execute().use { resp ->
+                            resp.body?.bytes()
+                        }
+                    }
+                    delay(80L)
+                }
             }
         }
     }
@@ -391,6 +527,12 @@ fun CoolwalkMapPanel(
             smoothLat to smoothLon
         }
 
+        val wasInTunnel = nativeTracker.isTunnelDeadReckoning
+        nativeTracker.isTunnelDeadReckoning = false
+        if (isTunnelEstimatedGps) {
+            isTunnelEstimatedGps = false
+        }
+
         nativeTracker.lastLat = displayLat
         nativeTracker.lastLon = displayLon
         nativeTracker.anchorLat = displayLat
@@ -411,21 +553,25 @@ fun CoolwalkMapPanel(
                     if (style != null && style.isFullyLoaded) {
                         renderSnappedCarPuck(style, displayLat, displayLon, activeRoute != null)
                     }
-                    // Direct moveCamera() for zero accumulated animation lag.
+                    // Smooth 400ms realignment when exiting a tunnel; direct moveCamera() otherwise for zero lag.
                     if (nativeTracker.isTrackingGps) {
                         val mode = nativeTracker.orientationMode
                         val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
                         val targetBearing = if (mode == MapOrientationMode.HEADING_UP) nativeTracker.currentBearing.toDouble() else 0.0
-                        map.moveCamera(
-                            CameraUpdateFactory.newCameraPosition(
-                                CameraPosition.Builder()
-                                    .target(LatLng(displayLat, displayLon))
-                                    .zoom(DRIVING_ZOOM)
-                                    .tilt(targetTilt)
-                                    .bearing(targetBearing)
-                                    .build(),
-                            ),
+                        val camUpdate = CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder()
+                                .target(LatLng(displayLat, displayLon))
+                                .zoom(DRIVING_ZOOM)
+                                .tilt(targetTilt)
+                                .bearing(targetBearing)
+                                .build(),
                         )
+                        if (wasInTunnel) {
+                            map.cancelTransitions()
+                            map.animateCamera(camUpdate, TUNNEL_REALIGN_ANIM_MS)
+                        } else {
+                            map.moveCamera(camUpdate)
+                        }
                     }
                 }
             }
@@ -481,19 +627,49 @@ fun CoolwalkMapPanel(
                     speed > HIGHWAY_NO_SMOOTH_SPEED_MPS
                 ) {
                     val elapsedMs = SystemClock.elapsedRealtime() - startMs
-                    if (elapsedMs in 1..DEAD_RECKONING_MAX_MS) {
+                    val activeRoute = nativeTracker.latestActiveRoute
+                    val isNormalInterpolation = elapsedMs in 1..DEAD_RECKONING_MAX_MS
+                    val isTunnelMode = elapsedMs in (DEAD_RECKONING_MAX_MS + 1)..TUNNEL_DEAD_RECKONING_MAX_MS &&
+                        activeRoute != null &&
+                        activeRoute.geometry.size >= 2 &&
+                        speed > TUNNEL_MIN_SPEED_MPS
+
+                    if (isNormalInterpolation || isTunnelMode) {
                         val dtSec = elapsedMs / 1000.0
                         val distMeters = speed * dtSec
-                        val bearingDeg = nativeTracker.anchorBearingDeg
-                        val bearingRad = Math.toRadians(bearingDeg.toDouble())
-                        val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
-                        val predLat = baseLat + (distMeters * cos(bearingRad)) / 111_320.0
-                        val predLon = baseLon + (distMeters * sin(bearingRad)) / lonScale
-                        val activeRoute = nativeTracker.latestActiveRoute
-                        val (renderLat, renderLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
-                            snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+
+                        val renderLat: Double
+                        val renderLon: Double
+                        val renderBearingDeg: Double
+
+                        if (isTunnelMode) {
+                            val along = advanceAlongPolyline(
+                                startLat = baseLat,
+                                startLon = baseLon,
+                                distanceMeters = distMeters,
+                                polyline = activeRoute!!.geometry,
+                            )
+                            renderLat = along.first
+                            renderLon = along.second
+                            renderBearingDeg = along.third
+                            if (!nativeTracker.isTunnelDeadReckoning) {
+                                nativeTracker.isTunnelDeadReckoning = true
+                                isTunnelEstimatedGps = true
+                            }
                         } else {
-                            predLat to predLon
+                            val bearingDeg = nativeTracker.anchorBearingDeg
+                            val bearingRad = Math.toRadians(bearingDeg.toDouble())
+                            val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
+                            val predLat = baseLat + (distMeters * cos(bearingRad)) / 111_320.0
+                            val predLon = baseLon + (distMeters * sin(bearingRad)) / lonScale
+                            val snapped = if (activeRoute != null && activeRoute.geometry.size >= 2) {
+                                snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+                            } else {
+                                predLat to predLon
+                            }
+                            renderLat = snapped.first
+                            renderLon = snapped.second
+                            renderBearingDeg = bearingDeg.toDouble()
                         }
 
                         runCatching {
@@ -504,7 +680,7 @@ fun CoolwalkMapPanel(
                             if (nativeTracker.isTrackingGps) {
                                 val mode = nativeTracker.orientationMode
                                 val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
-                                val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+                                val targetBearing = if (mode == MapOrientationMode.HEADING_UP) renderBearingDeg else 0.0
                                 map.moveCamera(
                                     CameraUpdateFactory.newCameraPosition(
                                         CameraPosition.Builder()
@@ -517,6 +693,9 @@ fun CoolwalkMapPanel(
                                 )
                             }
                         }
+                    } else if (nativeTracker.isTunnelDeadReckoning && elapsedMs > TUNNEL_DEAD_RECKONING_MAX_MS) {
+                        nativeTracker.isTunnelDeadReckoning = false
+                        isTunnelEstimatedGps = false
                     }
                 }
                 choreographer.postFrameCallback(this)
@@ -601,6 +780,11 @@ fun CoolwalkMapPanel(
 
     val mapView = remember(context) {
         MapLibre.getInstance(context.applicationContext)
+        runCatching {
+            OfflineManager.getInstance(context.applicationContext)
+                .setMaximumAmbientCacheSize(MAP_AMBIENT_CACHE_BYTES, null)
+        }
+        ensureMapLibreProxyClient(proxyHost)
         MapView(context).apply {
             mapViewRef = this
             setBackgroundColor(android.graphics.Color.parseColor("#0B0E14"))
@@ -783,7 +967,19 @@ fun CoolwalkMapPanel(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val activeRoute = navState.activeRoute
-                if (activeRoute != null) {
+                val inRoutePreview = navState.routePreviewOptions.isNotEmpty()
+                if (activeRoute != null && inRoutePreview) {
+                    RoutePreviewOverlayCard(
+                        options = navState.routePreviewOptions,
+                        selectedIndex = navState.selectedPreviewIndex,
+                        avoidTolls = navState.avoidTolls,
+                        isRouting = navState.isRouting,
+                        onToggleAvoidTolls = onToggleAvoidTolls,
+                        onSelectRoute = onSelectPreviewRoute,
+                        onStart = onConfirmStartPreviewRoute,
+                        onCancel = onStopNavigation,
+                    )
+                } else if (activeRoute != null) {
                     TurnByTurnBanner(
                         route = activeRoute,
                         isRerouting = navState.isRouting,
@@ -791,6 +987,45 @@ fun CoolwalkMapPanel(
                         onExpandToggle = onExpandToggle,
                         onStopNavigation = onStopNavigation,
                     )
+                    // Compact 3-button Along-Route POI quick bar (Benzinaio / Area di servizio / Parcheggio)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MapShortcutChip(
+                            label = "⛽ Benzinaio",
+                            accent = navState.alongRoutePoiCategory == "Benzinaio",
+                            onClick = { onSearchPoiAlongRoute("Benzinaio") },
+                        )
+                        MapShortcutChip(
+                            label = "☕ Area di servizio",
+                            accent = navState.alongRoutePoiCategory == "Area di servizio",
+                            onClick = { onSearchPoiAlongRoute("Area di servizio") },
+                        )
+                        MapShortcutChip(
+                            label = "🅿️ Parcheggio",
+                            accent = navState.alongRoutePoiCategory == "Parcheggio",
+                            onClick = { onSearchPoiAlongRoute("Parcheggio") },
+                        )
+                        if (navState.isSearchingAlongRoutePoi) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = CoolwalkPalette.AccentCyan,
+                            )
+                        }
+                    }
+                    if (navState.alongRoutePois.isNotEmpty()) {
+                        AlongRoutePoiOverlayCard(
+                            category = navState.alongRoutePoiCategory ?: "POI",
+                            pois = navState.alongRoutePois,
+                            onSelectPoi = onAddPoiWaypoint,
+                            onDismiss = onClearAlongRoutePois,
+                        )
+                    }
                     activeRoute.nearbyIncident?.let { (incident, distMeters) ->
                         IncidentProximityBanner(
                             incident = incident,
@@ -939,6 +1174,30 @@ fun CoolwalkMapPanel(
                             onClick = { dialogMode = MapPlaceDialogMode.FAVORITE },
                         )
                     }
+                    // Discreet 1-tap Home Quick Suggestions Card (Casa, Lavoro, up to 2 recent destinations)
+                    if (homePlace != null || workPlace != null || recentTwoPlaces.isNotEmpty()) {
+                        HomeQuickDestinationsCard(
+                            home = homePlace,
+                            work = workPlace,
+                            recents = recentTwoPlaces,
+                            onSelectPlace = onNavigatePlace,
+                        )
+                    }
+                    if (tripStats != null && tripStats.distanceKm >= 0.1) {
+                        val mins = (tripStats.durationSec / 60L).coerceAtLeast(1L)
+                        Surface(
+                            shape = CoolwalkPalette.PillShape,
+                            color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                            border = CoolwalkPalette.GlassBorder,
+                        ) {
+                            Text(
+                                text = "Viaggio: ${String.format(Locale.ITALIAN, "%.1f", tripStats.distanceKm)} km • $mins min • media ${tripStats.avgSpeedKmh} km/h",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoolwalkPalette.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
                 }
 
                 // Photon selectable search results overlay directly on top of the map
@@ -950,9 +1209,14 @@ fun CoolwalkMapPanel(
                         onDismiss = onClearSearchResults,
                     )
                 }
+
+                // High-contrast Speed Camera / Tutor proximity alert banner (active in both navigation & free drive)
+                navState.activeSpeedCameraAlert?.let { cameraAlert ->
+                    SpeedCameraAlertBanner(alert = cameraAlert)
+                }
             }
 
-            // Right-edge discrete Sun/Moon + Compass + Recenter + discreet "Esterno" button
+            // Right-edge discrete Brightness + Voice Mute + Sun/Moon + Compass + Recenter + discreet "Esterno" button
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -960,8 +1224,110 @@ fun CoolwalkMapPanel(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (brightnessPillOpen) {
+                        Surface(
+                            shape = CoolwalkPalette.PillShape,
+                            color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                            border = BorderStroke(1.dp, Color(0x88FFD54F)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "${(effectiveBrightness * 100).roundToInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFFFD54F),
+                                )
+                                Slider(
+                                    value = effectiveBrightness,
+                                    onValueChange = { manualBrightnessOverride = it },
+                                    valueRange = 0.10f..1.0f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color(0xFFFFD54F),
+                                        activeTrackColor = Color(0xFFFFD54F),
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.22f),
+                                    ),
+                                    modifier = Modifier.width(120.dp),
+                                )
+                                Surface(
+                                    onClick = { manualBrightnessOverride = null },
+                                    shape = CoolwalkPalette.PillShape,
+                                    color = if (manualBrightnessOverride == null) {
+                                        CoolwalkPalette.AccentBlue
+                                    } else {
+                                        Color.White.copy(alpha = 0.12f)
+                                    },
+                                ) {
+                                    Text(
+                                        text = "Auto",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = { brightnessPillOpen = !brightnessPillOpen },
+                        shape = CircleShape,
+                        color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                        border = BorderStroke(
+                            1.dp,
+                            if (manualBrightnessOverride != null) Color(0xCCFFD54F) else CoolwalkPalette.GlassBorderColor,
+                        ),
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = CoolwalkIcons.Sun,
+                                contentDescription = "Luminosità schermo",
+                                tint = if (brightnessPillOpen || manualBrightnessOverride != null) {
+                                    Color(0xFFFFD54F)
+                                } else {
+                                    CoolwalkPalette.TextSecondary
+                                },
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
+
                 Surface(
-                    onClick = { onQuickToggleDayNight(!effectiveNightMode) },
+                    onClick = onToggleVoiceGuidanceMuted,
+                    shape = CircleShape,
+                    color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                    border = BorderStroke(
+                        1.dp,
+                        if (navState.voiceGuidanceMuted) Color(0x99EF4444) else CoolwalkPalette.AccentCyan.copy(alpha = 0.55f),
+                    ),
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (navState.voiceGuidanceMuted) CoolwalkIcons.VolumeOff else CoolwalkIcons.VolumeUp,
+                            contentDescription = if (navState.voiceGuidanceMuted) "Voce navigazione disattivata" else "Voce navigazione attiva",
+                            tint = if (navState.voiceGuidanceMuted) Color(0xFFEF4444) else CoolwalkPalette.AccentCyan,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = {
+                        val nextNight = !effectiveNightMode
+                        sessionNightOverride = nextNight
+                        onQuickToggleDayNight(nextNight)
+                    },
                     shape = CircleShape,
                     color = CoolwalkPalette.ElevatedSurfaceTranslucent,
                     border = BorderStroke(
@@ -1135,6 +1501,16 @@ fun CoolwalkMapPanel(
                 }
             }
 
+            // Bottom-left Google Maps-style Speed + Road Speed Limit badges (+ tunnel DR badge)
+            SpeedAndLimitBadges(
+                speedMps = navState.currentSpeedMps,
+                speedLimitKmh = navState.currentSpeedLimitKmh,
+                isTunnelEstimatedGps = isTunnelEstimatedGps,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 14.dp, bottom = 14.dp),
+            )
+
             // Bottom-center overlay slot (hosts the Dynamic Floating Audio Pill in Expanded mode)
             Box(
                 modifier = Modifier
@@ -1160,6 +1536,586 @@ fun CoolwalkMapPanel(
             },
         )
     }
+}
+
+@Composable
+private fun RoutePreviewOverlayCard(
+    options: List<ActiveRoute>,
+    selectedIndex: Int,
+    avoidTolls: Boolean,
+    isRouting: Boolean,
+    onToggleAvoidTolls: () -> Unit,
+    onSelectRoute: (Int) -> Unit,
+    onStart: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val destinationTitle = options.firstOrNull()?.destinationLabel ?: "Destinazione"
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xF5111827),
+        border = BorderStroke(1.5.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.6f)),
+        shadowElevation = 12.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = destinationTitle,
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Scegli il percorso prima di avviare",
+                        color = CoolwalkPalette.TextSecondary,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                Surface(
+                    onClick = onToggleAvoidTolls,
+                    shape = CoolwalkPalette.PillShape,
+                    color = if (avoidTolls) CoolwalkPalette.AccentBlue else Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (avoidTolls) CoolwalkPalette.AccentCyan else CoolwalkPalette.GlassBorderColor,
+                    ),
+                ) {
+                    Text(
+                        text = if (avoidTolls) "✓ Senza pedaggi" else "Senza pedaggi",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (isRouting) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = CoolwalkPalette.AccentCyan,
+                    )
+                    Text(
+                        text = "Ricalcolo opzioni percorso...",
+                        color = CoolwalkPalette.TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    options.take(2).forEachIndexed { idx, route ->
+                        val selected = idx == selectedIndex
+                        val mins = (route.totalDurationSeconds / 60.0).roundToInt().coerceAtLeast(1)
+                        val km = String.format(Locale.ITALIAN, "%.1f km", route.totalDistanceMeters / 1000.0)
+                        Surface(
+                            onClick = { onSelectRoute(idx) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) Color(0xFF173154) else Color.White.copy(alpha = 0.05f),
+                            border = BorderStroke(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) CoolwalkPalette.AccentCyan else CoolwalkPalette.GlassBorderColor,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = if (idx == 0) "Più veloce" else "Alternativo",
+                                    color = if (selected) CoolwalkPalette.AccentCyan else CoolwalkPalette.TextMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = "$mins min • $km",
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    onClick = onCancel,
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White.copy(alpha = 0.08f),
+                    border = CoolwalkPalette.GlassBorder,
+                    modifier = Modifier.weight(0.4f),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Annulla", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Button(
+                    onClick = onStart,
+                    enabled = !isRouting,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(0.6f),
+                ) {
+                    Text("Avvia guida", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlongRoutePoiOverlayCard(
+    category: String,
+    pois: List<AlongRoutePoi>,
+    onSelectPoi: (AlongRoutePoi) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xF5111827),
+        border = BorderStroke(1.5.dp, CoolwalkPalette.AccentCyan.copy(alpha = 0.65f)),
+        shadowElevation = 10.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "$category lungo il percorso (aggiungi tappa)",
+                    color = CoolwalkPalette.AccentCyan,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Chiudi",
+                    color = CoolwalkPalette.TextSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            for (poi in pois.take(3)) {
+                Surface(
+                    onClick = { onSelectPoi(poi) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                    border = CoolwalkPalette.GlassBorder,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = poi.name,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (poi.address.isNotBlank()) {
+                                Text(
+                                    text = poi.address,
+                                    color = CoolwalkPalette.TextSecondary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Text(
+                            text = "+${poi.detourMin} min • +${String.format(Locale.ITALIAN, "%.1f", poi.detourKm)} km",
+                            color = Color(0xFF38BDF8),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeQuickDestinationsCard(
+    home: SavedPlace?,
+    work: SavedPlace?,
+    recents: List<SavedPlace>,
+    onSelectPlace: (SavedPlace) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+        border = CoolwalkPalette.GlassBorder,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (home != null) {
+                QuickDestPill(label = "🏠 Casa", accent = true, onClick = { onSelectPlace(home) })
+            }
+            if (work != null) {
+                QuickDestPill(label = "💼 Lavoro", accent = true, onClick = { onSelectPlace(work) })
+            }
+            for (recent in recents.take(2)) {
+                QuickDestPill(label = "🕒 ${recent.label}", accent = false, onClick = { onSelectPlace(recent) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickDestPill(
+    label: String,
+    accent: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = CoolwalkPalette.PillShape,
+        color = if (accent) Color(0xFF173154) else Color.White.copy(alpha = 0.07f),
+        border = BorderStroke(
+            1.dp,
+            if (accent) CoolwalkPalette.AccentCyan.copy(alpha = 0.55f) else CoolwalkPalette.GlassBorderColor,
+        ),
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+        )
+    }
+}
+
+@Composable
+private fun SpeedCameraAlertBanner(alert: AutoMessage.SpeedCameraAlert) {
+    val isTutor = alert.type.equals("TUTOR", ignoreCase = true)
+    val accent = if (isTutor) Color(0xFFF59E0B) else Color(0xFFEF4444)
+    val label = if (isTutor) "TUTOR" else "AUTOVELOX"
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xF51A1014),
+        border = BorderStroke(2.dp, accent),
+        shadowElevation = 10.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.2f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = CoolwalkIcons.SpeedCamera,
+                        contentDescription = label,
+                        tint = accent,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Column {
+                    Text(
+                        text = "$label tra ${alert.distanceMeters} m",
+                        color = Color.White,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Rallenta e verifica la velocità",
+                        color = accent,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            if (alert.maxSpeedKmh != null && alert.maxSpeedKmh!! > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.White,
+                    border = BorderStroke(4.dp, Color(0xFFDC2626)),
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = alert.maxSpeedKmh.toString(),
+                            color = Color.Black,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedAndLimitBadges(
+    speedMps: Float,
+    speedLimitKmh: Int?,
+    isTunnelEstimatedGps: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val speedKmh = (speedMps * 3.6f).roundToInt().coerceAtLeast(0)
+    val hasValidLimit = speedLimitKmh != null && speedLimitKmh > 0
+    val isSpeeding = hasValidLimit && speedKmh > (speedLimitKmh!! + 5)
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (isTunnelEstimatedGps) {
+            Surface(
+                shape = CoolwalkPalette.PillShape,
+                color = Color(0xE8241C0C),
+                border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+            ) {
+                Text(
+                    text = "GPS stimato (galleria)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFFBBF24),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+        // Current Speed Badge (dark high-contrast circle/pill; red border/text if > limit + 5 km/h)
+        Surface(
+            shape = CircleShape,
+            color = Color(0xF0111622),
+            border = BorderStroke(
+                width = if (isSpeeding) 2.5.dp else 1.5.dp,
+                color = if (isSpeeding) Color(0xFFEF4444) else Color.White.copy(alpha = 0.25f),
+            ),
+            shadowElevation = 8.dp,
+            modifier = Modifier.size(62.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = speedKmh.toString(),
+                    fontSize = 24.sp,
+                    lineHeight = 24.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (isSpeeding) Color(0xFFEF4444) else Color.White,
+                    maxLines = 1,
+                )
+                Text(
+                    text = "km/h",
+                    fontSize = 9.sp,
+                    lineHeight = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSpeeding) Color(0xFFFCA5A5) else CoolwalkPalette.TextSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        // Road Speed Limit Sign (classic European white circle with thick red border & black number)
+        if (hasValidLimit) {
+            Surface(
+                shape = CircleShape,
+                color = Color.White,
+                border = BorderStroke(5.dp, Color(0xFFDC2626)),
+                shadowElevation = 8.dp,
+                modifier = Modifier.size(56.dp),
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = speedLimitKmh.toString(),
+                        fontSize = if (speedLimitKmh!! >= 100) 18.sp else 21.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color(0xFF0A0D12),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        }
+    }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
+/**
+ * Advances [distanceMeters] along [polyline] starting from the closest projected point to
+ * ([startLat], [startLon]), returning Triple(lat, lon, segmentBearingDegrees).
+ */
+private fun advanceAlongPolyline(
+    startLat: Double,
+    startLon: Double,
+    distanceMeters: Double,
+    polyline: List<Pair<Double, Double>>,
+): Triple<Double, Double, Double> {
+    if (polyline.size < 2) {
+        return Triple(startLat, startLon, 0.0)
+    }
+
+    val latScale = 111_320.0
+    val lonScale = 111_320.0 * cos(Math.toRadians(startLat)).coerceAtLeast(0.01)
+
+    // 1. Project starting position onto the closest segment of the polyline.
+    var bestSegIdx = 0
+    var bestT = 0.0
+    var bestDist = Double.MAX_VALUE
+    for (i in 0 until polyline.size - 1) {
+        val (aLat, aLon) = polyline[i]
+        val (bLat, bLon) = polyline[i + 1]
+        val ax = (aLon - startLon) * lonScale
+        val ay = (aLat - startLat) * latScale
+        val bx = (bLon - startLon) * lonScale
+        val by = (bLat - startLat) * latScale
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        val t = if (lenSq > 0.0) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+        val d = hypot(ax + t * dx, ay + t * dy)
+        if (d < bestDist) {
+            bestDist = d
+            bestSegIdx = i
+            bestT = t
+        }
+    }
+
+    // 2. Walk forward along consecutive polyline segments for [distanceMeters].
+    var remaining = distanceMeters.coerceAtLeast(0.0)
+    var curIdx = bestSegIdx
+    var curLat = polyline[curIdx].first + bestT * (polyline[curIdx + 1].first - polyline[curIdx].first)
+    var curLon = polyline[curIdx].second + bestT * (polyline[curIdx + 1].second - polyline[curIdx].second)
+
+    while (curIdx < polyline.size - 1) {
+        val nextLat = polyline[curIdx + 1].first
+        val nextLon = polyline[curIdx + 1].second
+        val segDx = (nextLon - curLon) * lonScale
+        val segDy = (nextLat - curLat) * latScale
+        val segLen = hypot(segDx, segDy)
+        val bearingDeg = (Math.toDegrees(atan2(segDx, segDy)) + 360.0) % 360.0
+
+        if (segLen <= 0.1) {
+            curIdx++
+            if (curIdx < polyline.size) {
+                curLat = polyline[curIdx].first
+                curLon = polyline[curIdx].second
+            }
+            continue
+        }
+
+        if (remaining <= segLen) {
+            val frac = remaining / segLen
+            val resLat = curLat + frac * (nextLat - curLat)
+            val resLon = curLon + frac * (nextLon - curLon)
+            return Triple(resLat, resLon, bearingDeg)
+        }
+
+        remaining -= segLen
+        curIdx++
+        curLat = nextLat
+        curLon = nextLon
+    }
+
+    val lastIdx = polyline.size - 1
+    val prev = polyline[lastIdx - 1]
+    val last = polyline[lastIdx]
+    val endBearing = (Math.toDegrees(atan2((last.second - prev.second) * lonScale, (last.first - prev.first) * latScale)) + 360.0) % 360.0
+    return Triple(last.first, last.second, endBearing)
+}
+
+private fun samplePolylinePoints(
+    polyline: List<Pair<Double, Double>>,
+    maxSamples: Int,
+): List<Pair<Double, Double>> {
+    if (polyline.size <= maxSamples) return polyline
+    val step = (polyline.size - 1).toDouble() / (maxSamples - 1).toDouble()
+    return List(maxSamples) { idx ->
+        polyline[(idx * step).roundToInt().coerceIn(0, polyline.lastIndex)]
+    }
+}
+
+private fun latLonToTile(lat: Double, lon: Double, zoom: Int): Triple<Int, Int, Int> {
+    val n = 1 shl zoom
+    val x = floor(((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+    val latRad = Math.toRadians(lat.coerceIn(-85.0511, 85.0511))
+    val y = floor((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n).toInt().coerceIn(0, n - 1)
+    return Triple(zoom, x, y)
 }
 
 @Composable

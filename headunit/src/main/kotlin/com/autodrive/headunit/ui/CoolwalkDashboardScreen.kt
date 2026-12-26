@@ -60,10 +60,12 @@ import com.autodrive.headunit.network.WifiHostState
 import com.autodrive.headunit.network.WifiHostStatus
 import com.autodrive.headunit.notifications.HeadunitNotificationUiState
 import com.autodrive.headunit.ota.HeadunitOtaState
-import com.autodrive.headunit.voice.LocalVoiceAssistant
 import com.autodrive.headunit.voice.VoiceAssistantState
+import com.autodrive.protocol.AlongRoutePoi
+import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.SavedPlace
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,6 +92,8 @@ fun CoolwalkDashboardScreen(
     placesFlow: StateFlow<List<SavedPlace>>,
     otaStateFlow: StateFlow<HeadunitOtaState>,
     voiceStateFlow: StateFlow<VoiceAssistantState>,
+    weatherStateFlow: StateFlow<AutoMessage.WeatherUpdate?> = MutableStateFlow(null),
+    tripStatsFlow: StateFlow<AutoMessage.TripStatsUpdate?> = MutableStateFlow(null),
     mapThemeMode: MapThemePreference,
     volumeControlTarget: VolumeControlTarget,
     voiceMicSource: VoiceMicSource,
@@ -112,6 +116,11 @@ fun CoolwalkDashboardScreen(
     onDismissNotification: (String) -> Unit,
     onReadNotificationAloud: (appName: String, sender: String, text: String) -> Unit,
     onQuickReplyNotification: (String, String) -> Unit,
+    onReadChatMessage: (String) -> Unit = {},
+    onReplyChatMessageVoice: (String) -> Unit = {},
+    onDismissChatMessage: (String) -> Unit = {},
+    onAnswerIncomingCall: () -> Unit = {},
+    onRejectIncomingCall: () -> Unit = {},
     onAcceptOta: () -> Unit,
     onDeclineOta: () -> Unit,
     onDismissOta: () -> Unit,
@@ -126,6 +135,13 @@ fun CoolwalkDashboardScreen(
     onSelectSearchResult: (SearchResultPlace) -> Unit,
     onClearSearchResults: () -> Unit,
     onStopNavigation: () -> Unit,
+    onToggleAvoidTolls: () -> Unit = {},
+    onSelectPreviewRoute: (Int) -> Unit = {},
+    onConfirmStartPreviewRoute: () -> Unit = {},
+    onSearchPoiAlongRoute: (String) -> Unit = {},
+    onAddPoiWaypoint: (AlongRoutePoi) -> Unit = {},
+    onClearAlongRoutePois: () -> Unit = {},
+    onToggleVoiceGuidanceMuted: () -> Unit = {},
     onUpdateGpsLocation: (Double, Double) -> Unit,
     onSaveHome: (String) -> Unit,
     onSaveWork: (String) -> Unit,
@@ -157,6 +173,8 @@ fun CoolwalkDashboardScreen(
     val places by placesFlow.collectAsState()
     val otaState by otaStateFlow.collectAsState()
     val voiceState by voiceStateFlow.collectAsState()
+    val weather by weatherStateFlow.collectAsState()
+    val tripStats by tripStatsFlow.collectAsState()
 
     var destination by remember { mutableStateOf(CoolwalkDestination.HOME_SPLIT) }
     var lastQuickApp by remember { mutableStateOf(CoolwalkDestination.MAPS_FULL) }
@@ -179,6 +197,7 @@ fun CoolwalkDashboardScreen(
                     wifiConnected = wifiState.status == WifiHostStatus.ACTIVE,
                     wsConnected = serverState.status == ServerStatus.CONNECTED,
                     btConnected = btState.a2dpConnected || serverState.peerCarBluetoothConnected,
+                    weather = weather,
                     onSelectDestination = { target ->
                         if (target == CoolwalkDestination.MAPS_FULL || target == CoolwalkDestination.MUSIC_FULL) {
                             lastQuickApp = target
@@ -216,13 +235,11 @@ fun CoolwalkDashboardScreen(
                         CoolwalkMapPanel(
                             navState = navState,
                             places = places,
+                            tripStats = tripStats,
                             expanded = isMapExpanded,
                             mapThemeMode = mapThemeMode,
-                            onQuickToggleDayNight = { night ->
-                                onSelectMapThemeMode(
-                                    if (night) MapThemePreference.NIGHT else MapThemePreference.DAY,
-                                )
-                            },
+                            onQuickToggleDayNight = { /* Session-only override handled inside CoolwalkMapPanel */ },
+                            onToggleVoiceGuidanceMuted = onToggleVoiceGuidanceMuted,
                             proxyActive = proxyState.internetViaPhoneActive,
                             proxyHost = proxyState.proxyHost,
                             onNavigateQuery = onNavigateQuery,
@@ -231,6 +248,12 @@ fun CoolwalkDashboardScreen(
                             onSelectSearchResult = onSelectSearchResult,
                             onClearSearchResults = onClearSearchResults,
                             onStopNavigation = onStopNavigation,
+                            onToggleAvoidTolls = onToggleAvoidTolls,
+                            onSelectPreviewRoute = onSelectPreviewRoute,
+                            onConfirmStartPreviewRoute = onConfirmStartPreviewRoute,
+                            onSearchPoiAlongRoute = onSearchPoiAlongRoute,
+                            onAddPoiWaypoint = onAddPoiWaypoint,
+                            onClearAlongRoutePois = onClearAlongRoutePois,
                             onUpdateGpsLocation = onUpdateGpsLocation,
                             onSaveHome = onSaveHome,
                             onSaveWork = onSaveWork,
@@ -404,6 +427,21 @@ fun CoolwalkDashboardScreen(
                 modifier = Modifier.align(Alignment.TopCenter),
             )
 
+            CoolwalkChatBannerOverlay(
+                banner = notificationState.activeChatBanner,
+                onRead = onReadChatMessage,
+                onReplyVoice = onReplyChatMessageVoice,
+                onDismiss = onDismissChatMessage,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+
+            CoolwalkIncomingCallOverlay(
+                callState = notificationState.incomingCall,
+                onAnswer = onAnswerIncomingCall,
+                onReject = onRejectIncomingCall,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+
             CoolwalkOtaBannerOverlay(
                 otaState = otaState,
                 onAcceptInstall = onAcceptOta,
@@ -428,6 +466,7 @@ private fun CoolwalkLeftDock(
     wifiConnected: Boolean,
     wsConnected: Boolean,
     btConnected: Boolean,
+    weather: AutoMessage.WeatherUpdate?,
     onSelectDestination: (CoolwalkDestination) -> Unit,
     onToggleSplitExpand: () -> Unit,
 ) {
@@ -479,6 +518,9 @@ private fun CoolwalkLeftDock(
                         active = btConnected,
                         partial = false,
                     )
+                }
+                if (weather != null) {
+                    CompactWeatherBadge(weather = weather)
                 }
             }
 
@@ -675,24 +717,20 @@ private fun CoolwalkVoiceReadyCard(
             }
             Spacer(modifier = Modifier.height(14.dp))
             Text(
-                text = "Assistente Vocale Offline (Vosk IT)",
+                text = "Assistente Vocale",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
                 color = CoolwalkPalette.TextPrimary,
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = if (voiceState.modelReady) {
-                    "Modello ${LocalVoiceAssistant.MODEL_DIR_NAME} pronto • Stato: ${voiceState.status.name}"
-                } else {
-                    "Inserisci il modello '${LocalVoiceAssistant.MODEL_DIR_NAME}' in assets/ o nella cartella files dell'app."
-                },
+                text = "Tocca il microfono per parlare tramite lo smartphone connesso",
                 style = MaterialTheme.typography.bodyMedium,
                 color = CoolwalkPalette.TextSecondary,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Esempi: \"Avanti\", \"Pausa\", \"Alza volume\", \"Portami a casa\", \"Naviga verso Milano\", \"Annulla navigazione\"",
+                text = "Esempi: \"Avanti\", \"Pausa\", \"Metti [canzone]\", \"Portami a casa\", \"Naviga verso Milano\", \"Annulla navigazione\"",
                 style = MaterialTheme.typography.bodySmall,
                 color = CoolwalkPalette.TextMuted,
             )
@@ -700,15 +738,6 @@ private fun CoolwalkVoiceReadyCard(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = onStartListening) {
                     Text("Ascolta Comando")
-                }
-                OutlinedButton(onClick = { onToggleWakeWord(!voiceState.wakeWordEnabled) }) {
-                    Text(
-                        if (voiceState.wakeWordEnabled) {
-                            "Wake-word \"Ehi Jarvis\": ATTIVA"
-                        } else {
-                            "Wake-word \"Ehi Jarvis\": DISATTIVA"
-                        },
-                    )
                 }
                 OutlinedButton(onClick = onBackToSplit) {
                     Text("Torna a Split")
@@ -720,4 +749,53 @@ private fun CoolwalkVoiceReadyCard(
 
 private fun formatClockNow(): String {
     return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+}
+
+@Composable
+private fun CompactWeatherBadge(weather: AutoMessage.WeatherUpdate) {
+    val (icon, tint) = resolveWeatherIconAndTint(weather.weatherCode, weather.isDay)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color.White.copy(alpha = 0.06f),
+        border = CoolwalkPalette.GlassBorder,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = "Meteo",
+                tint = tint,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = "${weather.temperatureC}°",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = CoolwalkPalette.TextPrimary,
+            )
+        }
+    }
+}
+
+private fun resolveWeatherIconAndTint(weatherCode: Int, isDay: Boolean): Pair<ImageVector, Color> {
+    return when (weatherCode) {
+        0, 1 -> if (isDay) {
+            CoolwalkIcons.Sun to Color(0xFFFBBF24)
+        } else {
+            CoolwalkIcons.Moon to Color(0xFF93C5FD)
+        }
+        2, 3, 45, 48 -> CoolwalkIcons.WeatherCloud to Color(0xFFCBD5E1)
+        51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82 ->
+            CoolwalkIcons.WeatherRain to Color(0xFF38BDF8)
+        71, 73, 75, 77, 85, 86 -> CoolwalkIcons.WeatherSnow to Color(0xFFE0F2FE)
+        95, 96, 99 -> CoolwalkIcons.WeatherStorm to Color(0xFFF59E0B)
+        else -> if (isDay) {
+            CoolwalkIcons.Sun to Color(0xFFFBBF24)
+        } else {
+            CoolwalkIcons.Moon to Color(0xFF93C5FD)
+        }
+    }
 }

@@ -20,8 +20,16 @@ data class ActiveNotificationBanner(
     val autoDismissMs: Long = HeadunitNotificationRepository.AUTO_DISMISS_MS,
 )
 
+data class ActiveChatBanner(
+    val message: AutoMessage.IncomingChatMessage,
+    val shownAtMs: Long,
+    val autoDismissMs: Long = HeadunitNotificationRepository.CHAT_AUTO_DISMISS_MS,
+)
+
 data class HeadunitNotificationUiState(
     val activeBanner: ActiveNotificationBanner? = null,
+    val activeChatBanner: ActiveChatBanner? = null,
+    val incomingCall: AutoMessage.IncomingCallState? = null,
     val recentNotifications: List<AutoMessage.NotificationEvent> = emptyList(),
 )
 
@@ -30,6 +38,7 @@ class HeadunitNotificationRepository(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var autoDismissJob: Job? = null
+    private var chatAutoDismissJob: Job? = null
 
     private val _state = MutableStateFlow(HeadunitNotificationUiState())
     val state: StateFlow<HeadunitNotificationUiState> = _state.asStateFlow()
@@ -37,10 +46,94 @@ class HeadunitNotificationRepository(
     init {
         scope.launch {
             server.incomingMessages.collect { message ->
-                if (message is AutoMessage.NotificationEvent) {
-                    showBanner(message)
+                when (message) {
+                    is AutoMessage.NotificationEvent -> showBanner(message)
+                    is AutoMessage.IncomingChatMessage -> showChatBanner(message)
+                    is AutoMessage.IncomingCallState -> {
+                        val isIdle = message.state.equals("IDLE", ignoreCase = true)
+                        _state.update { current ->
+                            current.copy(incomingCall = if (isIdle) null else message)
+                        }
+                    }
+
+                    else -> Unit
                 }
             }
+        }
+    }
+
+    private fun showChatBanner(chat: AutoMessage.IncomingChatMessage) {
+        val now = System.currentTimeMillis()
+        _state.update { current ->
+            current.copy(
+                activeChatBanner = ActiveChatBanner(
+                    message = chat,
+                    shownAtMs = now,
+                    autoDismissMs = CHAT_AUTO_DISMISS_MS,
+                ),
+            )
+        }
+        chatAutoDismissJob?.cancel()
+        chatAutoDismissJob = scope.launch {
+            delay(CHAT_AUTO_DISMISS_MS)
+            _state.update { current ->
+                if (current.activeChatBanner?.message?.notificationKey == chat.notificationKey) {
+                    current.copy(activeChatBanner = null)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    fun readChatMessage(notificationKey: String) {
+        scope.launch {
+            server.send(AutoMessage.ReadChatMessage(notificationKey = notificationKey))
+        }
+    }
+
+    fun replyChatMessageVoice(notificationKey: String) {
+        chatAutoDismissJob?.cancel()
+        _state.update { current ->
+            current.copy(
+                activeChatBanner = if (current.activeChatBanner?.message?.notificationKey == notificationKey) {
+                    null
+                } else {
+                    current.activeChatBanner
+                },
+            )
+        }
+        scope.launch {
+            server.send(AutoMessage.ReplyChatMessageVoice(notificationKey = notificationKey))
+        }
+    }
+
+    fun dismissChatMessage(notificationKey: String) {
+        chatAutoDismissJob?.cancel()
+        _state.update { current ->
+            current.copy(
+                activeChatBanner = if (current.activeChatBanner?.message?.notificationKey == notificationKey) {
+                    null
+                } else {
+                    current.activeChatBanner
+                },
+            )
+        }
+        scope.launch {
+            server.send(AutoMessage.DismissChatMessage(notificationKey = notificationKey))
+        }
+    }
+
+    fun answerIncomingCall() {
+        scope.launch {
+            server.send(AutoMessage.CallControlAction(action = "ANSWER"))
+        }
+    }
+
+    fun rejectIncomingCall() {
+        _state.update { it.copy(incomingCall = null) }
+        scope.launch {
+            server.send(AutoMessage.CallControlAction(action = "REJECT"))
         }
     }
 
@@ -111,6 +204,7 @@ class HeadunitNotificationRepository(
 
     companion object {
         const val AUTO_DISMISS_MS: Long = 10_000L
+        const val CHAT_AUTO_DISMISS_MS: Long = 12_000L
         private const val MAX_HISTORY: Int = 20
         const val DEFAULT_QUICK_REPLY: String = "Sto guidando, ti scrivo appena arrivo"
         val QUICK_REPLIES: List<String> = listOf(

@@ -64,6 +64,16 @@ class PhoneRemoteMicStreamer(
     @Volatile
     private var speechRecognitionActive: Boolean = false
 
+    @Volatile
+    var onBeforeSpeechStart: (() -> Unit)? = null
+
+    @Volatile
+    var onAfterSpeechFinish: (() -> Unit)? = null
+
+    fun triggerSpeechRecognitionFromWakeWord() {
+        startNativeSpeechRecognition()
+    }
+
     init {
         scope.launch {
             connector.incomingMessages.collect { message ->
@@ -78,8 +88,8 @@ class PhoneRemoteMicStreamer(
                     }
 
                     is AutoMessage.VoiceMicControl -> {
-                        // Continuous background PCM/Vosk wake-word streaming disabled;
-                        // voice assistant uses on-demand native Google SpeechRecognizer.
+                        // Continuous background PCM streaming disabled;
+                        // voice assistant uses Porcupine wake-word + on-demand Google SpeechRecognizer.
                         wakeStreamRequested = false
                         stopStreaming()
                     }
@@ -111,6 +121,105 @@ class PhoneRemoteMicStreamer(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    /**
+     * Captures a single Italian voice utterance via Android's native [SpeechRecognizer]
+     * (used for replying to WhatsApp/Telegram chat notifications) and delivers the final text
+     * to [onResult] (or null if permission/recognition failed).
+     */
+    fun recognizeSingleUtteranceItalian(onResult: (String?) -> Unit) {
+        if (!hasRecordAudioPermission()) {
+            onResult(null)
+            return
+        }
+
+        onBeforeSpeechStart?.invoke()
+        requestTransientDuckFocus()
+        speechRecognitionActive = true
+        stopStreaming()
+
+        scope.launch(Dispatchers.Main) {
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                speechRecognitionActive = false
+                abandonTransientDuckFocus()
+                onResult(null)
+                onAfterSpeechFinish?.invoke()
+                return@launch
+            }
+
+            destroySpeechRecognizerOnMain()
+
+            var lastPartial = ""
+            var delivered = false
+            fun deliver(text: String?) {
+                if (delivered) return
+                delivered = true
+                speechRecognitionActive = false
+                destroySpeechRecognizerOnMain()
+                abandonTransientDuckFocus()
+                onResult(text?.trim()?.takeIf { it.isNotBlank() })
+                onAfterSpeechFinish?.invoke()
+            }
+
+            val recognizer = runCatching {
+                SpeechRecognizer.createSpeechRecognizer(appContext)
+            }.getOrNull()
+            if (recognizer == null) {
+                deliver(null)
+                return@launch
+            }
+
+            speechRecognizer = recognizer
+            recognizer.setRecognitionListener(
+                object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) = Unit
+                    override fun onBeginningOfSpeech() = Unit
+                    override fun onRmsChanged(rmsdB: Float) = Unit
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+                    override fun onEndOfSpeech() = Unit
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (partial.isNotBlank()) lastPartial = partial
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        val best = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                            .ifBlank { lastPartial }
+                        deliver(best)
+                    }
+
+                    override fun onError(error: Int) {
+                        deliver(lastPartial.takeIf { it.isNotBlank() })
+                    }
+                },
+            )
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "it-IT")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "it-IT")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_500L)
+            }
+
+            runCatching {
+                recognizer.startListening(intent)
+            }.onFailure {
+                deliver(null)
+            }
+        }
+    }
+
     private fun startNativeSpeechRecognition() {
         if (!hasRecordAudioPermission()) {
             scope.launch {
@@ -126,6 +235,7 @@ class PhoneRemoteMicStreamer(
         }
 
         // Pause/duck music temporarily via transient audio focus while listening.
+        onBeforeSpeechStart?.invoke()
         requestTransientDuckFocus()
         speechRecognitionActive = true
         stopStreaming()
@@ -211,6 +321,7 @@ class PhoneRemoteMicStreamer(
 
                         destroySpeechRecognizerOnMain()
                         speechRecognitionActive = false
+                        abandonTransientDuckFocus()
                         scope.launch {
                             connector.send(
                                 AutoMessage.VoiceTranscript(
@@ -220,6 +331,7 @@ class PhoneRemoteMicStreamer(
                             )
                         }
                         resumeWakeStreamIfRequested()
+                        onAfterSpeechFinish?.invoke()
                     }
 
                     override fun onError(error: Int) {
@@ -227,6 +339,7 @@ class PhoneRemoteMicStreamer(
                         deliveredFinal = true
                         destroySpeechRecognizerOnMain()
                         speechRecognitionActive = false
+                        abandonTransientDuckFocus()
 
                         val fallbackText = lastPartial.trim()
                         val errMsg = if (fallbackText.isBlank()) mapSpeechError(error) else null
@@ -240,6 +353,7 @@ class PhoneRemoteMicStreamer(
                             )
                         }
                         resumeWakeStreamIfRequested()
+                        onAfterSpeechFinish?.invoke()
                     }
                 },
             )

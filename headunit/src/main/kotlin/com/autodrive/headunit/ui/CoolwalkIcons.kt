@@ -442,6 +442,168 @@ object CoolwalkIcons {
         }
     }
 
+    val WeatherCloud: ImageVector by lazy {
+        vector("WeatherCloud") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(19.35f, 10.04f)
+                curveTo(18.67f, 6.59f, 15.64f, 4f, 12f, 4f)
+                curveTo(9.11f, 4f, 6.6f, 5.64f, 5.35f, 8.04f)
+                curveTo(2.34f, 8.36f, 0f, 10.91f, 0f, 14f)
+                curveTo(0f, 17.31f, 2.69f, 20f, 6f, 20f)
+                horizontalLineTo(19f)
+                curveTo(21.76f, 20f, 24f, 17.76f, 24f, 15f)
+                curveTo(24f, 12.36f, 21.95f, 10.22f, 19.35f, 10.04f)
+                close()
+            }
+        }
+    }
+
+    val WeatherRain: ImageVector by lazy {
+        vector("WeatherRain") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(19.35f, 8.04f)
+                curveTo(18.67f, 4.59f, 15.64f, 2f, 12f, 2f)
+                curveTo(9.11f, 2f, 6.6f, 3.64f, 5.35f, 6.04f)
+                curveTo(2.34f, 6.36f, 0f, 8.91f, 0f, 12f)
+                curveTo(0f, 14.76f, 2.24f, 17f, 5f, 17f)
+                horizontalLineTo(19f)
+                curveTo(21.76f, 17f, 24f, 14.76f, 24f, 12f)
+                curveTo(24f, 9.36f, 21.95f, 8.22f, 19.35f, 8.04f)
+                close()
+                // Raindrops
+                moveTo(7.5f, 18.5f)
+                lineTo(6.2f, 22f)
+                horizontalLineTo(7.9f)
+                lineTo(9.2f, 18.5f)
+                close()
+                moveTo(12.5f, 18.5f)
+                lineTo(11.2f, 22f)
+                horizontalLineTo(12.9f)
+                lineTo(14.2f, 18.5f)
+                close()
+                moveTo(17.5f, 18.5f)
+                lineTo(16.2f, 22f)
+                horizontalLineTo(17.9f)
+                lineTo(19.2f, 18.5f)
+                close()
+            }
+        }
+    }
+
+    val WeatherStorm: ImageVector by lazy {
+        vector("WeatherStorm") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(19.35f, 8.04f)
+                curveTo(18.67f, 4.59f, 15.64f, 2f, 12f, 2f)
+                curveTo(9.11f, 2f, 6.6f, 3.64f, 5.35f, 6.04f)
+                curveTo(2.34f, 6.36f, 0f, 8.91f, 0f, 12f)
+                curveTo(0f, 14.76f, 2.24f, 17f, 5f, 17f)
+                horizontalLineTo(19f)
+                curveTo(21.76f, 17f, 24f, 14.76f, 24f, 12f)
+                curveTo(24f, 9.36f, 21.95f, 8.22f, 19.35f, 8.04f)
+                close()
+                // Lightning bolt
+                moveTo(13f, 17.5f)
+                horizontalLineTo(10.5f)
+                lineTo(9f, 21f)
+                horizontalLineTo(11.5f)
+                lineTo(10.5f, 23.5f)
+                lineTo(15f, 19.2f)
+                horizontalLineTo(12.5f)
+                close()
+            }
+        }
+    }
+
+    val WeatherSnow: ImageVector by lazy {
+        vector("WeatherSnow") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(11f, 2f)
+                horizontalLineTo(13f)
+                verticalLineTo(22f)
+                horizontalLineTo(11f)
+                close()
+                moveTo(2f, 11f)
+                horizontalLineTo(22f)
+                verticalLineTo(13f)
+                horizontalLineTo(2f)
+                close()
+                moveTo(4.93f, 6.34f)
+                lineTo(6.34f, 4.93f)
+                lineTo(19.07f, 17.66f)
+                lineTo(17.66f, 19.07f)
+                close()
+                moveTo(17.66f, 4.93f)
+                lineTo(19.07f, 6.34f)
+                lineTo(6.34f, 19.07f)
+                lineTo(4.93f, 17.66f)
+                close()
+            }
+        }
+    }
+
+    val VolumeOff: ImageVector by lazy {
+        vector("VolumeOff") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(16.5f, 12f)
+                curveTo(16.5f, 10.23f, 15.48f, 8.71f, 14f, 7.97f)
+                verticalLineTo(10.18f)
+                lineTo(16.45f, 12.63f)
+                curveTo(16.48f, 12.43f, 16.5f, 12.22f, 16.5f, 12f)
+                close()
+                moveTo(4.27f, 3f)
+                lineTo(3f, 4.27f)
+                lineTo(7.73f, 9f)
+                horizontalLineTo(3f)
+                verticalLineTo(15f)
+                horizontalLineTo(7f)
+                lineTo(12f, 20f)
+                verticalLineTo(13.27f)
+                lineTo(16.25f, 17.52f)
+                curveTo(15.58f, 18.04f, 14.83f, 18.45f, 14f, 18.7f)
+                verticalLineTo(20.77f)
+                curveTo(15.38f, 20.45f, 16.63f, 19.81f, 17.69f, 18.95f)
+                lineTo(19.73f, 21f)
+                lineTo(21f, 19.73f)
+                lineTo(12f, 10.73f)
+                lineTo(4.27f, 3f)
+                close()
+                moveTo(12f, 4f)
+                lineTo(9.91f, 6.09f)
+                lineTo(12f, 8.18f)
+                verticalLineTo(4f)
+                close()
+            }
+        }
+    }
+
+    val SpeedCamera: ImageVector by lazy {
+        vector("SpeedCamera") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(9f, 4f)
+                lineTo(7.17f, 6f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 6f, 2f, 6.9f, 2f, 8f)
+                verticalLineTo(18f)
+                curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+                verticalLineTo(8f)
+                curveTo(22f, 6.9f, 21.1f, 6f, 20f, 6f)
+                horizontalLineTo(16.83f)
+                lineTo(15f, 4f)
+                horizontalLineTo(9f)
+                close()
+                moveTo(12f, 17f)
+                curveTo(9.79f, 17f, 8f, 15.21f, 8f, 13f)
+                curveTo(8f, 10.79f, 9.79f, 9f, 12f, 9f)
+                curveTo(14.21f, 9f, 16f, 10.79f, 16f, 13f)
+                curveTo(16f, 15.21f, 14.21f, 17f, 12f, 17f)
+                close()
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

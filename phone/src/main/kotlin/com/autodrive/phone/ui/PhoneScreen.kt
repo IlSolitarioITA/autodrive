@@ -82,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.autodrive.phone.data.BondedBtDevice
 import com.autodrive.phone.data.CarBluetoothSettings
+import com.autodrive.phone.data.ParkedCarLocation
 import com.autodrive.phone.data.PhoneSettings
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.ProxyServerState
@@ -89,11 +90,16 @@ import com.autodrive.phone.network.WifiLinkStatus
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.phone.ota.PhoneOtaState
 import com.autodrive.phone.ota.PhoneOtaStatus
+import com.autodrive.phone.trip.TripRecord
 import com.autodrive.protocol.PlaceCategory
 import com.autodrive.protocol.SavedPlace
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 private enum class PhoneTab(
     val label: String,
@@ -142,6 +148,18 @@ fun PhonePhase1Screen(
     onCopyUnifiedLogs: () -> Unit = {},
     onShareUnifiedLogs: () -> Unit = {},
     onClearUnifiedLogs: () -> Unit = {},
+    parkedLocationFlow: StateFlow<ParkedCarLocation?>? = null,
+    onNavigateToParkedCar: (ParkedCarLocation) -> Unit = {},
+    onClearParkedCar: () -> Unit = {},
+    jarvisWakeWordStatusFlow: StateFlow<String>? = null,
+    onToggleJarvisWakeWord: (Boolean) -> Unit = {},
+    onSavePicovoiceAccessKey: (String) -> Unit = {},
+    tripHistoryFlow: StateFlow<List<TripRecord>>? = null,
+    activeTripFlow: StateFlow<TripRecord?>? = null,
+    onDeleteTrip: (String) -> Unit = {},
+    onClearTripHistory: () -> Unit = {},
+    onExportBackup: (includeApiKeys: Boolean) -> Unit = {},
+    onImportBackup: () -> Unit = {},
 ) {
     val savedSettings by settingsFlow.collectAsState(initial = PhoneSettings())
     val carBtSettings by carBluetoothFlow.collectAsState()
@@ -151,10 +169,16 @@ fun PhonePhase1Screen(
     val places by placesFlow.collectAsState()
     val otaState by otaStateFlow.collectAsState()
     val diagnosticLogLines = diagnosticLogLineCountFlow?.collectAsState()?.value ?: 0
+    val parkedCar = parkedLocationFlow?.collectAsState()?.value
+    val jarvisWakeWordStatus = jarvisWakeWordStatusFlow?.collectAsState()?.value ?: "Disattivata"
+    val tripHistory = tripHistoryFlow?.collectAsState()?.value ?: emptyList()
+    val activeTrip = activeTripFlow?.collectAsState()?.value
 
     var activeTab by remember { mutableStateOf(PhoneTab.HOME) }
     var showBtPickerSheet by remember { mutableStateOf(false) }
+    var showTripHistorySheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var backupIncludeApiKeys by remember { mutableStateOf(false) }
 
     var destinationInput by remember { mutableStateOf("") }
     var otaRepoInput by remember { mutableStateOf("") }
@@ -162,6 +186,9 @@ fun PhonePhase1Screen(
     var tomtomKeyInput by remember { mutableStateOf("") }
     var tomtomKeyInitialized by remember { mutableStateOf(false) }
     var tomtomKeyVisible by remember { mutableStateOf(false) }
+    var picovoiceKeyInput by remember { mutableStateOf("") }
+    var picovoiceKeyInitialized by remember { mutableStateOf(false) }
+    var picovoiceKeyVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings.otaRepoUrl) {
         if (!otaRepoInitialized && savedSettings.otaRepoUrl.isNotBlank()) {
@@ -174,6 +201,13 @@ fun PhonePhase1Screen(
         if (!tomtomKeyInitialized && savedSettings.tomtomApiKey.isNotBlank()) {
             tomtomKeyInput = savedSettings.tomtomApiKey
             tomtomKeyInitialized = true
+        }
+    }
+
+    LaunchedEffect(savedSettings.picovoiceAccessKey) {
+        if (!picovoiceKeyInitialized && savedSettings.picovoiceAccessKey.isNotBlank()) {
+            picovoiceKeyInput = savedSettings.picovoiceAccessKey
+            picovoiceKeyInitialized = true
         }
     }
 
@@ -375,6 +409,14 @@ fun PhonePhase1Screen(
                         },
                         onDisconnect = onStopService,
                     )
+
+                    if (parkedCar != null && !carBtConnected && state.wsStatus != WsClientStatus.CONNECTED) {
+                        ParkedCarCard(
+                            parkedCar = parkedCar,
+                            onNavigate = { onNavigateToParkedCar(parkedCar) },
+                            onClear = onClearParkedCar,
+                        )
+                    }
 
                     DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
                         Text(
@@ -646,6 +688,62 @@ fun PhonePhase1Screen(
                             )
                         }
                     }
+
+                    // Trip Computer (OBD-free) Card in Tab 2 — Auto
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Storico viaggi (Trip Computer)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                StatusPill(
+                                    label = if (activeTrip != null) "In corso" else "${tripHistory.size}",
+                                    color = if (activeTrip != null) PhoneAutomotivePalette.StatusOnline else PhoneAutomotivePalette.AccentCyan,
+                                )
+                            }
+                            val featuredTrip = activeTrip ?: tripHistory.firstOrNull()
+                            if (featuredTrip != null) {
+                                val labelPrefix = if (activeTrip != null) "Viaggio in corso" else "Ultimo viaggio • ${formatTripDate(featuredTrip.startedAtMs)}"
+                                Text(
+                                    text = labelPrefix,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PhoneAutomotivePalette.TextMuted,
+                                )
+                                Text(
+                                    text = "${String.format(Locale.ITALIAN, "%.1f", featuredTrip.distanceKm)} km • ${formatTripDuration(featuredTrip.durationSec)} • media ${featuredTrip.avgSpeedKmh} km/h (max ${featuredTrip.maxSpeedKmh})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            } else {
+                                Text(
+                                    text = "Nessun viaggio registrato (>= 0.5 km). Si avvia automaticamente alla connessione in auto.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showTripHistorySheet = true },
+                                enabled = tripHistory.isNotEmpty(),
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Apri storico viaggi (${tripHistory.size})",
+                                    color = PhoneAutomotivePalette.AccentCyan,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 PhoneTab.SETTINGS -> {
@@ -810,6 +908,83 @@ fun PhonePhase1Screen(
                         }
                     }
 
+                    // Voice Assistant — Jarvis (Picovoice Porcupine) Card
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Assistente Vocale — Jarvis",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PhoneAutomotivePalette.TextPrimary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Attiva parola chiave \"Jarvis\" in auto",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = savedSettings.jarvisWakeWordEnabled,
+                                    onCheckedChange = onToggleJarvisWakeWord,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PhoneAutomotivePalette.CarbonBackground,
+                                        checkedTrackColor = PhoneAutomotivePalette.AccentCyan,
+                                    ),
+                                )
+                            }
+                            OutlinedTextField(
+                                value = picovoiceKeyInput,
+                                onValueChange = { picovoiceKeyInput = it },
+                                label = { Text("Picovoice AccessKey (gratuita)") },
+                                singleLine = true,
+                                visualTransformation = if (picovoiceKeyVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { picovoiceKeyVisible = !picovoiceKeyVisible }) {
+                                        Icon(
+                                            imageVector = if (picovoiceKeyVisible) PhoneIcons.EyeOff else PhoneIcons.Eye,
+                                            contentDescription = if (picovoiceKeyVisible) "Nascondi chiave" else "Mostra chiave",
+                                            tint = PhoneAutomotivePalette.TextSecondary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                },
+                                colors = textFieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(
+                                onClick = { onSavePicovoiceAccessKey(picovoiceKeyInput) },
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PhoneAutomotivePalette.AccentBlue,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Salva", fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                text = jarvisWakeWordStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (jarvisWakeWordStatus.contains("Attiva", ignoreCase = true)) {
+                                    PhoneAutomotivePalette.StatusOnline
+                                } else if (jarvisWakeWordStatus.contains("Errore", ignoreCase = true)) {
+                                    PhoneAutomotivePalette.ErrorRed
+                                } else {
+                                    PhoneAutomotivePalette.TextSecondary
+                                },
+                            )
+                        }
+                    }
+
                     // GitHub OTA Updates Card
                     DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -869,6 +1044,17 @@ fun PhonePhase1Screen(
                                         .clip(PhoneAutomotivePalette.PillShape),
                                 )
                             }
+                            if (otaState.phoneUpdateDownloading) {
+                                LinearProgressIndicator(
+                                    progress = { otaState.phoneUpdateProgress },
+                                    color = PhoneAutomotivePalette.AccentCyan,
+                                    trackColor = Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(PhoneAutomotivePalette.PillShape),
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -877,7 +1063,7 @@ fun PhonePhase1Screen(
                                     onClick = { onSaveOtaRepo(otaRepoInput) },
                                     shape = PhoneAutomotivePalette.ButtonShape,
                                     border = PhoneAutomotivePalette.GlassBorder,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(0.75f),
                                 ) {
                                     Text("Salva Repo", maxLines = 1)
                                 }
@@ -887,13 +1073,22 @@ fun PhonePhase1Screen(
                                         onCheckOtaUpdates(otaRepoInput)
                                     },
                                     enabled = otaRepoInput.isNotBlank() &&
+                                        !otaState.phoneUpdateDownloading &&
                                         otaState.status != PhoneOtaStatus.CHECKING &&
                                         otaState.status != PhoneOtaStatus.DOWNLOADING &&
                                         otaState.status != PhoneOtaStatus.TRANSFERRING,
                                     shape = PhoneAutomotivePalette.ButtonShape,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1.25f),
                                 ) {
-                                    Text("Controlla OTA", maxLines = 1)
+                                    Text(
+                                        text = if (otaState.phoneUpdateDownloading) {
+                                            "Download..."
+                                        } else {
+                                            "Controlla aggiornamento"
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                             if (otaState.statusMessage.isNotBlank()) {
@@ -902,6 +1097,74 @@ fun PhonePhase1Screen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = PhoneAutomotivePalette.TextSecondary,
                                 )
+                            }
+                        }
+                    }
+
+                    // Backup & Restore JSON Card (Storage Access Framework)
+                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "Backup & Ripristino",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PhoneAutomotivePalette.TextPrimary,
+                            )
+                            Text(
+                                text = "Esporta o importa in JSON Bluetooth, Wi-Fi, preferiti, impostazioni assistente e OTA.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PhoneAutomotivePalette.TextSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Includi chiavi API (TomTom / Picovoice)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                )
+                                Switch(
+                                    checked = backupIncludeApiKeys,
+                                    onCheckedChange = { backupIncludeApiKeys = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = PhoneAutomotivePalette.CarbonBackground,
+                                        checkedTrackColor = PhoneAutomotivePalette.AccentCyan,
+                                    ),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Button(
+                                    onClick = { onExportBackup(backupIncludeApiKeys) },
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = PhoneAutomotivePalette.AccentBlue,
+                                        contentColor = Color.White,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Esporta JSON", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onImportBackup,
+                                    shape = PhoneAutomotivePalette.ButtonShape,
+                                    border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.55f)),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Importa JSON",
+                                        color = PhoneAutomotivePalette.AccentCyan,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1043,6 +1306,93 @@ fun PhonePhase1Screen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Scrollable ModalBottomSheet for Trip Computer history
+    if (showTripHistorySheet) {
+        val tripSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showTripHistorySheet = false },
+            sheetState = tripSheetState,
+            containerColor = PhoneAutomotivePalette.CardSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Storico viaggi (${tripHistory.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = PhoneAutomotivePalette.TextPrimary,
+                    )
+                    if (tripHistory.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                onClearTripHistory()
+                                showTripHistorySheet = false
+                            },
+                        ) {
+                            Text("Svuota storico", color = PhoneAutomotivePalette.ErrorRed)
+                        }
+                    }
+                }
+                HorizontalDivider(color = PhoneAutomotivePalette.GlassBorderColor)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(tripHistory, key = { it.id }) { trip ->
+                        Surface(
+                            shape = PhoneAutomotivePalette.ButtonShape,
+                            color = Color(0xFF0E131D),
+                            border = PhoneAutomotivePalette.GlassBorder,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${formatTripDate(trip.startedAtMs)} • ${formatTripDuration(trip.durationSec)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PhoneAutomotivePalette.AccentCyan,
+                                    )
+                                    Text(
+                                        text = "${String.format(Locale.ITALIAN, "%.1f", trip.distanceKm)} km • media ${trip.avgSpeedKmh} km/h • max ${trip.maxSpeedKmh} km/h",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteTrip(trip.id) }) {
+                                    Icon(
+                                        imageVector = PhoneIcons.Trash,
+                                        contentDescription = "Elimina viaggio",
+                                        tint = PhoneAutomotivePalette.TextMuted,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }
@@ -1631,4 +1981,181 @@ private object PhoneIcons {
             }
         }.build()
     }
+
+    val LocationPin: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneLocationPin",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 21f)
+                curveTo(12f, 21f, 5f, 14.5f, 5f, 9.5f)
+                arcTo(7f, 7f, 0f, true, true, 19f, 9.5f)
+                curveTo(19f, 14.5f, 12f, 21f, 12f, 21f)
+                close()
+                moveTo(12f, 12f)
+                arcTo(2.5f, 2.5f, 0f, true, false, 12f, 7f)
+                arcTo(2.5f, 2.5f, 0f, true, false, 12f, 12f)
+            }
+        }.build()
+    }
+
+    val Trash: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "PhoneTrash",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3f, 6f)
+                horizontalLineTo(21f)
+                moveTo(8f, 6f)
+                verticalLineTo(4f)
+                horizontalLineTo(16f)
+                verticalLineTo(6f)
+                moveTo(6f, 6f)
+                lineTo(7f, 20f)
+                horizontalLineTo(17f)
+                lineTo(18f, 6f)
+                moveTo(10f, 10f)
+                verticalLineTo(16f)
+                moveTo(14f, 10f)
+                verticalLineTo(16f)
+            }
+        }.build()
+    }
+}
+
+@Composable
+private fun ParkedCarCard(
+    parkedCar: ParkedCarLocation,
+    onNavigate: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val timeLabel = remember(parkedCar.timestampMs) {
+        formatParkedTimestamp(parkedCar.timestampMs)
+    }
+    val subtitle = parkedCar.address?.takeIf { it.isNotBlank() }
+        ?: String.format(Locale.US, "%.5f, %.5f", parkedCar.lat, parkedCar.lon)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = PhoneAutomotivePalette.CardShape,
+        color = PhoneAutomotivePalette.CardSurface,
+        border = BorderStroke(1.dp, PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = PhoneIcons.LocationPin,
+                            contentDescription = "Auto parcheggiata",
+                            tint = PhoneAutomotivePalette.AccentCyan,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto parcheggiata",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PhoneAutomotivePalette.TextPrimary,
+                        )
+                        Text(
+                            text = "$timeLabel • $subtitle",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PhoneAutomotivePalette.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(onClick = onClear) {
+                    Icon(
+                        imageVector = PhoneIcons.Trash,
+                        contentDescription = "Rimuovi pin parcheggio",
+                        tint = PhoneAutomotivePalette.TextMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Button(
+                onClick = onNavigate,
+                shape = PhoneAutomotivePalette.ButtonShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PhoneAutomotivePalette.AccentBlue,
+                    contentColor = Color.White,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Text(
+                    text = "Portami all'auto",
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+private fun formatParkedTimestamp(timestampMs: Long): String {
+    val nowCal = Calendar.getInstance()
+    val thenCal = Calendar.getInstance().apply { timeInMillis = timestampMs }
+    val sameDay = nowCal.get(Calendar.YEAR) == thenCal.get(Calendar.YEAR) &&
+        nowCal.get(Calendar.DAY_OF_YEAR) == thenCal.get(Calendar.DAY_OF_YEAR)
+    val timeFmt = SimpleDateFormat("HH:mm", Locale.ITALIAN)
+    return if (sameDay) {
+        "Oggi, ${timeFmt.format(Date(timestampMs))}"
+    } else {
+        val dateFmt = SimpleDateFormat("dd/MM HH:mm", Locale.ITALIAN)
+        dateFmt.format(Date(timestampMs))
+    }
+}
+
+private fun formatTripDate(timestampMs: Long): String {
+    return SimpleDateFormat("dd/MM HH:mm", Locale.ITALIAN).format(Date(timestampMs))
+}
+
+private fun formatTripDuration(durationSec: Long): String {
+    val totalMin = (durationSec / 60L).coerceAtLeast(1L)
+    val hours = totalMin / 60L
+    val mins = totalMin % 60L
+    return if (hours > 0L) "${hours}h ${mins}m" else "${mins} min"
 }

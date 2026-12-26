@@ -67,6 +67,9 @@ class CompanionForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP, ACTION_STOP_AUTO_CONNECT -> {
+                if (intent.action == ACTION_STOP_AUTO_CONNECT) {
+                    runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
+                }
                 autoConnectLoopJob?.cancel()
                 autoConnectLoopJob = null
                 runCatching { runtime.proxyServer.stop() }

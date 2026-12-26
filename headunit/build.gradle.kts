@@ -103,8 +103,6 @@ dependencies {
     implementation(libs.ktor.server.cio)
     implementation(libs.ktor.server.websockets)
 
-    implementation(libs.vosk.android)
-    implementation("net.java.dev.jna:jna:5.13.0@aar")
     implementation(libs.zxing.core)
     implementation(libs.maplibre.android)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

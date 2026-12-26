@@ -103,6 +103,18 @@ class MediaBridgeListener :
 
     private val cachedReplies = ConcurrentHashMap<String, CachedNotificationReply>()
 
+    private data class CachedChatMessage(
+        val key: String,
+        val appName: String,
+        val sender: String,
+        val text: String,
+        val actionIntent: PendingIntent?,
+        val remoteInput: RemoteInput?,
+        val cachedAtMs: Long,
+    )
+
+    private val cachedChatMessages = ConcurrentHashMap<String, CachedChatMessage>()
+
     @Volatile
     private var lastTitle: String = ""
 
@@ -116,6 +128,7 @@ class MediaBridgeListener :
     private var cachedArtworkBase64: String? = null
 
     private var artworkRecheckJob: Job? = null
+    private var trackChangeRecheckJob: Job? = null
 
     @Volatile
     private var localFavoriteOverride: Boolean? = null
@@ -195,6 +208,7 @@ class MediaBridgeListener :
             } else {
                 carBtPrefs.setLastKnownTargetConnected(false)
                 carBtPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+                runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
                 CompanionForegroundService.stopAutoConnect(applicationContext)
             }
         }
@@ -274,6 +288,51 @@ class MediaBridgeListener :
         if (isSystemOrPersistent) return
         if (sbn.isOngoing && !isCall) return
 
+        // Android Auto-style dedicated WhatsApp / Telegram messaging bridge
+        if (pkg in CHAT_PACKAGES) {
+            try {
+                if (isCall || sbn.isOngoing) return
+                // Ignore silent / min-priority group notifications.
+                @Suppress("DEPRECATION")
+                if (notification.priority <= Notification.PRIORITY_MIN) return
+                val extras = notification.extras ?: return
+                val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+                val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+                val text = (bigText ?: rawText).orEmpty()
+                if (sender.isBlank() && text.isBlank()) return
+
+                val replyAction = runCatching { findReplyAction(notification) }.getOrNull()
+                val appName = resolveChatAppName(pkg)
+                val now = System.currentTimeMillis()
+                pruneExpiredChatMessages(now)
+                cachedChatMessages[sbn.key] = CachedChatMessage(
+                    key = sbn.key,
+                    appName = appName,
+                    sender = sender.ifBlank { appName },
+                    text = text,
+                    actionIntent = replyAction?.first,
+                    remoteInput = replyAction?.second,
+                    cachedAtMs = now,
+                )
+
+                val chatMsg = AutoMessage.IncomingChatMessage(
+                    notificationKey = sbn.key,
+                    appName = appName,
+                    sender = sender.ifBlank { appName },
+                    text = text,
+                    canReply = replyAction != null,
+                    timestampMs = sbn.postTime,
+                )
+                scope.launch {
+                    runtime.connector.send(chatMsg)
+                }
+            } catch (_: Throwable) {
+                // Ignore corrupted OEM notification Bundles safely.
+            }
+            return
+        }
+
         val isAllowedApp = pkg in allowedPackages ||
             isCall ||
             notification.category == Notification.CATEGORY_MESSAGE
@@ -317,6 +376,7 @@ class MediaBridgeListener :
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         cachedReplies.remove(sbn.key)
+        cachedChatMessages.remove(sbn.key)
     }
 
     private fun observeAllowedPackages() {
@@ -333,6 +393,11 @@ class MediaBridgeListener :
                 when (message) {
                     is AutoMessage.MediaCommand -> handleMediaCommand(message)
                     is AutoMessage.NotificationAction -> handleNotificationAction(message)
+                    is AutoMessage.ReadChatMessage -> handleReadChatMessage(message.notificationKey)
+                    is AutoMessage.ReplyChatMessageVoice -> handleReplyChatMessageVoice(message.notificationKey)
+                    is AutoMessage.DismissChatMessage -> handleDismissChatMessage(message.notificationKey)
+                    is AutoMessage.VoiceSendWhatsApp -> handleVoiceSendWhatsApp(message.recipientName, message.messageText)
+                    is AutoMessage.VoiceShareEtaWhatsApp -> handleVoiceShareEtaWhatsApp(message)
                     is AutoMessage.RequestMediaLibrary -> launch { handleRequestMediaLibrary(message) }
                     is AutoMessage.PlayMediaItem -> handlePlayMediaItem(message)
                     is AutoMessage.SearchAndPlayMusic -> launch { handleSearchAndPlayMusic(message.query) }
@@ -351,6 +416,7 @@ class MediaBridgeListener :
                 controls.playFromMediaId(command.mediaId, null)
             }
         }
+        scheduleTrackChangeMetadataRechecks()
     }
 
     private suspend fun handleRequestMediaLibrary(request: AutoMessage.RequestMediaLibrary) {
@@ -967,8 +1033,15 @@ class MediaBridgeListener :
                 if (isPlaying) controls?.pause() else controls?.play()
             }
 
-            MediaAction.NEXT -> controls?.skipToNext()
-            MediaAction.PREV -> controls?.skipToPrevious()
+            MediaAction.NEXT -> {
+                controls?.skipToNext()
+                scheduleTrackChangeMetadataRechecks()
+            }
+
+            MediaAction.PREV -> {
+                controls?.skipToPrevious()
+                scheduleTrackChangeMetadataRechecks()
+            }
             MediaAction.SEEK -> {
                 command.seekPositionMs?.let { pos ->
                     controls?.seekTo(pos.coerceAtLeast(0L))
@@ -1113,6 +1186,21 @@ class MediaBridgeListener :
             pushCurrentMediaState(forceIncludeArtwork = false)
             delay(600L)
             pushCurrentMediaState(forceIncludeArtwork = false)
+        }
+    }
+
+    /**
+     * Forces two async metadata/playbackState re-reads (+700ms and +2000ms) after track-change
+     * commands (NEXT, PREV, PLAY_MEDIA_ITEM) so slow/low-signal apps like Metrolist never leave
+     * the headunit stuck on the previous track.
+     */
+    private fun scheduleTrackChangeMetadataRechecks() {
+        trackChangeRecheckJob?.cancel()
+        trackChangeRecheckJob = scope.launch {
+            delay(700L)
+            pushCurrentMediaState(forceIncludeArtwork = true)
+            delay(1_300L)
+            pushCurrentMediaState(forceIncludeArtwork = true)
         }
     }
 
@@ -1297,7 +1385,210 @@ class MediaBridgeListener :
         bluetoothReceiverRegistered = false
     }
 
+    private fun handleReadChatMessage(notificationKey: String) {
+        val now = System.currentTimeMillis()
+        pruneExpiredChatMessages(now)
+        val chat = cachedChatMessages[notificationKey] ?: return
+        val spoken = "Messaggio su ${chat.appName} da ${chat.sender}: ${chat.text}"
+        runtime.ttsManager.speak(spoken, priority = true)
+    }
+
+    private fun handleDismissChatMessage(notificationKey: String) {
+        cachedChatMessages.remove(notificationKey)
+        runCatching { cancelNotification(notificationKey) }
+    }
+
+    private fun handleReplyChatMessageVoice(notificationKey: String) {
+        val now = System.currentTimeMillis()
+        pruneExpiredChatMessages(now)
+        val chat = cachedChatMessages[notificationKey] ?: return
+        val pendingIntent = chat.actionIntent ?: return
+        val remoteInput = chat.remoteInput ?: return
+
+        runtime.remoteMicStreamer.recognizeSingleUtteranceItalian { transcript ->
+            val replyText = transcript?.trim().orEmpty()
+            if (replyText.isEmpty()) {
+                runtime.ttsManager.speak("Nessuna risposta riconosciuta", priority = true)
+                return@recognizeSingleUtteranceItalian
+            }
+            val sent = runCatching {
+                val fillInIntent = Intent()
+                val results = Bundle().apply {
+                    putCharSequence(remoteInput.resultKey, replyText)
+                }
+                RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillInIntent, results)
+                pendingIntent.send(applicationContext, 0, fillInIntent)
+                cachedChatMessages.remove(notificationKey)
+                true
+            }.getOrDefault(false)
+
+            if (sent) {
+                runtime.ttsManager.speak("Risposta inviata", priority = true)
+            } else {
+                runtime.ttsManager.speak("Impossibile inviare la risposta", priority = true)
+            }
+        }
+    }
+
+    private fun handleVoiceShareEtaWhatsApp(req: AutoMessage.VoiceShareEtaWhatsApp) {
+        val dest = req.destinationLabel?.trim()
+        val remSec = req.remainingDurationSeconds
+        if (dest.isNullOrBlank() || remSec == null || remSec <= 0.0) {
+            runtime.ttsManager.speak("Nessuna navigazione attiva al momento", priority = true)
+            return
+        }
+        val etaMs = System.currentTimeMillis() + (remSec * 1_000.0).toLong()
+        val etaStr = java.text.SimpleDateFormat("HH:mm", java.util.Locale.ITALIAN)
+            .format(java.util.Date(etaMs))
+        val text = "Ciao, sto guidando verso $dest, dovrei arrivare verso le $etaStr"
+        handleVoiceSendWhatsApp(req.recipientName, text)
+    }
+
+    private fun handleVoiceSendWhatsApp(recipientName: String, messageText: String) {
+        val cleanRecipient = recipientName.trim()
+        val cleanMessage = messageText.trim()
+        if (cleanRecipient.isEmpty() || cleanMessage.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        pruneExpiredChatMessages(now)
+
+        // Level 1 (100% hands-free): fuzzy match against recent WhatsApp notifications with RemoteInput (up to 60 min).
+        val normQuery = normalizeForFuzzy(cleanRecipient)
+        val bestRecent = cachedChatMessages.values
+            .filter {
+                it.appName.contains("WhatsApp", ignoreCase = true) &&
+                    it.actionIntent != null &&
+                    it.remoteInput != null
+            }
+            .map { chat -> chat to fuzzySenderScore(normQuery, chat.sender) }
+            .filter { (_, score) -> score >= 0.75 }
+            .maxByOrNull { (chat, score) -> score * 1000.0 + (chat.cachedAtMs / 1_000_000_000.0) }
+            ?.first
+
+        if (bestRecent != null && bestRecent.actionIntent != null && bestRecent.remoteInput != null) {
+            val sent = runCatching {
+                val fillInIntent = Intent()
+                val results = Bundle().apply {
+                    putCharSequence(bestRecent.remoteInput.resultKey, cleanMessage)
+                }
+                RemoteInput.addResultsToIntent(arrayOf(bestRecent.remoteInput), fillInIntent, results)
+                bestRecent.actionIntent.send(applicationContext, 0, fillInIntent)
+                true
+            }.getOrDefault(false)
+
+            if (sent) {
+                runtime.ttsManager.speak("Messaggio inviato a ${bestRecent.sender}", priority = true)
+                return
+            }
+        }
+
+        // Level 2 (Fallback contacts): look up contact phone number and prepare WhatsApp intent.
+        val contact = runtime.callManager.findBestContact(cleanRecipient)
+        if (contact == null) {
+            runtime.ttsManager.speak("Contatto $cleanRecipient non trovato", priority = true)
+            return
+        }
+
+        val normalizedPhone = normalizeWhatsAppPhoneNumber(contact.number)
+        if (normalizedPhone.isBlank()) {
+            runtime.ttsManager.speak("Numero non valido per ${contact.name}", priority = true)
+            return
+        }
+
+        runCatching {
+            val url = "https://api.whatsapp.com/send?phone=$normalizedPhone&text=${android.net.Uri.encode(cleanMessage)}"
+            val waIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            applicationContext.startActivity(waIntent)
+        }
+        runtime.ttsManager.speak(
+            "Nessuna chat recente aperta con ${contact.name}, ho preparato il messaggio su WhatsApp sul telefono",
+            priority = true,
+        )
+    }
+
+    private fun normalizeWhatsAppPhoneNumber(rawNumber: String): String {
+        val trimmed = rawNumber.trim()
+        val hasPlus = trimmed.startsWith("+")
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.isEmpty()) return ""
+        return when {
+            hasPlus -> digits
+            digits.startsWith("00") -> digits.removePrefix("00")
+            digits.startsWith("39") && digits.length >= 11 -> digits
+            else -> "39$digits"
+        }
+    }
+
+    private fun fuzzySenderScore(normQuery: String, sender: String): Double {
+        val normSender = normalizeForFuzzy(sender)
+        if (normSender.isBlank() || normQuery.isBlank()) return 0.0
+        if (normSender == normQuery) return 1.0
+        if (normSender.contains(normQuery)) return 0.90
+        if (normQuery.contains(normSender) && normSender.length >= 3) return 0.82
+        var best = computeLevenshteinSimilarity(normQuery, normSender)
+        for (token in normSender.split(" ").filter { it.isNotBlank() }) {
+            val s = computeLevenshteinSimilarity(normQuery, token)
+            if (s > best) best = s
+        }
+        return best
+    }
+
+    private fun normalizeForFuzzy(input: String): String {
+        val lower = input.lowercase(java.util.Locale.ITALIAN)
+        val decomposed = java.text.Normalizer.normalize(lower, java.text.Normalizer.Form.NFD)
+        return decomposed
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun computeLevenshteinSimilarity(a: String, b: String): Double {
+        if (a == b) return 1.0
+        val maxLen = maxOf(a.length, b.length)
+        if (maxLen == 0) return 1.0
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+            }
+            System.arraycopy(curr, 0, prev, 0, b.length + 1)
+        }
+        return 1.0 - (prev[b.length].toDouble() / maxLen.toDouble())
+    }
+
+    private fun pruneExpiredChatMessages(nowMs: Long) {
+        val iterator = cachedChatMessages.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (nowMs - entry.value.cachedAtMs > CHAT_CACHE_TTL_MS) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun resolveChatAppName(pkg: String): String {
+        return when (pkg) {
+            "com.whatsapp" -> "WhatsApp"
+            "com.whatsapp.w4b" -> "WhatsApp Business"
+            "org.telegram.messenger", "org.thunderdog.challegram" -> "Telegram"
+            else -> resolveAppLabel(pkg)
+        }
+    }
+
     companion object {
+        private val CHAT_PACKAGES: Set<String> = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "org.telegram.messenger",
+            "org.thunderdog.challegram",
+        )
+        private const val CHAT_CACHE_TTL_MS: Long = 60L * 60L * 1_000L
         private const val MAX_ARTWORK_DIMENSION_PX: Int = 256
         private const val ARTWORK_JPEG_QUALITY: Int = 75
         private const val MAX_CACHED_REPLIES: Int = 50

@@ -89,6 +89,8 @@ dependencies {
 
     implementation(libs.androidx.core.ktx)
     implementation("androidx.media:media:1.7.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+    implementation("ai.picovoice:porcupine-android:3.0.3")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.datastore.preferences)

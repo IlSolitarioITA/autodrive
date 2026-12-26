@@ -41,8 +41,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.autodrive.headunit.notifications.ActiveChatBanner
 import com.autodrive.headunit.notifications.ActiveNotificationBanner
 import com.autodrive.headunit.notifications.HeadunitNotificationRepository
+import com.autodrive.protocol.AutoMessage
 
 @Composable
 fun CoolwalkNotificationBannerOverlay(
@@ -224,5 +226,282 @@ private fun appAccentColor(packageName: String): Color {
             packageName.contains("incallui", ignoreCase = true) -> Color(0xFF10B981)
         packageName.contains("messaging", ignoreCase = true) -> Color(0xFF3B82F6)
         else -> Color(0xFF6366F1)
+    }
+}
+
+@Composable
+fun CoolwalkChatBannerOverlay(
+    banner: ActiveChatBanner?,
+    onRead: (String) -> Unit,
+    onReplyVoice: (String) -> Unit,
+    onDismiss: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, start = 96.dp, end = 16.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        AnimatedVisibility(
+            visible = banner != null,
+            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(220)),
+            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(tween(180)),
+        ) {
+            if (banner != null) {
+                val msg = banner.message
+                val accent = if (msg.appName.contains("WhatsApp", ignoreCase = true)) {
+                    Color(0xFF25D366)
+                } else {
+                    Color(0xFF229ED9)
+                }
+                val progress = remember(msg.notificationKey, banner.shownAtMs) { Animatable(1f) }
+                LaunchedEffect(msg.notificationKey, banner.shownAtMs) {
+                    progress.snapTo(1f)
+                    progress.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(
+                            durationMillis = banner.autoDismissMs.toInt(),
+                            easing = LinearEasing,
+                        ),
+                    )
+                }
+
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 860.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = Color(0xF7141C2B),
+                    border = BorderStroke(2.dp, accent.copy(alpha = 0.9f)),
+                    shadowElevation = 16.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(50.dp)
+                                    .clip(CircleShape)
+                                    .background(accent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = msg.appName.take(1).uppercase().ifBlank { "M" },
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color.White,
+                                )
+                            }
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = msg.appName,
+                                        fontSize = 14.sp,
+                                        color = accent,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "• ${msg.sender}",
+                                        fontSize = 20.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (msg.text.isNotBlank()) {
+                                    Text(
+                                        text = msg.text,
+                                        fontSize = 17.sp,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilledTonalButton(
+                                onClick = { onRead(msg.notificationKey) },
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF1E3A5F),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = CoolwalkIcons.VolumeUp,
+                                    contentDescription = "Leggi",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(" Leggi", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            if (msg.canReply) {
+                                FilledTonalButton(
+                                    onClick = { onReplyVoice(msg.notificationKey) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = accent,
+                                        contentColor = Color.White,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = CoolwalkIcons.Mic,
+                                        contentDescription = "Rispondi",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(" Rispondi", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { onDismiss(msg.notificationKey) },
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                                modifier = Modifier
+                                    .weight(0.8f)
+                                    .height(48.dp),
+                            ) {
+                                Text("Chiudi", fontSize = 16.sp, color = Color.White)
+                            }
+                        }
+
+                        LinearProgressIndicator(
+                            progress = { progress.value },
+                            color = accent,
+                            trackColor = Color.White.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CoolwalkIncomingCallOverlay(
+    callState: AutoMessage.IncomingCallState?,
+    onAnswer: () -> Unit,
+    onReject: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isRinging = callState != null && callState.state.equals("RINGING", ignoreCase = true)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp, start = 96.dp, end = 16.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        AnimatedVisibility(
+            visible = isRinging,
+            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(220)),
+            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(tween(180)),
+        ) {
+            if (callState != null) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 760.dp),
+                    shape = RoundedCornerShape(26.dp),
+                    color = Color(0xFA101827),
+                    border = BorderStroke(2.5.dp, Color(0xFF10B981)),
+                    shadowElevation = 20.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "CHIAMATA IN ARRIVO",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF10B981),
+                            )
+                            Text(
+                                text = callState.callerName.ifBlank { "Numero sconosciuto" },
+                                fontSize = 24.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val num = callState.callerNumber
+                            if (!num.isNullOrBlank() && num != callState.callerName) {
+                                Text(
+                                    text = num,
+                                    fontSize = 16.sp,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onReject,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFFEF4444),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(54.dp),
+                            ) {
+                                Text("Rifiuta", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            }
+                            FilledTonalButton(
+                                onClick = onAnswer,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF10B981),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(54.dp),
+                            ) {
+                                Text("Rispondi", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
