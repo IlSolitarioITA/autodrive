@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -149,6 +150,7 @@ fun CoolwalkNotificationBannerOverlay(
                             OutlinedButton(
                                 onClick = { onDismiss(event.id) },
                                 shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                             ) {
                                 Text("Chiudi")
                             }
@@ -348,7 +350,7 @@ fun CoolwalkChatBannerOverlay(
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(48.dp),
+                                    .sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                             ) {
                                 Icon(
                                     imageVector = CoolwalkIcons.VolumeUp,
@@ -368,7 +370,7 @@ fun CoolwalkChatBannerOverlay(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp),
+                                        .sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                                 ) {
                                     Icon(
                                         imageVector = CoolwalkIcons.Mic,
@@ -385,7 +387,7 @@ fun CoolwalkChatBannerOverlay(
                                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
                                 modifier = Modifier
                                     .weight(0.8f)
-                                    .height(48.dp),
+                                    .sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                             ) {
                                 Text("Chiudi", fontSize = 16.sp, color = Color.White)
                             }
@@ -481,7 +483,7 @@ fun CoolwalkIncomingCallOverlay(
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(54.dp),
+                                    .sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                             ) {
                                 Text("Rifiuta", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                             }
@@ -494,7 +496,7 @@ fun CoolwalkIncomingCallOverlay(
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(54.dp),
+                                    .sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                             ) {
                                 Text("Rispondi", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                             }

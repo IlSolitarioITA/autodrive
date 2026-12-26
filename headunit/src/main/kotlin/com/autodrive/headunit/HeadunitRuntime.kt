@@ -66,6 +66,9 @@ class HeadunitRuntime private constructor(context: Context) {
     private val _tripStatsState = MutableStateFlow<AutoMessage.TripStatsUpdate?>(null)
     val tripStatsState: StateFlow<AutoMessage.TripStatsUpdate?> = _tripStatsState.asStateFlow()
 
+    private val _phoneDeviceStatus = MutableStateFlow<AutoMessage.PhoneDeviceStatus?>(null)
+    val phoneDeviceStatus: StateFlow<AutoMessage.PhoneDeviceStatus?> = _phoneDeviceStatus.asStateFlow()
+
     init {
         DiagnosticLogger.init(appContext)
         DiagnosticLogger.attachServer(server)
@@ -81,6 +84,13 @@ class HeadunitRuntime private constructor(context: Context) {
                 .filterIsInstance<AutoMessage.TripStatsUpdate>()
                 .collect { stats ->
                     _tripStatsState.value = stats
+                }
+        }
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.PhoneDeviceStatus>()
+                .collect { status ->
+                    _phoneDeviceStatus.value = status
                 }
         }
     }

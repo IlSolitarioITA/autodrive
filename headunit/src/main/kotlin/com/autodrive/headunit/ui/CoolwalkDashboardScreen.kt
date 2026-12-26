@@ -1,12 +1,14 @@
 package com.autodrive.headunit.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,10 +40,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.data.MapThemePreference
@@ -94,6 +100,7 @@ fun CoolwalkDashboardScreen(
     voiceStateFlow: StateFlow<VoiceAssistantState>,
     weatherStateFlow: StateFlow<AutoMessage.WeatherUpdate?> = MutableStateFlow(null),
     tripStatsFlow: StateFlow<AutoMessage.TripStatsUpdate?> = MutableStateFlow(null),
+    phoneDeviceStatusFlow: StateFlow<AutoMessage.PhoneDeviceStatus?> = MutableStateFlow(null),
     mapThemeMode: MapThemePreference,
     volumeControlTarget: VolumeControlTarget,
     voiceMicSource: VoiceMicSource,
@@ -175,6 +182,7 @@ fun CoolwalkDashboardScreen(
     val voiceState by voiceStateFlow.collectAsState()
     val weather by weatherStateFlow.collectAsState()
     val tripStats by tripStatsFlow.collectAsState()
+    val phoneDeviceStatus by phoneDeviceStatusFlow.collectAsState()
 
     var destination by remember { mutableStateOf(CoolwalkDestination.HOME_SPLIT) }
     var lastQuickApp by remember { mutableStateOf(CoolwalkDestination.MAPS_FULL) }
@@ -198,12 +206,15 @@ fun CoolwalkDashboardScreen(
                     wsConnected = serverState.status == ServerStatus.CONNECTED,
                     btConnected = btState.a2dpConnected || serverState.peerCarBluetoothConnected,
                     weather = weather,
+                    phoneDeviceStatus = phoneDeviceStatus,
                     onSelectDestination = { target ->
                         if (target == CoolwalkDestination.MAPS_FULL || target == CoolwalkDestination.MUSIC_FULL) {
                             lastQuickApp = target
                         }
                         if (target == CoolwalkDestination.VOICE_FULL) {
+                            // Keep map visible and show the bottom luminous Jarvis voice bar directly.
                             onStartVoiceListening()
+                            return@CoolwalkLeftDock
                         }
                         if (target != CoolwalkDestination.MAPS_FULL) {
                             audioPillExpanded = false
@@ -226,11 +237,17 @@ fun CoolwalkDashboardScreen(
                         .fillMaxHeight(),
                 ) {
                     // Keep CoolwalkMapPanel permanently mounted so MapView is NEVER destroyed
-                    // when switching between HOME_SPLIT, MAPS_FULL, MUSIC_FULL, VOICE_FULL, or SETTINGS_FULL.
+                    // when switching between HOME_SPLIT (65%/35%) and MAPS_FULL (100%).
                     val isMapExpanded = destination == CoolwalkDestination.MAPS_FULL
+                    val animatedMapWeight by animateFloatAsState(
+                        targetValue = if (destination == CoolwalkDestination.HOME_SPLIT) 0.65f else 1.0f,
+                        animationSpec = tween(durationMillis = 280),
+                        label = "splitMapWeight",
+                    )
+                    val sideMusicWeight = (1f - animatedMapWeight).coerceAtLeast(0f)
                     Row(
                         modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (sideMusicWeight > 0.02f) 12.dp else 0.dp),
                     ) {
                         CoolwalkMapPanel(
                             navState = navState,
@@ -273,19 +290,16 @@ fun CoolwalkDashboardScreen(
                                     audioPillExpanded = false
                                 }
                             },
-                            modifier = if (destination == CoolwalkDestination.HOME_SPLIT) {
-                                Modifier
-                                    .weight(0.62f)
-                                    .fillMaxHeight()
-                            } else {
-                                Modifier.fillMaxSize()
-                            },
+                            modifier = Modifier
+                                .weight(animatedMapWeight.coerceAtLeast(0.01f))
+                                .fillMaxHeight(),
                             bottomOverlay = {
                                 if (isMapExpanded) {
                                     CoolwalkFloatingAudioPill(
                                         mediaState = mediaState,
-                                        expanded = audioPillExpanded,
+                                        expanded = true,
                                         onExpandedChange = { audioPillExpanded = it },
+                                        onOpenSidePanel = { destination = CoolwalkDestination.HOME_SPLIT },
                                         onPrev = onPrev,
                                         onPlayPause = onPlayPause,
                                         onNext = onNext,
@@ -294,7 +308,7 @@ fun CoolwalkDashboardScreen(
                             },
                         )
 
-                        if (destination == CoolwalkDestination.HOME_SPLIT) {
+                        if (sideMusicWeight > 0.02f) {
                             CoolwalkMediaPlayerCard(
                                 mediaState = mediaState,
                                 isExpanded = false,
@@ -312,7 +326,7 @@ fun CoolwalkDashboardScreen(
                                 onToggleFavorite = onToggleFavorite,
                                 onUnlockMcuAudio = onUnlockMcuAudio,
                                 modifier = Modifier
-                                    .weight(0.38f)
+                                    .weight(sideMusicWeight)
                                     .fillMaxHeight(),
                             )
                         }
@@ -467,6 +481,7 @@ private fun CoolwalkLeftDock(
     wsConnected: Boolean,
     btConnected: Boolean,
     weather: AutoMessage.WeatherUpdate?,
+    phoneDeviceStatus: AutoMessage.PhoneDeviceStatus?,
     onSelectDestination: (CoolwalkDestination) -> Unit,
     onToggleSplitExpand: () -> Unit,
 ) {
@@ -500,7 +515,7 @@ private fun CoolwalkLeftDock(
             ) {
                 Text(
                     text = clockText,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Bold,
                     color = CoolwalkPalette.TextPrimary,
                 )
@@ -521,6 +536,9 @@ private fun CoolwalkLeftDock(
                 }
                 if (weather != null) {
                     CompactWeatherBadge(weather = weather)
+                }
+                if (phoneDeviceStatus != null) {
+                    CompactPhoneTelemetryBadge(status = phoneDeviceStatus)
                 }
             }
 
@@ -752,6 +770,65 @@ private fun formatClockNow(): String {
 }
 
 @Composable
+private fun CompactPhoneTelemetryBadge(status: AutoMessage.PhoneDeviceStatus) {
+    val lowBattery = status.batteryPercent < 20 && !status.isCharging
+    val batteryColor = when {
+        lowBattery -> Color(0xFFEF4444)
+        status.isCharging -> Color(0xFF10B981)
+        else -> CoolwalkPalette.TextPrimary
+    }
+    val signalColor = if (status.networkType.equals("Offline", ignoreCase = true) || status.signalLevel <= 0) {
+        Color(0xFF6B7280)
+    } else {
+        CoolwalkPalette.AccentCyan
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        // Cellular Signal Bars + 4G/5G label
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Canvas(modifier = Modifier.size(width = 14.dp, height = 10.dp)) {
+                val barW = size.width / 7f
+                for (i in 0 until 4) {
+                    val active = i < status.signalLevel
+                    val h = size.height * ((i + 1) / 4f)
+                    drawRoundRect(
+                        color = if (active) signalColor else Color.White.copy(alpha = 0.2f),
+                        topLeft = Offset(x = i * (barW * 1.75f), y = size.height - h),
+                        size = Size(width = barW, height = h),
+                        cornerRadius = CornerRadius(1f, 1f),
+                    )
+                }
+            }
+            Text(
+                text = status.networkType.take(4),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = signalColor,
+                maxLines = 1,
+            )
+        }
+
+        // Battery % + charging bolt (red below 20%) with tabular figures
+        Text(
+            text = "${if (status.isCharging) "⚡" else ""}${status.batteryPercent}%",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = batteryColor,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun CompactWeatherBadge(weather: AutoMessage.WeatherUpdate) {
     val (icon, tint) = resolveWeatherIconAndTint(weather.weatherCode, weather.isDay)
     Surface(
@@ -772,7 +849,7 @@ private fun CompactWeatherBadge(weather: AutoMessage.WeatherUpdate) {
             )
             Text(
                 text = "${weather.temperatureC}°",
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.Bold,
                 color = CoolwalkPalette.TextPrimary,
             )

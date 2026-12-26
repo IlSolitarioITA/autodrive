@@ -16,6 +16,7 @@ import com.autodrive.phone.navigation.PhoneSpeedCameraDetector
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.LocalInternetProxyServer
 import com.autodrive.phone.ota.OtaManagerPhone
+import com.autodrive.phone.system.PhoneDeviceStatusMonitor
 import com.autodrive.phone.trip.TripRecorder
 import com.autodrive.phone.voice.PhoneRemoteMicStreamer
 import com.autodrive.phone.voice.PorcupineWakeWordManager
@@ -49,6 +50,7 @@ class PhoneRuntime private constructor(context: Context) {
     )
     val parkingLocationStore = ParkingLocationStore(appContext)
     val tripRecorder = TripRecorder(appContext, connector)
+    val deviceStatusMonitor = PhoneDeviceStatusMonitor(appContext, connector)
     val backupManager = ConfigBackupManager(preferences, carBluetoothPrefs, favoritesRepository)
     val weatherManager = PhoneWeatherManager(appContext, connector)
     val callManager = PhoneCallManager(appContext, connector, ttsManager)

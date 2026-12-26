@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.MainActivity
 import com.autodrive.phone.PhoneRuntime
+import com.autodrive.phone.R
 import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.WsClientStatus
@@ -276,7 +277,7 @@ class CompanionForegroundService : Service() {
         )
 
         val stopIntent = Intent(this, CompanionForegroundService::class.java).apply {
-            action = ACTION_STOP
+            action = ACTION_STOP_AUTO_CONNECT
         }
         val stopPendingIntent = PendingIntent.getService(
             this,
@@ -285,21 +286,42 @@ class CompanionForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val statusText = when (state.wsStatus) {
-            WsClientStatus.CONNECTED -> "Connected to ${state.peerName ?: state.wifiGatewayIp}"
-            WsClientStatus.CONNECTING -> "Connecting to ${state.wifiGatewayIp}..."
-            WsClientStatus.RECONNECTING -> "Reconnecting (attempt #${state.reconnectAttempt})..."
-            WsClientStatus.DISCONNECTED -> "Wi-Fi: ${state.wifiStatus.name}"
+        val carName = runtime.carBluetoothPrefs.state.value.selectedDevices.firstOrNull()?.name
+            ?.takeIf { it.isNotBlank() }
+            ?: state.peerName
+            ?: "Auto"
+        val jarvisStatus = runtime.wakeWordManager.statusText.value
+        val jarvisListening = jarvisStatus.contains("Attiva", ignoreCase = true)
+
+        val (titleText, bodyText) = when (state.wsStatus) {
+            WsClientStatus.CONNECTED -> {
+                val netPart = if (state.cellularActive) "4G/5G attivo" else "Rete locale"
+                val voicePart = if (jarvisListening) "Jarvis in ascolto" else "Proxy attivo"
+                "AutoDrive • Connesso a $carName" to "$netPart • $voicePart"
+            }
+
+            WsClientStatus.CONNECTING ->
+                "AutoDrive • Connessione in corso" to "Collegamento a ${state.wifiGatewayIp}..."
+
+            WsClientStatus.RECONNECTING ->
+                "AutoDrive • Riconnessione in corso" to "Tentativo #${state.reconnectAttempt.coerceAtLeast(1)} verso $carName..."
+
+            WsClientStatus.DISCONNECTED ->
+                "AutoDrive • In attesa del tablet" to "Wi-Fi Direct: ${state.wifiStatus.name}"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("AutoDrive Companion")
-            .setContentText(statusText)
+            .setSmallIcon(R.drawable.ic_stat_autodrive)
+            .setContentTitle(titleText)
+            .setContentText(bodyText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPendingIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Disconnetti",
+                stopPendingIntent,
+            )
             .build()
     }
 

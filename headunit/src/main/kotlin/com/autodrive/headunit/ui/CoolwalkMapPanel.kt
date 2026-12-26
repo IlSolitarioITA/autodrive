@@ -16,8 +16,13 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -33,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -1192,7 +1198,7 @@ fun CoolwalkMapPanel(
                         ) {
                             Text(
                                 text = "Viaggio: ${String.format(Locale.ITALIAN, "%.1f", tripStats.distanceKm)} km • $mins min • media ${tripStats.avgSpeedKmh} km/h",
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                 color = CoolwalkPalette.TextSecondary,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                             )
@@ -1210,9 +1216,15 @@ fun CoolwalkMapPanel(
                     )
                 }
 
-                // High-contrast Speed Camera / Tutor proximity alert banner (active in both navigation & free drive)
-                navState.activeSpeedCameraAlert?.let { cameraAlert ->
-                    SpeedCameraAlertBanner(alert = cameraAlert)
+                // High-contrast Speed Camera / Tutor proximity alert banner with smooth slide+fade animation
+                AnimatedVisibility(
+                    visible = navState.activeSpeedCameraAlert != null,
+                    enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(220)),
+                    exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(tween(180)),
+                ) {
+                    navState.activeSpeedCameraAlert?.let { cameraAlert ->
+                        SpeedCameraAlertBanner(alert = cameraAlert)
+                    }
                 }
             }
 
@@ -1310,7 +1322,7 @@ fun CoolwalkMapPanel(
                         1.dp,
                         if (navState.voiceGuidanceMuted) Color(0x99EF4444) else CoolwalkPalette.AccentCyan.copy(alpha = 0.55f),
                     ),
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.sizeIn(minWidth = 56.dp, minHeight = 56.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -1879,9 +1891,12 @@ private fun SpeedCameraAlertBanner(alert: AutoMessage.SpeedCameraAlert) {
                 Column {
                     Text(
                         text = "$label tra ${alert.distanceMeters} m",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFeatureSettings = "tnum",
+                        ),
                         color = Color.White,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1903,9 +1918,12 @@ private fun SpeedCameraAlertBanner(alert: AutoMessage.SpeedCameraAlert) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = alert.maxSpeedKmh.toString(),
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum",
+                            ),
                             color = Color.Black,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.ExtraBold,
                         )
                     }
                 }
@@ -1966,9 +1984,12 @@ private fun SpeedAndLimitBadges(
             ) {
                 Text(
                     text = speedKmh.toString(),
-                    fontSize = 24.sp,
-                    lineHeight = 24.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontSize = 24.sp,
+                        lineHeight = 24.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = if (isSpeeding) Color(0xFFEF4444) else Color.White,
                     maxLines = 1,
                 )
@@ -1998,8 +2019,11 @@ private fun SpeedAndLimitBadges(
                 ) {
                     Text(
                         text = speedLimitKmh.toString(),
-                        fontSize = if (speedLimitKmh!! >= 100) 18.sp else 21.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontSize = if (speedLimitKmh!! >= 100) 18.sp else 21.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFeatureSettings = "tnum",
+                        ),
                         color = Color(0xFF0A0D12),
                         maxLines = 1,
                     )
@@ -2176,15 +2200,21 @@ private fun TurnByTurnBanner(
                     ) {
                         Text(
                             text = if (isRerouting) "Ricalcolo..." else distanceText,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.ExtraBold,
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum",
+                            ),
                             color = Color.White,
                         )
                         Text(
                             text = etaText,
-                            fontSize = 16.sp,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
                             color = Color(0xFF81D4FA),
-                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

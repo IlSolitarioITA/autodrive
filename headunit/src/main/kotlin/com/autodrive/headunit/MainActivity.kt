@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
                     voiceStateFlow = runtime.voiceAssistant.state,
                     weatherStateFlow = runtime.weatherState,
                     tripStatsFlow = runtime.tripStatsState,
+                    phoneDeviceStatusFlow = runtime.phoneDeviceStatus,
                     mapThemeMode = settings.mapThemeMode,
                     volumeControlTarget = settings.volumeControlTarget,
                     voiceMicSource = settings.voiceMicSource,

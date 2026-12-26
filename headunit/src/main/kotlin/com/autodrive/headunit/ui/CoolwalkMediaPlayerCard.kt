@@ -81,9 +81,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.palette.graphics.Palette
 import com.autodrive.headunit.media.HeadunitMediaUiState
 import com.autodrive.headunit.media.MediaLibraryUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
@@ -111,15 +114,29 @@ fun CoolwalkMediaPlayerCard(
     onUnlockMcuAudio: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bgStart by animateColorAsState(
-        targetValue = mediaState.palette.backgroundStart,
+    // Asynchronous AndroidX Palette extraction from album artwork (darkMuted / dominant, fallback #141923)
+    var extractedTint by remember { mutableStateOf(Color(0xFF141923)) }
+    LaunchedEffect(mediaState.artworkBitmap) {
+        val bmp = mediaState.artworkBitmap
+        extractedTint = if (bmp != null && !bmp.isRecycled) {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val palette = Palette.from(bmp).generate()
+                    val rgb = palette.darkMutedSwatch?.rgb
+                        ?: palette.dominantSwatch?.rgb
+                        ?: 0xFF141923.toInt()
+                    Color(rgb)
+                }.getOrDefault(Color(0xFF141923))
+            }
+        } else {
+            Color(0xFF141923)
+        }
+    }
+
+    val dynamicPaletteColor by animateColorAsState(
+        targetValue = extractedTint,
         animationSpec = tween(durationMillis = 650),
-        label = "bgStart",
-    )
-    val bgEnd by animateColorAsState(
-        targetValue = mediaState.palette.backgroundEnd,
-        animationSpec = tween(durationMillis = 650),
-        label = "bgEnd",
+        label = "dynamicPaletteColor",
     )
     val accent by animateColorAsState(
         targetValue = mediaState.palette.accent,
@@ -196,15 +213,17 @@ fun CoolwalkMediaPlayerCard(
                 )
             }
 
-            // Smooth adaptive gradient scrim extracted from album artwork.
+            // Smooth adaptive dark gradient extracted from album artwork via Palette (max 0.35 alpha over #0B0E14).
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .background(Color(0xFF0B0E14))
                     .background(
-                        Brush.linearGradient(
+                        Brush.verticalGradient(
                             colors = listOf(
-                                bgStart.copy(alpha = 0.88f),
-                                bgEnd.copy(alpha = 0.96f),
+                                dynamicPaletteColor.copy(alpha = 0.35f),
+                                dynamicPaletteColor.copy(alpha = 0.18f),
+                                Color(0xFF0B0E14),
                             ),
                         ),
                     ),
@@ -1322,7 +1341,7 @@ private fun TransportRow(
     large: Boolean = false,
 ) {
     val playSize = if (large) 72.dp else 62.dp
-    val sideSize = if (large) 54.dp else 46.dp
+    val sideSize = if (large) 60.dp else 56.dp
 
     Row(
         modifier = Modifier.fillMaxWidth(),

@@ -118,6 +118,7 @@ fun PhonePhase1Screen(
     bondedBtDevices: List<BondedBtDevice>,
     carBtConnected: Boolean,
     ignoringBatteryOptimizations: Boolean = true,
+    hasMissingEssentialPermissions: Boolean = false,
     connectionStateFlow: StateFlow<PhoneConnectionState>,
     proxyStateFlow: StateFlow<ProxyServerState>,
     mediaBridgeActiveFlow: StateFlow<Boolean>,
@@ -177,6 +178,7 @@ fun PhonePhase1Screen(
     var activeTab by remember { mutableStateOf(PhoneTab.HOME) }
     var showBtPickerSheet by remember { mutableStateOf(false) }
     var showTripHistorySheet by remember { mutableStateOf(false) }
+    var showSystemHealthSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var backupIncludeApiKeys by remember { mutableStateOf(false) }
 
@@ -396,7 +398,97 @@ fun PhonePhase1Screen(
 
             when (activeTab) {
                 PhoneTab.HOME -> {
-                    // Tab 1 — Home: Hero Connection Card + Send Destination
+                    // Single collapsible "Salute Sistema" pill (disappears completely when all checks pass)
+                    val healthItems = remember(
+                        hasMissingEssentialPermissions,
+                        mediaBridgeActive,
+                        ignoringBatteryOptimizations,
+                        savedSettings.tomtomApiKey,
+                        savedSettings.jarvisWakeWordEnabled,
+                        savedSettings.picovoiceAccessKey,
+                    ) {
+                        buildList {
+                            if (hasMissingEssentialPermissions) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "perms",
+                                        title = "Permessi essenziali mancanti",
+                                        subtitle = "Posizione, Microfono, Bluetooth, Chiamate e Rubrica",
+                                        actionLabel = "Concedi",
+                                    ),
+                                )
+                            }
+                            if (!mediaBridgeActive) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "notif",
+                                        title = "Accesso notifiche disattivato",
+                                        subtitle = "Necessario per musica, WhatsApp/Telegram e auto-connect BT",
+                                        actionLabel = "Abilita",
+                                    ),
+                                )
+                            }
+                            if (!ignoringBatteryOptimizations) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "battery",
+                                        title = "Ottimizzazione batteria attiva",
+                                        subtitle = "Può bloccare la riconnessione automatica in background",
+                                        actionLabel = "Disattiva",
+                                    ),
+                                )
+                            }
+                            if (savedSettings.tomtomApiKey.isBlank() ||
+                                (savedSettings.jarvisWakeWordEnabled && savedSettings.picovoiceAccessKey.isBlank())
+                            ) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "apikeys",
+                                        title = "Chiavi API da configurare",
+                                        subtitle = "TomTom (traffico live) o Picovoice (Jarvis)",
+                                        actionLabel = "Configura",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+
+                    if (healthItems.isNotEmpty()) {
+                        Surface(
+                            onClick = { showSystemHealthSheet = true },
+                            shape = PhoneAutomotivePalette.PillShape,
+                            color = Color(0xFF231D10),
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (healthItems.size == 1) {
+                                        "⚠ 1 configurazione da completare"
+                                    } else {
+                                        "⚠ ${healthItems.size} configurazioni da completare"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFFBBF24),
+                                )
+                                Text(
+                                    text = "Risolvi ›",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+
+                    // Tab 1 — Home: Hero Connection Card + Parked Car + Send Destination
                     ConnectionHeroCard(
                         state = state,
                         proxyState = proxyState,
@@ -1310,6 +1402,106 @@ fun PhonePhase1Screen(
         }
     }
 
+    // Interactive System Health checklist ModalBottomSheet
+    if (showSystemHealthSheet) {
+        val healthSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetItems = buildList {
+            if (hasMissingEssentialPermissions) {
+                add(SystemHealthIssue("perms", "Permessi essenziali mancanti", "Posizione, Microfono, Bluetooth, Chiamate e Rubrica", "Concedi"))
+            }
+            if (!mediaBridgeActive) {
+                add(SystemHealthIssue("notif", "Accesso notifiche disattivato", "Necessario per musica, messaggi e auto-connect BT", "Abilita"))
+            }
+            if (!ignoringBatteryOptimizations) {
+                add(SystemHealthIssue("battery", "Ottimizzazione batteria attiva", "Può interrompere la connessione automatica in background", "Disattiva"))
+            }
+            if (savedSettings.tomtomApiKey.isBlank() ||
+                (savedSettings.jarvisWakeWordEnabled && savedSettings.picovoiceAccessKey.isBlank())
+            ) {
+                add(SystemHealthIssue("apikeys", "Chiavi API da configurare", "TomTom (traffico live) o Picovoice (Jarvis)", "Configura"))
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showSystemHealthSheet = false },
+            sheetState = healthSheetState,
+            containerColor = PhoneAutomotivePalette.CardSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Salute Sistema",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                HorizontalDivider(color = PhoneAutomotivePalette.GlassBorderColor)
+                if (sheetItems.isEmpty()) {
+                    Text(
+                        text = "Tutti i requisiti sono configurati correttamente!",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PhoneAutomotivePalette.StatusOnline,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                } else {
+                    for (issue in sheetItems) {
+                        Surface(
+                            shape = PhoneAutomotivePalette.ButtonShape,
+                            color = Color(0xFF0E131D),
+                            border = PhoneAutomotivePalette.GlassBorder,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp),
+                                ) {
+                                    Text(
+                                        text = issue.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                    )
+                                    Text(
+                                        text = issue.subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PhoneAutomotivePalette.TextSecondary,
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        showSystemHealthSheet = false
+                                        when (issue.id) {
+                                            "perms" -> onRequestPermissions()
+                                            "notif" -> onOpenNotificationAccess()
+                                            "battery" -> onRequestIgnoreBatteryOptimizations()
+                                            "apikeys" -> activeTab = PhoneTab.SETTINGS
+                                        }
+                                    },
+                                    shape = PhoneAutomotivePalette.PillShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(issue.actionLabel, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+        }
+    }
+
     // Scrollable ModalBottomSheet for Trip Computer history
     if (showTripHistorySheet) {
         val tripSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1617,7 +1809,7 @@ private fun ConnectionHeroCard(
                             } else {
                                 "Pronto al collegamento"
                             },
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             color = PhoneAutomotivePalette.TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1744,7 +1936,7 @@ private fun MetricBadge(
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
                 maxLines = 1,
@@ -2148,6 +2340,13 @@ private fun formatParkedTimestamp(timestampMs: Long): String {
         dateFmt.format(Date(timestampMs))
     }
 }
+
+private data class SystemHealthIssue(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val actionLabel: String,
+)
 
 private fun formatTripDate(timestampMs: Long): String {
     return SimpleDateFormat("dd/MM HH:mm", Locale.ITALIAN).format(Date(timestampMs))

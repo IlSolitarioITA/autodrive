@@ -53,6 +53,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var runtime: PhoneRuntime
     private var pendingAssociationMac: String? = null
     private var pendingBackupIncludeApiKeys: Boolean = false
+    private val permissionsMissingState = mutableStateOf(false)
+    private val ignoringBatteryState = mutableStateOf(true)
 
     private val exportBackupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -99,6 +101,7 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
+        permissionsMissingState.value = hasMissingEssentialPermissions()
         if (::runtime.isInitialized) {
             runtime.callManager.refreshListenerIfPermitted()
             runtime.wakeWordManager.refreshAfterPermissionGrant()
@@ -118,6 +121,12 @@ class MainActivity : ComponentActivity() {
                 Toast.LENGTH_SHORT,
             ).show()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permissionsMissingState.value = hasMissingEssentialPermissions()
+        ignoringBatteryState.value = isIgnoringBatteryOptimizations()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -149,17 +158,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             var bondedBtDevices by remember { mutableStateOf<List<BondedBtDevice>>(emptyList()) }
             var carBtConnected by remember { mutableStateOf(false) }
-            var ignoringBatteryOptimizations by remember {
-                mutableStateOf(isIgnoringBatteryOptimizations())
-            }
+            val ignoringBatteryOptimizations by remember { ignoringBatteryState }
             var hasLastCrash by remember {
                 mutableStateOf(!PhoneApplication.readLastCrash(this@MainActivity).isNullOrBlank())
             }
+            val hasMissingPerms by remember { permissionsMissingState }
 
             LaunchedEffect(Unit) {
                 bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
                 carBtConnected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
-                ignoringBatteryOptimizations = isIgnoringBatteryOptimizations()
+                ignoringBatteryState.value = isIgnoringBatteryOptimizations()
+                permissionsMissingState.value = hasMissingEssentialPermissions()
                 if (runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
                     carBtConnected &&
                     runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
@@ -175,6 +184,7 @@ class MainActivity : ComponentActivity() {
                     bondedBtDevices = bondedBtDevices,
                     carBtConnected = carBtConnected,
                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                    hasMissingEssentialPermissions = hasMissingPerms,
                     connectionStateFlow = runtime.connector.state,
                     proxyStateFlow = runtime.proxyServer.state,
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
@@ -211,7 +221,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRefreshBondedBtDevices = {
                         bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
-                        ignoringBatteryOptimizations = isIgnoringBatteryOptimizations()
+                        ignoringBatteryState.value = isIgnoringBatteryOptimizations()
                         lifecycleScope.launch {
                             val connected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
                             carBtConnected = connected
@@ -579,6 +589,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
             cdm.associate(request, callback, null)
+        }
+    }
+
+    private fun hasMissingEssentialPermissions(): Boolean {
+        val required = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.READ_PHONE_STATE)
+            add(Manifest.permission.ANSWER_PHONE_CALLS)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.READ_CONTACTS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
+        return required.any { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
         }
     }
 

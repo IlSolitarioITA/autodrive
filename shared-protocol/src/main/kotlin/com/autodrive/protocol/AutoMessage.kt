@@ -479,4 +479,13 @@ sealed interface AutoMessage {
         val avgSpeedKmh: Int,
         val maxSpeedKmh: Int,
     ) : AutoMessage
+
+    @Serializable
+    @SerialName("phone_device_status")
+    data class PhoneDeviceStatus(
+        val batteryPercent: Int,
+        val isCharging: Boolean,
+        val signalLevel: Int,
+        val networkType: String,
+    ) : AutoMessage
 }
