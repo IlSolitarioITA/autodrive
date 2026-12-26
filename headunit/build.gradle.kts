@@ -88,6 +88,7 @@ dependencies {
     implementation(project(":shared-protocol"))
 
     implementation(libs.androidx.core.ktx)
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.palette:palette-ktx:1.0.0")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
