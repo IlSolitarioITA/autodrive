@@ -22,11 +22,11 @@ data class AutoDriveConfigBackup(
     val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
+    val jarvisWakeWordThreshold: Float = 0.55f,
     val autoCarBtEnabled: Boolean = true,
     val selectedBtDevices: List<BackupBtDevice> = emptyList(),
     val places: List<SavedPlace> = emptyList(),
     val tomtomApiKey: String? = null,
-    val picovoiceAccessKey: String? = null,
 )
 
 /**
@@ -58,11 +58,11 @@ class ConfigBackupManager(
             useExistingWifi = settings.useExistingWifi,
             otaRepoUrl = settings.otaRepoUrl,
             jarvisWakeWordEnabled = settings.jarvisWakeWordEnabled,
+            jarvisWakeWordThreshold = settings.jarvisWakeWordThreshold,
             autoCarBtEnabled = bt.autoTriggerEnabled,
             selectedBtDevices = bt.selectedDevices.map { BackupBtDevice(it.address, it.name) },
             places = places,
             tomtomApiKey = if (includeApiKeys) settings.tomtomApiKey else null,
-            picovoiceAccessKey = if (includeApiKeys) settings.picovoiceAccessKey else null,
         )
         return prettyJson.encodeToString(AutoDriveConfigBackup.serializer(), backup)
     }
@@ -84,11 +84,9 @@ class ConfigBackupManager(
                 preferences.saveOtaRepoUrl(parsed.otaRepoUrl)
             }
             preferences.saveJarvisWakeWordEnabled(parsed.jarvisWakeWordEnabled)
+            preferences.saveJarvisWakeWordThreshold(parsed.jarvisWakeWordThreshold)
             if (parsed.tomtomApiKey != null) {
                 preferences.saveTomTomApiKey(parsed.tomtomApiKey)
-            }
-            if (parsed.picovoiceAccessKey != null) {
-                preferences.savePicovoiceAccessKey(parsed.picovoiceAccessKey)
             }
 
             carBluetoothPrefs.restoreSettings(

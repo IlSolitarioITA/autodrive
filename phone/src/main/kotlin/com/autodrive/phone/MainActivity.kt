@@ -376,14 +376,9 @@ class MainActivity : ComponentActivity() {
                             runtime.preferences.saveJarvisWakeWordEnabled(enabled)
                         }
                     },
-                    onSavePicovoiceAccessKey = { key ->
+                    onSelectJarvisSensitivity = { threshold ->
                         lifecycleScope.launch {
-                            runtime.preferences.savePicovoiceAccessKey(key)
-                            Toast.makeText(
-                                this@MainActivity,
-                                if (key.isBlank()) "Picovoice AccessKey rimossa" else "Picovoice AccessKey salvata",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            runtime.preferences.saveJarvisWakeWordThreshold(threshold)
                         }
                     },
                     tripHistoryFlow = runtime.tripRecorder.history,

@@ -89,7 +89,7 @@ class PhoneRemoteMicStreamer(
 
                     is AutoMessage.VoiceMicControl -> {
                         // Continuous background PCM streaming disabled;
-                        // voice assistant uses Porcupine wake-word + on-demand Google SpeechRecognizer.
+                        // voice assistant uses openWakeWord (ONNX) wake-word + on-demand Google SpeechRecognizer.
                         wakeStreamRequested = false
                         stopStreaming()
                     }

@@ -18,8 +18,8 @@ import com.autodrive.phone.network.LocalInternetProxyServer
 import com.autodrive.phone.ota.OtaManagerPhone
 import com.autodrive.phone.system.PhoneDeviceStatusMonitor
 import com.autodrive.phone.trip.TripRecorder
+import com.autodrive.phone.voice.OpenWakeWordManager
 import com.autodrive.phone.voice.PhoneRemoteMicStreamer
-import com.autodrive.phone.voice.PorcupineWakeWordManager
 import com.autodrive.phone.weather.PhoneWeatherManager
 
 class PhoneRuntime private constructor(context: Context) {
@@ -68,7 +68,7 @@ class PhoneRuntime private constructor(context: Context) {
     val volumeController = PhoneVolumeController(appContext, connector)
     val otaManager = OtaManagerPhone(appContext, preferences, connector)
     val remoteMicStreamer = PhoneRemoteMicStreamer(appContext, connector)
-    val wakeWordManager = PorcupineWakeWordManager(appContext, preferences, connector, remoteMicStreamer)
+    val wakeWordManager = OpenWakeWordManager(appContext, preferences, connector, remoteMicStreamer)
 
     init {
         DiagnosticLogger.init(appContext)

@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -23,7 +24,7 @@ data class PhoneSettings(
     val otaRepoUrl: String = "",
     val tomtomApiKey: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
-    val picovoiceAccessKey: String = "",
+    val jarvisWakeWordThreshold: Float = 0.55f,
     val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
 ) {
     companion object {
@@ -52,7 +53,7 @@ class PhonePreferences(private val context: Context) {
         val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
         val TOMTOM_API_KEY = stringPreferencesKey("tomtom_api_key")
         val JARVIS_WAKE_WORD_ENABLED = booleanPreferencesKey("jarvis_wake_word_enabled")
-        val PICOVOICE_ACCESS_KEY = stringPreferencesKey("picovoice_access_key")
+        val JARVIS_WAKE_WORD_THRESHOLD = floatPreferencesKey("jarvis_wake_word_threshold")
         val ALLOWED_NOTIFICATION_PACKAGES = stringSetPreferencesKey("allowed_notification_packages")
     }
 
@@ -65,7 +66,7 @@ class PhonePreferences(private val context: Context) {
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
             tomtomApiKey = prefs[Keys.TOMTOM_API_KEY].orEmpty(),
             jarvisWakeWordEnabled = prefs[Keys.JARVIS_WAKE_WORD_ENABLED] ?: false,
-            picovoiceAccessKey = prefs[Keys.PICOVOICE_ACCESS_KEY].orEmpty(),
+            jarvisWakeWordThreshold = prefs[Keys.JARVIS_WAKE_WORD_THRESHOLD] ?: 0.55f,
             allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
                 ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,
         )
@@ -103,9 +104,9 @@ class PhonePreferences(private val context: Context) {
         }
     }
 
-    suspend fun savePicovoiceAccessKey(accessKey: String) {
+    suspend fun saveJarvisWakeWordThreshold(threshold: Float) {
         context.phoneDataStore.edit { prefs ->
-            prefs[Keys.PICOVOICE_ACCESS_KEY] = accessKey.trim()
+            prefs[Keys.JARVIS_WAKE_WORD_THRESHOLD] = threshold.coerceIn(0.20f, 0.95f)
         }
     }
 

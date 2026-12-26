@@ -52,6 +52,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             val releaseConfig = signingConfigs.getByName("release")
             signingConfig = if (releaseConfig.storeFile != null) {
                 releaseConfig
@@ -91,7 +95,7 @@ dependencies {
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.media:media:1.7.0")
     implementation("com.google.android.gms:play-services-location:21.3.0")
-    implementation("ai.picovoice:porcupine-android:3.0.3")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.datastore.preferences)

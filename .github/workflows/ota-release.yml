@@ -50,6 +50,19 @@ jobs:
             echo "keystore_path=" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Ensure openWakeWord ONNX models exist
+        shell: bash
+        run: |
+          mkdir -p phone/src/main/assets/wakeword
+          BASE_URL="https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
+          for MODEL in melspectrogram.onnx embedding_model.onnx hey_jarvis_v0.1.onnx; do
+            TARGET="phone/src/main/assets/wakeword/${MODEL}"
+            if [ ! -f "${TARGET}" ]; then
+              echo "Downloading ${MODEL}..."
+              curl -fsSL "${BASE_URL}/${MODEL}" -o "${TARGET}"
+            fi
+          done
+
       - name: Build :headunit and :phone release APKs
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}

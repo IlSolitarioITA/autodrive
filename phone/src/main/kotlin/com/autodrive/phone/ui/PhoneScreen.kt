@@ -154,7 +154,7 @@ fun PhonePhase1Screen(
     onClearParkedCar: () -> Unit = {},
     jarvisWakeWordStatusFlow: StateFlow<String>? = null,
     onToggleJarvisWakeWord: (Boolean) -> Unit = {},
-    onSavePicovoiceAccessKey: (String) -> Unit = {},
+    onSelectJarvisSensitivity: (Float) -> Unit = {},
     tripHistoryFlow: StateFlow<List<TripRecord>>? = null,
     activeTripFlow: StateFlow<TripRecord?>? = null,
     onDeleteTrip: (String) -> Unit = {},
@@ -188,9 +188,6 @@ fun PhonePhase1Screen(
     var tomtomKeyInput by remember { mutableStateOf("") }
     var tomtomKeyInitialized by remember { mutableStateOf(false) }
     var tomtomKeyVisible by remember { mutableStateOf(false) }
-    var picovoiceKeyInput by remember { mutableStateOf("") }
-    var picovoiceKeyInitialized by remember { mutableStateOf(false) }
-    var picovoiceKeyVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings.otaRepoUrl) {
         if (!otaRepoInitialized && savedSettings.otaRepoUrl.isNotBlank()) {
@@ -203,13 +200,6 @@ fun PhonePhase1Screen(
         if (!tomtomKeyInitialized && savedSettings.tomtomApiKey.isNotBlank()) {
             tomtomKeyInput = savedSettings.tomtomApiKey
             tomtomKeyInitialized = true
-        }
-    }
-
-    LaunchedEffect(savedSettings.picovoiceAccessKey) {
-        if (!picovoiceKeyInitialized && savedSettings.picovoiceAccessKey.isNotBlank()) {
-            picovoiceKeyInput = savedSettings.picovoiceAccessKey
-            picovoiceKeyInitialized = true
         }
     }
 
@@ -404,8 +394,6 @@ fun PhonePhase1Screen(
                         mediaBridgeActive,
                         ignoringBatteryOptimizations,
                         savedSettings.tomtomApiKey,
-                        savedSettings.jarvisWakeWordEnabled,
-                        savedSettings.picovoiceAccessKey,
                     ) {
                         buildList {
                             if (hasMissingEssentialPermissions) {
@@ -438,14 +426,12 @@ fun PhonePhase1Screen(
                                     ),
                                 )
                             }
-                            if (savedSettings.tomtomApiKey.isBlank() ||
-                                (savedSettings.jarvisWakeWordEnabled && savedSettings.picovoiceAccessKey.isBlank())
-                            ) {
+                            if (savedSettings.tomtomApiKey.isBlank()) {
                                 add(
                                     SystemHealthIssue(
                                         id = "apikeys",
-                                        title = "Chiavi API da configurare",
-                                        subtitle = "TomTom (traffico live) o Picovoice (Jarvis)",
+                                        title = "Chiave API TomTom da configurare",
+                                        subtitle = "Opzionale per traffico live, lavori stradali e chiusure",
                                         actionLabel = "Configura",
                                     ),
                                 )
@@ -1000,26 +986,46 @@ fun PhonePhase1Screen(
                         }
                     }
 
-                    // Voice Assistant — Jarvis (Picovoice Porcupine) Card
+                    // Voice Assistant — Jarvis (openWakeWord ONNX, 100% offline & keyless) Card
                     DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                text = "Assistente Vocale — Jarvis",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = PhoneAutomotivePalette.TextPrimary,
-                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "Attiva parola chiave \"Jarvis\" in auto",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "Assistente Vocale — Jarvis",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = PhoneAutomotivePalette.TextPrimary,
-                                    modifier = Modifier.weight(1f),
                                 )
+                                StatusPill(
+                                    label = "Offline",
+                                    color = PhoneAutomotivePalette.AccentCyan,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                ) {
+                                    Text(
+                                        text = "Attiva parola chiave \"Hey Jarvis\" in auto",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = PhoneAutomotivePalette.TextPrimary,
+                                    )
+                                    Text(
+                                        text = "Riconoscimento locale openWakeWord (nessuna chiave API)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PhoneAutomotivePalette.TextMuted,
+                                    )
+                                }
                                 Switch(
                                     checked = savedSettings.jarvisWakeWordEnabled,
                                     onCheckedChange = onToggleJarvisWakeWord,
@@ -1029,42 +1035,65 @@ fun PhonePhase1Screen(
                                     ),
                                 )
                             }
-                            OutlinedTextField(
-                                value = picovoiceKeyInput,
-                                onValueChange = { picovoiceKeyInput = it },
-                                label = { Text("Picovoice AccessKey (gratuita)") },
-                                singleLine = true,
-                                visualTransformation = if (picovoiceKeyVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                trailingIcon = {
-                                    IconButton(onClick = { picovoiceKeyVisible = !picovoiceKeyVisible }) {
-                                        Icon(
-                                            imageVector = if (picovoiceKeyVisible) PhoneIcons.EyeOff else PhoneIcons.Eye,
-                                            contentDescription = if (picovoiceKeyVisible) "Nascondi chiave" else "Mostra chiave",
-                                            tint = PhoneAutomotivePalette.TextSecondary,
-                                            modifier = Modifier.size(20.dp),
-                                        )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Sensibilità",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = PhoneAutomotivePalette.TextSecondary,
+                                )
+                                val sensitivityOptions = listOf(
+                                    "Bassa" to 0.70f,
+                                    "Media" to 0.55f,
+                                    "Alta" to 0.40f,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    sensitivityOptions.forEach { (label, threshold) ->
+                                        val isSelected = kotlin.math.abs(savedSettings.jarvisWakeWordThreshold - threshold) < 0.05f
+                                        Surface(
+                                            onClick = { onSelectJarvisSensitivity(threshold) },
+                                            shape = PhoneAutomotivePalette.ButtonShape,
+                                            color = if (isSelected) {
+                                                PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.20f)
+                                            } else {
+                                                Color(0xFF0E131D)
+                                            },
+                                            border = BorderStroke(
+                                                width = 1.dp,
+                                                color = if (isSelected) {
+                                                    PhoneAutomotivePalette.AccentCyan
+                                                } else {
+                                                    PhoneAutomotivePalette.GlassBorderColor
+                                                },
+                                            ),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 10.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isSelected) {
+                                                        PhoneAutomotivePalette.AccentCyan
+                                                    } else {
+                                                        PhoneAutomotivePalette.TextSecondary
+                                                    },
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
                                     }
-                                },
-                                colors = textFieldColors,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Button(
-                                onClick = { onSavePicovoiceAccessKey(picovoiceKeyInput) },
-                                shape = PhoneAutomotivePalette.ButtonShape,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = PhoneAutomotivePalette.AccentBlue,
-                                    contentColor = Color.White,
-                                ),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("Salva", fontWeight = FontWeight.SemiBold)
+                                }
                             }
                             Text(
-                                text = jarvisWakeWordStatus,
+                                text = "Stato: $jarvisWakeWordStatus",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (jarvisWakeWordStatus.contains("Attiva", ignoreCase = true)) {
                                     PhoneAutomotivePalette.StatusOnline
@@ -1213,7 +1242,7 @@ fun PhonePhase1Screen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "Includi chiavi API (TomTom / Picovoice)",
+                                    text = "Includi chiave API (TomTom)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = PhoneAutomotivePalette.TextPrimary,
                                     modifier = Modifier
@@ -1415,10 +1444,8 @@ fun PhonePhase1Screen(
             if (!ignoringBatteryOptimizations) {
                 add(SystemHealthIssue("battery", "Ottimizzazione batteria attiva", "Può interrompere la connessione automatica in background", "Disattiva"))
             }
-            if (savedSettings.tomtomApiKey.isBlank() ||
-                (savedSettings.jarvisWakeWordEnabled && savedSettings.picovoiceAccessKey.isBlank())
-            ) {
-                add(SystemHealthIssue("apikeys", "Chiavi API da configurare", "TomTom (traffico live) o Picovoice (Jarvis)", "Configura"))
+            if (savedSettings.tomtomApiKey.isBlank()) {
+                add(SystemHealthIssue("apikeys", "Chiave API TomTom da configurare", "Opzionale per traffico live, lavori stradali e chiusure", "Configura"))
             }
         }
         ModalBottomSheet(
