@@ -1160,17 +1160,29 @@ private fun ProgressSection(
     onScrubChange: (Float) -> Unit,
     onScrubFinished: () -> Unit,
 ) {
+    val canSeek = durationMs > 0L
     Column(modifier = Modifier.fillMaxWidth()) {
-        WaveformSeekBar(
-            progress = sliderValue,
-            isPlaying = isPlaying,
-            enabled = durationMs > 0L,
-            accentColor = accent,
-            onScrubChange = onScrubChange,
-            onScrubFinished = onScrubFinished,
+        Slider(
+            value = sliderValue.coerceIn(0f, 1f),
+            onValueChange = { fraction ->
+                if (canSeek) onScrubChange(fraction.coerceIn(0f, 1f))
+            },
+            onValueChangeFinished = {
+                if (canSeek) onScrubFinished()
+            },
+            enabled = canSeek,
+            valueRange = 0f..1f,
+            colors = SliderDefaults.colors(
+                thumbColor = if (canSeek) accent else Color.White.copy(alpha = 0.25f),
+                activeTrackColor = if (canSeek) accent else Color.White.copy(alpha = 0.25f),
+                inactiveTrackColor = Color.White.copy(alpha = 0.18f),
+                disabledThumbColor = Color.White.copy(alpha = 0.22f),
+                disabledActiveTrackColor = Color.White.copy(alpha = 0.22f),
+                disabledInactiveTrackColor = Color.White.copy(alpha = 0.12f),
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp),
+                .height(36.dp),
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1178,12 +1190,12 @@ private fun ProgressSection(
         ) {
             Text(
                 text = formatDuration(displayedPositionMs),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 color = Color.White.copy(alpha = 0.72f),
             )
             Text(
                 text = formatDuration(durationMs),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 color = Color.White.copy(alpha = 0.72f),
             )
         }

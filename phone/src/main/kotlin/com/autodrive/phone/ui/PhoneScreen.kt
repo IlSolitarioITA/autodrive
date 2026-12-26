@@ -155,6 +155,7 @@ fun PhonePhase1Screen(
     jarvisWakeWordStatusFlow: StateFlow<String>? = null,
     onToggleJarvisWakeWord: (Boolean) -> Unit = {},
     onSelectJarvisSensitivity: (Float) -> Unit = {},
+    onToggleAutoPlayMusic: (Boolean) -> Unit = {},
     tripHistoryFlow: StateFlow<List<TripRecord>>? = null,
     activeTripFlow: StateFlow<TripRecord?>? = null,
     onDeleteTrip: (String) -> Unit = {},
@@ -755,6 +756,37 @@ fun PhonePhase1Screen(
                             StatusPill(
                                 label = if (mediaBridgeActive) "Attivo" else "Disattivo",
                                 color = if (mediaBridgeActive) PhoneAutomotivePalette.StatusOnline else PhoneAutomotivePalette.StatusOffline,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp),
+                            ) {
+                                Text(
+                                    text = "Avvia musica automaticamente in auto",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = PhoneAutomotivePalette.TextPrimary,
+                                )
+                                Text(
+                                    text = "Avvia la riproduzione dopo la connessione a Bluetooth e tablet",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhoneAutomotivePalette.TextMuted,
+                                )
+                            }
+                            Switch(
+                                checked = savedSettings.autoPlayMusicInCar,
+                                onCheckedChange = onToggleAutoPlayMusic,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = PhoneAutomotivePalette.CarbonBackground,
+                                    checkedTrackColor = PhoneAutomotivePalette.AccentCyan,
+                                ),
                             )
                         }
                         Spacer(modifier = Modifier.height(12.dp))

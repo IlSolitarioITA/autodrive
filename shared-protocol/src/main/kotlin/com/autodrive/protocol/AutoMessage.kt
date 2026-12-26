@@ -88,6 +88,24 @@ data class AlongRoutePoi(
 )
 
 @Serializable
+data class LaneInfo(
+    val directions: List<String>,
+    val isRecommended: Boolean,
+)
+
+@Serializable
+data class LaneGuidanceState(
+    val lanes: List<LaneInfo> = emptyList(),
+)
+
+@Serializable
+data class TrafficSegment(
+    val startFraction: Float,
+    val endFraction: Float,
+    val severity: Int, // 0=green, 1=yellow, 2=orange, 3=red
+)
+
+@Serializable
 sealed interface AutoMessage {
 
     @Serializable
@@ -127,6 +145,12 @@ sealed interface AutoMessage {
     data class MediaCommand(
         val action: MediaAction,
         val seekPositionMs: Long? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("media_seek_to")
+    data class MediaSeekTo(
+        val positionMs: Long,
     ) : AutoMessage
 
     @Serializable
@@ -274,6 +298,7 @@ sealed interface AutoMessage {
         val requestId: String,
         val rawJson: String,
         val error: String? = null,
+        val trafficSegments: List<TrafficSegment> = emptyList(),
     ) : AutoMessage
 
     @Serializable
@@ -444,6 +469,7 @@ sealed interface AutoMessage {
         val destLat: Double,
         val destLon: Double,
         val rawRouteJson: String,
+        val trafficSegments: List<TrafficSegment> = emptyList(),
     ) : AutoMessage
 
     @Serializable

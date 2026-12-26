@@ -381,6 +381,11 @@ class MainActivity : ComponentActivity() {
                             runtime.preferences.saveJarvisWakeWordThreshold(threshold)
                         }
                     },
+                    onToggleAutoPlayMusic = { enabled ->
+                        lifecycleScope.launch {
+                            runtime.preferences.saveAutoPlayMusicInCar(enabled)
+                        }
+                    },
                     tripHistoryFlow = runtime.tripRecorder.history,
                     activeTripFlow = runtime.tripRecorder.activeTrip,
                     onDeleteTrip = { id -> runtime.tripRecorder.deleteTrip(id) },

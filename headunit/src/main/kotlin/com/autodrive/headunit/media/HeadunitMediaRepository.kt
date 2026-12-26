@@ -445,12 +445,7 @@ class HeadunitMediaRepository(
             )
         }
         scope.launch {
-            server.send(
-                AutoMessage.MediaCommand(
-                    action = MediaAction.SEEK,
-                    seekPositionMs = clamped,
-                ),
-            )
+            server.send(AutoMessage.MediaSeekTo(positionMs = clamped))
         }
     }
 

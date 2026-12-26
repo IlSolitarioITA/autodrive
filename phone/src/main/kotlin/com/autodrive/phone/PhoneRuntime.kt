@@ -58,11 +58,11 @@ class PhoneRuntime private constructor(context: Context) {
         context = appContext,
         connector = connector,
         preferences = preferences,
-        onValidLocationFix = { lat, lon, speedMps, bearing ->
+        onValidLocationFix = { lat, lon, speedMps, bearing, speedLimitKmh ->
             parkingLocationStore.updateLastKnownFix(lat, lon)
             tripRecorder.onLocationFix(lat, lon, speedMps)
             weatherManager.onLocationFix(lat, lon)
-            speedCameraDetector.onLocationFix(lat, lon, speedMps, bearing)
+            speedCameraDetector.onLocationFix(lat, lon, speedMps, bearing, speedLimitKmh)
         },
     )
     val volumeController = PhoneVolumeController(appContext, connector)

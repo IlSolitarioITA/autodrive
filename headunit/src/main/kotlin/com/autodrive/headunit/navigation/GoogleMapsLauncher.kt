@@ -9,9 +9,12 @@ import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.LaneGuidanceState
+import com.autodrive.protocol.LaneInfo
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.NetworkConfig
 import com.autodrive.protocol.SavedPlace
+import com.autodrive.protocol.TrafficSegment as ProtocolTrafficSegment
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +58,7 @@ data class RouteStep(
     val durationSeconds: Double,
     val maneuverLat: Double,
     val maneuverLon: Double,
+    val lanes: List<LaneInfo> = emptyList(),
 )
 
 enum class TrafficSeverity {
@@ -104,6 +108,9 @@ data class ActiveRoute(
     val incidents: List<TrafficIncident> = emptyList(),
     val speedLimitSegments: List<SpeedLimitSegment> = emptyList(),
     val nearbyIncident: Pair<TrafficIncident, Double>? = null,
+    val laneGuidance: LaneGuidanceState = LaneGuidanceState(),
+    val trafficBarSegments: List<ProtocolTrafficSegment> = listOf(ProtocolTrafficSegment(0f, 1f, 0)),
+    val routeProgressFraction: Float = 0f,
 ) {
     val currentStep: RouteStep?
         get() = steps.getOrNull(currentStepIndex) ?: steps.lastOrNull()
@@ -212,12 +219,17 @@ class GoogleMapsLauncher(
                     }
 
                     is AutoMessage.DirectRoutePush -> {
-                        val route = parseRouteJson(
+                        val parsed = parseRouteJson(
                             body = message.rawRouteJson,
                             destLat = message.destLat,
                             destLon = message.destLon,
                             destLabel = message.destinationLabel,
                         )
+                        val route = if (parsed != null && message.trafficSegments.isNotEmpty()) {
+                            parsed.copy(trafficBarSegments = message.trafficSegments)
+                        } else {
+                            parsed
+                        }
                         if (route != null) {
                             consecutiveOffRouteFixes = 0
                             spokenStepThresholds.clear()
@@ -713,6 +725,23 @@ class GoogleMapsLauncher(
             .filter { (_, d) -> d <= INCIDENT_ALERT_DISTANCE_METERS }
             .minByOrNull { (_, d) -> d }
 
+        val progressFraction = if (route.totalDistanceMeters > 1.0) {
+            ((route.totalDistanceMeters - remainingDist) / route.totalDistanceMeters)
+                .toFloat()
+                .coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val activeLanes = if (
+            distToNext <= LANE_GUIDANCE_MAX_DISTANCE_METERS &&
+            nextStep != null &&
+            nextStep.lanes.isNotEmpty()
+        ) {
+            LaneGuidanceState(lanes = nextStep.lanes)
+        } else {
+            LaneGuidanceState()
+        }
+
         _state.update { current ->
             val currentRoute = current.activeRoute ?: return@update current
             current.copy(
@@ -722,6 +751,8 @@ class GoogleMapsLauncher(
                     remainingDistanceMeters = remainingDist,
                     remainingDurationSeconds = remainingDur,
                     nearbyIncident = closestIncident,
+                    laneGuidance = activeLanes,
+                    routeProgressFraction = progressFraction,
                 ),
             )
         }
@@ -881,7 +912,15 @@ class GoogleMapsLauncher(
                 if (sent) {
                     val response = withTimeoutOrNull(15_000L) { deferred.await() }
                     if (response != null && response.rawJson.isNotBlank()) {
-                        return@withContext parseRouteAlternatives(response.rawJson, destLat, destLon, destLabel)
+                        val parsed = parseRouteAlternatives(response.rawJson, destLat, destLon, destLabel)
+                        val withTraffic = if (response.trafficSegments.isNotEmpty() && parsed.isNotEmpty()) {
+                            parsed.mapIndexed { idx, r ->
+                                if (idx == 0) r.copy(trafficBarSegments = response.trafficSegments) else r
+                            }
+                        } else {
+                            parsed
+                        }
+                        return@withContext withTraffic
                     }
                 }
             } finally {
@@ -981,17 +1020,28 @@ class GoogleMapsLauncher(
                 }
             }
 
-            // Parse traffic, roadworks, and speedLimit sections.
+            // Parse traffic, roadworks, speedLimit, and lanes sections.
             val trafficSegments = mutableListOf<TrafficSegment>()
+            val rawTrafficBarDelays = mutableListOf<ProtocolTrafficSegment>()
             val speedLimitSegments = mutableListOf<SpeedLimitSegment>()
+            val laneSections = mutableListOf<Pair<Pair<Double, Double>, List<LaneInfo>>>()
             val sections = routeObj.optJSONArray("sections")
             if (sections != null && geometry.isNotEmpty()) {
+                val maxIdx = (geometry.size - 1).coerceAtLeast(1).toFloat()
                 for (i in 0 until sections.length()) {
                     val sec = sections.optJSONObject(i) ?: continue
                     val secType = sec.optString("sectionType", "").uppercase()
                     val startIdx = sec.optInt("startPointIndex", -1).coerceIn(0, geometry.size - 1)
                     val endIdx = sec.optInt("endPointIndex", -1).coerceIn(startIdx, geometry.size - 1)
                     if (endIdx <= startIdx) continue
+
+                    if (secType == "LANES") {
+                        val parsedLanes = parseTomTomLanesArray(sec.optJSONArray("lanes"))
+                        if (parsedLanes.isNotEmpty()) {
+                            laneSections.add(geometry[endIdx] to parsedLanes)
+                        }
+                        continue
+                    }
 
                     if (secType == "SPEED_LIMIT" || secType == "SPEEDLIMIT") {
                         val maxSpeed = sec.optInt("maxSpeedLimitInKmh", 0)
@@ -1024,8 +1074,24 @@ class GoogleMapsLauncher(
                             severity = severity,
                         ),
                     )
+                    val barSeverity = when {
+                        magnitude >= 3 || simpleCat == "ROAD_CLOSED" || simpleCat == "ACCIDENT" -> 3
+                        magnitude == 2 || secType == "ROADWORKS" -> 2
+                        magnitude == 1 -> 1
+                        else -> 0
+                    }
+                    if (barSeverity > 0) {
+                        rawTrafficBarDelays.add(
+                            ProtocolTrafficSegment(
+                                startFraction = (startIdx / maxIdx).coerceIn(0f, 1f),
+                                endFraction = (endIdx / maxIdx).coerceIn(0f, 1f),
+                                severity = barSeverity,
+                            ),
+                        )
+                    }
                 }
             }
+            val trafficBarSegments = normalizeTrafficBarSegments(rawTrafficBarDelays)
 
             // Parse guidance instructions into RouteStep list.
             val steps = mutableListOf<RouteStep>()
@@ -1049,6 +1115,14 @@ class GoogleMapsLauncher(
                     }
                     val stepDist = (nextOffset - distOffset).coerceAtLeast(0.0)
                     val (mType, mMod) = mapTomTomManeuver(maneuver)
+                    val instructionLanes = parseTomTomLanesArray(inst.optJSONArray("lanes"))
+                    val matchedLanes = if (instructionLanes.isNotEmpty()) {
+                        instructionLanes
+                    } else {
+                        laneSections.firstOrNull { (endPt, _) ->
+                            haversineMeters(mLat, mLon, endPt.first, endPt.second) <= 120.0
+                        }?.second ?: emptyList()
+                    }
 
                     steps.add(
                         RouteStep(
@@ -1060,6 +1134,7 @@ class GoogleMapsLauncher(
                             durationSeconds = if (totalDistance > 0.0) totalDuration * (stepDist / totalDistance) else 0.0,
                             maneuverLat = mLat,
                             maneuverLon = mLon,
+                            lanes = matchedLanes,
                         ),
                     )
                 }
@@ -1070,6 +1145,9 @@ class GoogleMapsLauncher(
 
             val initialIndex = if (steps.size > 1 && steps[0].maneuverType == "depart") 1 else 0
             val initialDist = steps.getOrNull(0)?.distanceMeters ?: totalDistance
+            val initialLanes = steps.getOrNull(initialIndex)?.lanes
+                ?.takeIf { initialDist <= LANE_GUIDANCE_MAX_DISTANCE_METERS }
+                ?: emptyList()
 
             ActiveRoute(
                 destinationLabel = destLabel,
@@ -1086,8 +1164,58 @@ class GoogleMapsLauncher(
                 trafficSegments = trafficSegments,
                 incidents = incidents,
                 speedLimitSegments = speedLimitSegments,
+                laneGuidance = LaneGuidanceState(initialLanes),
+                trafficBarSegments = trafficBarSegments,
+                routeProgressFraction = 0f,
             )
         }.getOrNull()
+    }
+
+    private fun parseTomTomLanesArray(lanesArr: org.json.JSONArray?): List<LaneInfo> {
+        if (lanesArr == null || lanesArr.length() == 0) return emptyList()
+        val out = mutableListOf<LaneInfo>()
+        for (i in 0 until lanesArr.length()) {
+            val laneObj = lanesArr.optJSONObject(i) ?: continue
+            val dirsArr = laneObj.optJSONArray("directions")
+            val dirs = mutableListOf<String>()
+            if (dirsArr != null) {
+                for (d in 0 until dirsArr.length()) {
+                    val dirStr = dirsArr.optString(d, "").trim().uppercase()
+                    if (dirStr.isNotEmpty()) dirs.add(dirStr)
+                }
+            }
+            if (dirs.isEmpty()) dirs.add("STRAIGHT")
+            val follow = laneObj.optString("follow", "").trim()
+            val recommended = laneObj.optBoolean("recommended", false) ||
+                follow.isNotBlank() && !follow.equals("NONE", ignoreCase = true)
+            out.add(LaneInfo(directions = dirs, isRecommended = recommended))
+        }
+        return out
+    }
+
+    private fun normalizeTrafficBarSegments(
+        rawDelays: List<ProtocolTrafficSegment>,
+    ): List<ProtocolTrafficSegment> {
+        val defaultGreen = listOf(ProtocolTrafficSegment(0f, 1f, 0))
+        if (rawDelays.isEmpty()) return defaultGreen
+        val sorted = rawDelays.sortedBy { it.startFraction }
+        val result = mutableListOf<ProtocolTrafficSegment>()
+        var cursor = 0f
+        for (seg in sorted) {
+            val s = seg.startFraction.coerceAtLeast(cursor)
+            val e = seg.endFraction.coerceAtLeast(s)
+            if (s - cursor > 0.002f) {
+                result.add(ProtocolTrafficSegment(cursor, s, 0))
+            }
+            if (e - s > 0.002f) {
+                result.add(ProtocolTrafficSegment(s, e, seg.severity))
+                cursor = e
+            }
+        }
+        if (1f - cursor > 0.002f) {
+            result.add(ProtocolTrafficSegment(cursor, 1f, 0))
+        }
+        return result.ifEmpty { defaultGreen }
     }
 
     private fun parseTomTomIncidents(incidentsRoot: JSONObject?): List<TrafficIncident> {
@@ -1508,6 +1636,7 @@ class GoogleMapsLauncher(
         private const val STEP_ADVANCE_THRESHOLD_METERS: Double = 30.0
         private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
         private const val INCIDENT_ALERT_DISTANCE_METERS: Double = 500.0
+        private const val LANE_GUIDANCE_MAX_DISTANCE_METERS: Double = 600.0
         private const val REROUTE_COOLDOWN_MS: Long = 8_000L
         private const val SPEED_CAMERA_TTS_COOLDOWN_MS: Long = 60_000L
         private const val SPEED_CAMERA_BANNER_TIMEOUT_MS: Long = 5_000L

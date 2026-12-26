@@ -95,8 +95,10 @@ import com.autodrive.headunit.navigation.TrafficIncident
 import com.autodrive.headunit.navigation.TrafficSeverity
 import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.LaneInfo
 import com.autodrive.protocol.PlaceCategory
 import com.autodrive.protocol.SavedPlace
+import com.autodrive.protocol.TrafficSegment as ProtocolTrafficSegment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -2155,123 +2157,277 @@ private fun TurnByTurnBanner(
     val distanceText = formatDistanceMeters(route.distanceToNextManeuverMeters)
     val etaText = "${formatDurationMinutes(route.remainingDurationSeconds)} • ${formatDistanceMeters(route.remainingDistanceMeters)}"
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.Top,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Surface(
-            modifier = Modifier.weight(1f),
-            shape = RoundedCornerShape(22.dp),
-            color = Color(0xF010253A),
-            border = BorderStroke(1.dp, Color(0xFF29B6F6).copy(alpha = 0.65f)),
-            shadowElevation = 10.dp,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xF010253A),
+                border = BorderStroke(1.dp, Color(0xFF29B6F6).copy(alpha = 0.65f)),
+                shadowElevation = 10.dp,
             ) {
-                // Next turn glyph badge (48dp icon presence)
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        // Next turn glyph badge (48dp icon presence)
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFF29B6F6).copy(alpha = 0.24f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = maneuverArrow,
+                                fontSize = 36.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF29B6F6),
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = if (isRerouting) "Ricalcolo..." else distanceText,
+                                    style = MaterialTheme.typography.headlineMedium.copy(
+                                        fontSize = 28.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = etaText,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = Color(0xFF81D4FA),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = step?.roadName?.ifBlank { step.instruction } ?: route.destinationLabel,
+                                fontSize = 20.sp,
+                                lineHeight = 24.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (step != null && step.instruction.isNotBlank() && step.roadName.isNotBlank()) {
+                                Text(
+                                    text = step.instruction,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onStopNavigation,
+                            shape = CoolwalkPalette.PillShape,
+                            color = Color(0xFFDC2626),
+                        ) {
+                            Text(
+                                text = "Termina",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+
+                    // Integrated Traffic Progress Bar along the route
+                    RouteTrafficProgressBar(
+                        segments = route.trafficBarSegments,
+                        progressFraction = route.routeProgressFraction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onExpandToggle,
+                shape = CircleShape,
+                color = CoolwalkPalette.ElevatedSurfaceTranslucent,
+                border = CoolwalkPalette.GlassBorder,
+                modifier = Modifier.size(46.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (expanded) CoolwalkIcons.SplitScreen else CoolwalkIcons.Fullscreen,
+                        contentDescription = if (expanded) "Modalità Split" else "Espandi Mappa",
+                        tint = CoolwalkPalette.TextPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        // Compact Lane Guidance strip right below the turn banner (within 600m of maneuver)
+        if (route.laneGuidance.lanes.isNotEmpty()) {
+            LaneGuidanceStrip(lanes = route.laneGuidance.lanes)
+        }
+    }
+}
+
+@Composable
+private fun RouteTrafficProgressBar(
+    segments: List<ProtocolTrafficSegment>,
+    progressFraction: Float,
+    modifier: Modifier = Modifier,
+) {
+    val safeProgress = progressFraction.coerceIn(0f, 1f)
+    val effectiveSegments = segments.ifEmpty { listOf(ProtocolTrafficSegment(0f, 1f, 0)) }
+
+    androidx.compose.foundation.Canvas(
+        modifier = modifier.height(10.dp),
+    ) {
+        val barHeight = 5.dp.toPx()
+        val barTop = (size.height - barHeight) / 2f
+        val corner = androidx.compose.ui.geometry.CornerRadius(barHeight / 2f, barHeight / 2f)
+
+        // Base track
+        drawRoundRect(
+            color = Color(0xFF334155),
+            topLeft = androidx.compose.ui.geometry.Offset(0f, barTop),
+            size = androidx.compose.ui.geometry.Size(size.width, barHeight),
+            cornerRadius = corner,
+        )
+
+        // Draw upcoming traffic segments colored by severity
+        for (seg in effectiveSegments) {
+            val segStart = seg.startFraction.coerceIn(0f, 1f)
+            val segEnd = seg.endFraction.coerceIn(segStart, 1f)
+            val visibleStart = maxOf(segStart, safeProgress)
+            if (segEnd <= visibleStart) continue
+
+            val segColor = when (seg.severity) {
+                3 -> Color(0xFFEF4444) // Red (jam)
+                2 -> Color(0xFFF97316) // Orange (heavy)
+                1 -> Color(0xFFEAB308) // Yellow (slow)
+                else -> Color(0xFF22C55E) // Green (free flow)
+            }
+            val x0 = visibleStart * size.width
+            val x1 = segEnd * size.width
+            drawRoundRect(
+                color = segColor,
+                topLeft = androidx.compose.ui.geometry.Offset(x0, barTop),
+                size = androidx.compose.ui.geometry.Size((x1 - x0).coerceAtLeast(2f), barHeight),
+                cornerRadius = corner,
+            )
+        }
+
+        // Attenuated gray for already-traveled portion
+        if (safeProgress > 0f) {
+            drawRoundRect(
+                color = Color(0xFF64748B).copy(alpha = 0.72f),
+                topLeft = androidx.compose.ui.geometry.Offset(0f, barTop),
+                size = androidx.compose.ui.geometry.Size(safeProgress * size.width, barHeight),
+                cornerRadius = corner,
+            )
+        }
+
+        // Luminous vehicle position cursor
+        val cursorX = (safeProgress * size.width).coerceIn(
+            5.dp.toPx(),
+            (size.width - 5.dp.toPx()).coerceAtLeast(5.dp.toPx()),
+        )
+        val centerY = size.height / 2f
+        drawCircle(
+            color = Color(0xFF38BDF8).copy(alpha = 0.40f),
+            radius = 5.5.dp.toPx(),
+            center = androidx.compose.ui.geometry.Offset(cursorX, centerY),
+        )
+        drawCircle(
+            color = Color.White,
+            radius = 3.2.dp.toPx(),
+            center = androidx.compose.ui.geometry.Offset(cursorX, centerY),
+        )
+    }
+}
+
+@Composable
+private fun LaneGuidanceStrip(lanes: List<LaneInfo>) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xEB0D1E30),
+        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.45f)),
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            lanes.forEachIndexed { idx, lane ->
+                if (idx > 0) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(22.dp)
+                            .background(Color.White.copy(alpha = 0.16f)),
+                    )
+                }
+                val glyph = lane.directions.joinToString("") { laneDirectionGlyph(it) }.ifBlank { "↑" }
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF29B6F6).copy(alpha = 0.24f)),
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (lane.isRecommended) Color(0xFF38BDF8).copy(alpha = 0.20f) else Color.Transparent,
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = maneuverArrow,
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color(0xFF29B6F6),
-                    )
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = if (isRerouting) "Ricalcolo..." else distanceText,
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontSize = 28.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = Color.White,
-                        )
-                        Text(
-                            text = etaText,
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = Color(0xFF81D4FA),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        text = step?.roadName?.ifBlank { step.instruction } ?: route.destinationLabel,
+                        text = glyph,
                         fontSize = 20.sp,
-                        lineHeight = 24.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (step != null && step.instruction.isNotBlank() && step.roadName.isNotBlank()) {
-                        Text(
-                            text = step.instruction,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White.copy(alpha = 0.78f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                Surface(
-                    onClick = onStopNavigation,
-                    shape = CoolwalkPalette.PillShape,
-                    color = Color(0xFFDC2626),
-                ) {
-                    Text(
-                        text = "Termina",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        fontWeight = if (lane.isRecommended) FontWeight.ExtraBold else FontWeight.Medium,
+                        color = if (lane.isRecommended) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.35f),
+                        maxLines = 1,
                     )
                 }
-            }
-        }
-
-        Surface(
-            onClick = onExpandToggle,
-            shape = CircleShape,
-            color = CoolwalkPalette.ElevatedSurfaceTranslucent,
-            border = CoolwalkPalette.GlassBorder,
-            modifier = Modifier.size(46.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (expanded) CoolwalkIcons.SplitScreen else CoolwalkIcons.Fullscreen,
-                    contentDescription = if (expanded) "Modalità Split" else "Espandi Mappa",
-                    tint = CoolwalkPalette.TextPrimary,
-                    modifier = Modifier.size(20.dp),
-                )
             }
         }
     }
+}
+
+private fun laneDirectionGlyph(direction: String): String = when (direction.uppercase()) {
+    "SHARP_LEFT" -> "↰"
+    "LEFT" -> "←"
+    "SLIGHT_LEFT" -> "↖"
+    "STRAIGHT" -> "↑"
+    "SLIGHT_RIGHT" -> "↗"
+    "RIGHT" -> "→"
+    "SHARP_RIGHT" -> "↱"
+    "LEFT_U_TURN", "RIGHT_U_TURN", "UTURN" -> "↺"
+    else -> "↑"
 }
 
 @Composable

@@ -9,6 +9,7 @@ import com.autodrive.phone.data.PhonePreferences
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
+import com.autodrive.protocol.TrafficSegment
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -214,6 +215,7 @@ class PhoneMapBridge(
                 destLat = destLat,
                 destLon = destLon,
                 rawRouteJson = routeJson,
+                trafficSegments = extractTrafficBarSegments(routeJson),
             ),
         )
         ttsManager.speak("Avvio la navigazione verso $placeLabel", priority = true)
@@ -475,7 +477,7 @@ class PhoneMapBridge(
                 }
                 val routingUrl = "https://api.tomtom.com/routing/1/calculateRoute/$coordsPath/json" +
                     "?traffic=true&routeType=fastest&instructionsType=text&language=it-IT" +
-                    "&sectionType=traffic&sectionType=roadworks&sectionType=speedLimit$headingParam$avoidParam$altParam&key=$encodedKey"
+                    "&sectionType=traffic&sectionType=roadworks&sectionType=speedLimit&sectionType=lanes$headingParam$avoidParam$altParam&key=$encodedKey"
                 val routingJson = executeCellularGet(routingUrl)
                 val incidentsJson = fetchTomTomIncidentsForRoute(routingJson, encodedKey)
                 JSONObject().apply {
@@ -522,6 +524,7 @@ class PhoneMapBridge(
                 requestId = request.requestId,
                 rawJson = json,
                 error = null,
+                trafficSegments = extractTrafficBarSegments(json),
             )
         } else {
             AutoMessage.RouteResponse(
@@ -531,6 +534,79 @@ class PhoneMapBridge(
             )
         }
         connector.send(response)
+    }
+
+    private fun extractTrafficBarSegments(rawRouteJson: String): List<TrafficSegment> {
+        val defaultGreen = listOf(TrafficSegment(startFraction = 0f, endFraction = 1f, severity = 0))
+        return runCatching {
+            val root = JSONObject(rawRouteJson)
+            if (root.optString("provider") != "tomtom") return@runCatching defaultGreen
+            val route0 = root.optJSONObject("routing")
+                ?.optJSONArray("routes")
+                ?.optJSONObject(0)
+                ?: return@runCatching defaultGreen
+
+            var totalPoints = 0
+            val legs = route0.optJSONArray("legs")
+            if (legs != null) {
+                for (l in 0 until legs.length()) {
+                    totalPoints += legs.optJSONObject(l)?.optJSONArray("points")?.length() ?: 0
+                }
+            }
+            if (totalPoints < 2) return@runCatching defaultGreen
+
+            val maxIdx = (totalPoints - 1).toFloat()
+            val sections = route0.optJSONArray("sections") ?: return@runCatching defaultGreen
+            val rawDelays = mutableListOf<TrafficSegment>()
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                val secType = sec.optString("sectionType", "").uppercase()
+                if (secType != "TRAFFIC" && secType != "ROADWORKS") continue
+
+                val startIdx = sec.optInt("startPointIndex", -1).coerceIn(0, totalPoints - 1)
+                val endIdx = sec.optInt("endPointIndex", -1).coerceIn(startIdx, totalPoints - 1)
+                if (endIdx <= startIdx) continue
+
+                val magnitude = sec.optInt("magnitudeOfDelay", 0)
+                val simpleCat = sec.optString("simpleCategory", "").uppercase()
+                val severity = when {
+                    magnitude >= 3 || simpleCat == "ROAD_CLOSED" || simpleCat == "ACCIDENT" -> 3
+                    magnitude == 2 || secType == "ROADWORKS" -> 2
+                    magnitude == 1 -> 1
+                    else -> 0
+                }
+                if (severity <= 0) continue
+
+                rawDelays.add(
+                    TrafficSegment(
+                        startFraction = (startIdx / maxIdx).coerceIn(0f, 1f),
+                        endFraction = (endIdx / maxIdx).coerceIn(0f, 1f),
+                        severity = severity,
+                    ),
+                )
+            }
+
+            if (rawDelays.isEmpty()) return@runCatching defaultGreen
+
+            val sorted = rawDelays.sortedBy { it.startFraction }
+            val result = mutableListOf<TrafficSegment>()
+            var cursor = 0f
+            for (seg in sorted) {
+                val s = seg.startFraction.coerceAtLeast(cursor)
+                val e = seg.endFraction.coerceAtLeast(s)
+                if (s - cursor > 0.002f) {
+                    result.add(TrafficSegment(cursor, s, 0))
+                }
+                if (e - s > 0.002f) {
+                    result.add(TrafficSegment(s, e, seg.severity))
+                    cursor = e
+                }
+            }
+            if (1f - cursor > 0.002f) {
+                result.add(TrafficSegment(cursor, 1f, 0))
+            }
+            result.ifEmpty { defaultGreen }
+        }.getOrDefault(defaultGreen)
     }
 
     private fun fetchTomTomIncidentsForRoute(routingJson: String, encodedKey: String): String? {

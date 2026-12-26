@@ -23,6 +23,7 @@ data class AutoDriveConfigBackup(
     val otaRepoUrl: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
     val jarvisWakeWordThreshold: Float = 0.55f,
+    val autoPlayMusicInCar: Boolean = false,
     val autoCarBtEnabled: Boolean = true,
     val selectedBtDevices: List<BackupBtDevice> = emptyList(),
     val places: List<SavedPlace> = emptyList(),
@@ -59,6 +60,7 @@ class ConfigBackupManager(
             otaRepoUrl = settings.otaRepoUrl,
             jarvisWakeWordEnabled = settings.jarvisWakeWordEnabled,
             jarvisWakeWordThreshold = settings.jarvisWakeWordThreshold,
+            autoPlayMusicInCar = settings.autoPlayMusicInCar,
             autoCarBtEnabled = bt.autoTriggerEnabled,
             selectedBtDevices = bt.selectedDevices.map { BackupBtDevice(it.address, it.name) },
             places = places,
@@ -85,6 +87,7 @@ class ConfigBackupManager(
             }
             preferences.saveJarvisWakeWordEnabled(parsed.jarvisWakeWordEnabled)
             preferences.saveJarvisWakeWordThreshold(parsed.jarvisWakeWordThreshold)
+            preferences.saveAutoPlayMusicInCar(parsed.autoPlayMusicInCar)
             if (parsed.tomtomApiKey != null) {
                 preferences.saveTomTomApiKey(parsed.tomtomApiKey)
             }

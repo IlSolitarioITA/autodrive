@@ -45,7 +45,7 @@ class PhoneGpsStreamer(
     context: Context,
     private val connector: DualNetworkConnector,
     preferences: PhonePreferences,
-    private val onValidLocationFix: ((Double, Double, Float, Float) -> Unit)? = null,
+    private val onValidLocationFix: ((Double, Double, Float, Float, Int?) -> Unit)? = null,
 ) {
     private val appContext = context.applicationContext
     private val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -125,7 +125,13 @@ class PhoneGpsStreamer(
             speedMps = filtered.speedMps,
             headingDeg = filtered.bearing,
         )
-        onValidLocationFix?.invoke(filtered.lat, filtered.lon, filtered.speedMps, filtered.bearing)
+        onValidLocationFix?.invoke(
+            filtered.lat,
+            filtered.lon,
+            filtered.speedMps,
+            filtered.bearing,
+            speedLimitResolver.currentSpeedLimitKmh,
+        )
 
         val msg = AutoMessage.LocationUpdate(
             lat = filtered.lat,

@@ -101,6 +101,14 @@ class MediaBridgeListener :
     @Volatile
     private var allowedPackages: Set<String> = PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES
 
+    @Volatile
+    private var autoPlayMusicEnabled: Boolean = false
+
+    @Volatile
+    private var autoPlayTriggeredForSession: Boolean = false
+
+    private var autoPlayJob: Job? = null
+
     private val cachedReplies = ConcurrentHashMap<String, CachedNotificationReply>()
 
     private data class CachedChatMessage(
@@ -205,9 +213,11 @@ class MediaBridgeListener :
                 carBtPrefs.setLastKnownTargetConnected(true)
                 carBtPrefs.recordBtEvent("BT connesso", "Avvio riconnessione rapida...")
                 CompanionForegroundService.startAutoConnect(applicationContext)
+                maybeTriggerAutoPlayForSession()
             } else {
                 carBtPrefs.setLastKnownTargetConnected(false)
                 carBtPrefs.recordBtEvent("BT disconnesso", "In attesa del Bluetooth auto")
+                resetAutoPlaySession()
                 runCatching { runtime.parkingLocationStore.saveCurrentParkingLocation() }
                 CompanionForegroundService.stopAutoConnect(applicationContext)
             }
@@ -392,6 +402,7 @@ class MediaBridgeListener :
             runtime.connector.incomingMessages.collect { message ->
                 when (message) {
                     is AutoMessage.MediaCommand -> handleMediaCommand(message)
+                    is AutoMessage.MediaSeekTo -> handleMediaSeekTo(message.positionMs)
                     is AutoMessage.NotificationAction -> handleNotificationAction(message)
                     is AutoMessage.ReadChatMessage -> handleReadChatMessage(message.notificationKey)
                     is AutoMessage.ReplyChatMessageVoice -> handleReplyChatMessageVoice(message.notificationKey)
@@ -1012,14 +1023,69 @@ class MediaBridgeListener :
 
     private fun observeWebSocketReconnects() {
         scope.launch {
+            runtime.preferences.settings.collect { settings ->
+                autoPlayMusicEnabled = settings.autoPlayMusicInCar
+                if (autoPlayMusicEnabled) {
+                    maybeTriggerAutoPlayForSession()
+                }
+            }
+        }
+        scope.launch {
             runtime.connector.state
                 .map { it.wsStatus == WsClientStatus.CONNECTED }
                 .distinctUntilChanged()
                 .collect { connected ->
                     if (connected) {
                         pushCurrentMediaState(forceIncludeArtwork = true)
+                        maybeTriggerAutoPlayForSession()
+                    } else {
+                        resetAutoPlaySession()
                     }
                 }
+        }
+    }
+
+    private fun resetAutoPlaySession() {
+        autoPlayTriggeredForSession = false
+        autoPlayJob?.cancel()
+        autoPlayJob = null
+    }
+
+    private fun maybeTriggerAutoPlayForSession() {
+        if (!autoPlayMusicEnabled || autoPlayTriggeredForSession) return
+        val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+        val btConnected = runtime.carBluetoothPrefs.isCarBluetoothConnectedCached()
+        if (!wsConnected || !btConnected) return
+
+        autoPlayTriggeredForSession = true
+        autoPlayJob?.cancel()
+        autoPlayJob = scope.launch {
+            delay(AUTO_PLAY_DELAY_MS)
+            if (!autoPlayMusicEnabled) return@launch
+            if (runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED) return@launch
+            if (activeController == null) {
+                runCatching { refreshActiveSessions() }
+            }
+            val controller = activeController ?: return@launch
+            val isAlreadyPlaying = runCatching {
+                controller.playbackState?.state == PlaybackState.STATE_PLAYING
+            }.getOrDefault(false)
+            if (!isAlreadyPlaying) {
+                runCatching { controller.transportControls?.play() }
+                delay(300L)
+                pushCurrentMediaState(forceIncludeArtwork = false)
+            }
+        }
+    }
+
+    private fun handleMediaSeekTo(positionMs: Long) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        runCatching {
+            activeController?.transportControls?.seekTo(clamped)
+        }
+        scope.launch {
+            delay(300L)
+            pushCurrentMediaState(forceIncludeArtwork = false)
         }
     }
 
@@ -1596,6 +1662,7 @@ class MediaBridgeListener :
         private const val MAX_INDEXED_TRACKS: Int = 400
         private const val FUZZY_MATCH_THRESHOLD: Double = 0.70
         private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
+        private const val AUTO_PLAY_DELAY_MS: Long = 1_500L
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
 
         private val _listenerConnected = MutableStateFlow(false)

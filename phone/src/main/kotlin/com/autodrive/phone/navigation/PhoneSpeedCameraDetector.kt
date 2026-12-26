@@ -1,6 +1,10 @@
 package com.autodrive.phone.navigation
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -14,6 +18,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
@@ -57,10 +62,13 @@ class PhoneSpeedCameraDetector(
     private val appContext = context.applicationContext
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val audioManager =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     private val camerasById = ConcurrentHashMap<Long, SpeedCameraNode>()
+    private val lastOverspeedBeepByCameraId = ConcurrentHashMap<Long, Long>()
     private val queryInFlight = AtomicBoolean(false)
 
     @Volatile
@@ -105,6 +113,7 @@ class PhoneSpeedCameraDetector(
         lon: Double,
         speedMps: Float,
         bearingDeg: Float,
+        currentSpeedLimitKmh: Int? = null,
     ) {
         if (connector.state.value.wsStatus != WsClientStatus.CONNECTED) return
         if (!lat.isFinite() || !lon.isFinite()) return
@@ -124,7 +133,7 @@ class PhoneSpeedCameraDetector(
             fetchCamerasInBbox(lat - delta, lon - delta, lat + delta, lon + delta)
         }
 
-        evaluateAheadCameras(lat, lon, speedMps, bearingDeg, now)
+        evaluateAheadCameras(lat, lon, speedMps, bearingDeg, currentSpeedLimitKmh, now)
     }
 
     private fun evaluateAheadCameras(
@@ -132,6 +141,7 @@ class PhoneSpeedCameraDetector(
         lon: Double,
         speedMps: Float,
         bearingDeg: Float,
+        currentSpeedLimitKmh: Int?,
         nowMs: Long,
     ) {
         if (camerasById.isEmpty()) return
@@ -160,6 +170,18 @@ class PhoneSpeedCameraDetector(
         }
 
         if (closestCam != null) {
+            // Discreet acoustic double-beep ONLY when approaching a speed camera / tutor AND
+            // exceeding the camera limit (or current road limit) by > 5 km/h (60s cooldown per camera).
+            val effectiveLimit = closestCam.maxSpeedKmh ?: currentSpeedLimitKmh
+            val speedKmh = speedMps * 3.6f
+            if (effectiveLimit != null && effectiveLimit > 0 && speedKmh > effectiveLimit + OVERSPEED_MARGIN_KMH) {
+                val lastBeep = lastOverspeedBeepByCameraId[closestCam.id] ?: 0L
+                if (nowMs - lastBeep >= OVERSPEED_BEEP_COOLDOWN_MS) {
+                    lastOverspeedBeepByCameraId[closestCam.id] = nowMs
+                    playCameraOverspeedBeep()
+                }
+            }
+
             val roundedDist = ((closestDist / 10.0).roundToInt() * 10).coerceAtLeast(10)
             val isNewCamera = activeAlertCameraId != closestCam.id
             if (isNewCamera || (nowMs - lastSentAlertMs >= ALERT_UPDATE_THROTTLE_MS)) {
@@ -333,6 +355,27 @@ class PhoneSpeedCameraDetector(
         return builder.build()
     }
 
+    private fun playCameraOverspeedBeep() {
+        runCatching {
+            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                .build()
+            audioManager?.requestAudioFocus(focusRequest)
+            val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 75)
+            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 240)
+            scope.launch {
+                delay(350L)
+                runCatching { toneGen.release() }
+                runCatching { audioManager?.abandonAudioFocusRequest(focusRequest) }
+            }
+        }
+    }
+
     private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val r = 6_371_000.0
         val dLat = Math.toRadians(lat2 - lat1)
@@ -367,6 +410,8 @@ class PhoneSpeedCameraDetector(
         private const val MAX_LATERAL_METERS = 35.0
         private const val MIN_DIRECTIONAL_SPEED_MPS = 2.0f
         private const val ALERT_UPDATE_THROTTLE_MS = 1_500L
+        private const val OVERSPEED_MARGIN_KMH = 5f
+        private const val OVERSPEED_BEEP_COOLDOWN_MS = 60_000L
         private const val MAX_CACHED_CAMERAS = 500
     }
 }
