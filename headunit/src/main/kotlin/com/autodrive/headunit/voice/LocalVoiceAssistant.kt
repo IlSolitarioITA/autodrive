@@ -176,11 +176,8 @@ class LocalVoiceAssistant(
     }
 
     private suspend fun runPhoneSpeechRecognizerCapture(sendTriggerToPhone: Boolean = true) {
-        val wasPlayingMusic = mediaRepository.mediaState.value.isPlaying
+        // Music pause/resume is orchestrated centrally by :phone's finishVoiceSession() so both sides never double-toggle.
         requestDuckAudioFocus()
-        if (wasPlayingMusic) {
-            mediaRepository.togglePlayPause()
-        }
 
         _state.update {
             it.copy(
@@ -225,7 +222,7 @@ class LocalVoiceAssistant(
 
         if (finalTranscript.isBlank() && !remoteError.isNullOrBlank()) {
             DiagnosticLogger.logError("VOICE", remoteError!!)
-            restoreAudioAfterCapture(wasPlayingMusic, shouldResumeMusic = true)
+            abandonAudioFocus()
             _state.update {
                 it.copy(
                     status = VoiceStatus.ERROR,
@@ -239,7 +236,7 @@ class LocalVoiceAssistant(
 
         _state.update { it.copy(status = VoiceStatus.PROCESSING, amplitude = 0f) }
         val intent = VoiceCommandParser.parse(finalTranscript)
-        executeIntent(finalTranscript, intent, pausedMusicBefore = wasPlayingMusic)
+        executeIntent(finalTranscript, intent, pausedMusicBefore = false)
     }
 
     private fun executeIntent(
@@ -357,6 +354,11 @@ class LocalVoiceAssistant(
                         ),
                     )
                 }
+            }
+
+            is VoiceIntent.VolumeHandledByPhone -> {
+                // Already applied on headunit via AutoMessage.VoiceVolumeCommand from :phone; keep brief visual confirmation without TTS overlap.
+                phoneHandlesTts = true
             }
 
             is VoiceIntent.Unknown -> Unit

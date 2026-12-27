@@ -183,7 +183,6 @@ fun PhonePhase1Screen(
     var showQrScanner by remember { mutableStateOf(false) }
     var backupIncludeApiKeys by remember { mutableStateOf(false) }
 
-    var destinationInput by remember { mutableStateOf("") }
     var otaRepoInput by remember { mutableStateOf("") }
     var otaRepoInitialized by remember { mutableStateOf(false) }
     var tomtomKeyInput by remember { mutableStateOf("") }
@@ -499,98 +498,6 @@ fun PhonePhase1Screen(
                             onNavigate = { onNavigateToParkedCar(parkedCar) },
                             onClear = onClearParkedCar,
                         )
-                    }
-
-                    DarkAutomotiveCard(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "Invia destinazione all'auto",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = PhoneAutomotivePalette.TextPrimary,
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = destinationInput,
-                            onValueChange = { destinationInput = it },
-                            label = { Text("Indirizzo o luogo") },
-                            singleLine = true,
-                            colors = textFieldColors,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Button(
-                            onClick = {
-                                if (destinationInput.isNotBlank()) {
-                                    onSendDestination(destinationInput)
-                                    destinationInput = ""
-                                }
-                            },
-                            enabled = destinationInput.isNotBlank(),
-                            shape = PhoneAutomotivePalette.ButtonShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PhoneAutomotivePalette.AccentBlue,
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                        ) {
-                            Text("Invia all'auto", fontWeight = FontWeight.SemiBold)
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        val home = places.firstOrNull { it.category == PlaceCategory.HOME }
-                        val work = places.firstOrNull { it.category == PlaceCategory.WORK }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    if (home != null && destinationInput.isBlank()) {
-                                        onSendPlace(home)
-                                    } else if (destinationInput.isNotBlank()) {
-                                        onSaveHome(destinationInput)
-                                        destinationInput = ""
-                                    }
-                                },
-                                enabled = home != null || destinationInput.isNotBlank(),
-                                shape = PhoneAutomotivePalette.ButtonShape,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (home != null) PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f) else PhoneAutomotivePalette.GlassBorderColor,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(
-                                    text = if (home != null && destinationInput.isBlank()) "Casa" else "Salva Casa",
-                                    color = if (home != null) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.TextPrimary,
-                                    maxLines = 1,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    if (work != null && destinationInput.isBlank()) {
-                                        onSendPlace(work)
-                                    } else if (destinationInput.isNotBlank()) {
-                                        onSaveWork(destinationInput)
-                                        destinationInput = ""
-                                    }
-                                },
-                                enabled = work != null || destinationInput.isNotBlank(),
-                                shape = PhoneAutomotivePalette.ButtonShape,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (work != null) PhoneAutomotivePalette.AccentCyan.copy(alpha = 0.45f) else PhoneAutomotivePalette.GlassBorderColor,
-                                ),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(
-                                    text = if (work != null && destinationInput.isBlank()) "Lavoro" else "Salva Lavoro",
-                                    color = if (work != null) PhoneAutomotivePalette.AccentCyan else PhoneAutomotivePalette.TextPrimary,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
                     }
                 }
 

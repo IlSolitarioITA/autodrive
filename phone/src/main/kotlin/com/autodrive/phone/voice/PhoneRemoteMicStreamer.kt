@@ -23,6 +23,7 @@ import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.diagnostics.DiagnosticLogger
+import com.autodrive.phone.media.MediaBridgeListener
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
@@ -37,6 +38,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.text.Normalizer
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Smartphone microphone & speech bridge for `:headunit`.
@@ -55,8 +59,10 @@ class PhoneRemoteMicStreamer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     private var streamJob: Job? = null
+    private var voiceWatchdogJob: Job? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private val voiceSessionFinished = AtomicBoolean(true)
 
     @Volatile
     private var micMode: VoiceMicMode = VoiceMicMode.PHONE
@@ -68,7 +74,7 @@ class PhoneRemoteMicStreamer(
     private var speechRecognitionActive: Boolean = false
 
     @Volatile
-    private var pausedMusicForSpeech: Boolean = false
+    private var wasMusicPlayingBeforeVoice: Boolean = false
 
     @Volatile
     var onBeforeSpeechStart: (() -> Unit)? = null
@@ -237,21 +243,42 @@ class PhoneRemoteMicStreamer(
                     ),
                 )
             }
+            onAfterSpeechFinish?.invoke()
             return
         }
 
-        // Pause music + request exclusive transient focus so background audio is muted while listening.
+        // Capture real MediaController playback state BEFORE pausing, then pause music + request exclusive focus.
+        voiceSessionFinished.set(false)
         onBeforeSpeechStart?.invoke()
-        pauseMusicIfPlaying()
+        wasMusicPlayingBeforeVoice = MediaBridgeListener.isActiveMediaPlaying() ||
+            runCatching { audioManager.isMusicActive }.getOrDefault(false)
+        if (wasMusicPlayingBeforeVoice) {
+            pauseMusicForVoice()
+        }
         requestTransientExclusiveFocus()
         speechRecognitionActive = true
         stopStreaming()
 
+        // 10-second watchdog: if SpeechRecognizer hangs without calling onResults/onError,
+        // force clean teardown so music resumes and OpenWakeWordManager always restarts.
+        voiceWatchdogJob?.cancel()
+        voiceWatchdogJob = scope.launch {
+            delay(VOICE_SESSION_WATCHDOG_MS)
+            if (!voiceSessionFinished.get()) {
+                DiagnosticLogger.logError("SPEECH", "Watchdog 10s scaduto: chiusura forzata sessione vocale")
+                connector.send(
+                    AutoMessage.VoiceTranscript(
+                        text = "",
+                        isFinal = true,
+                        error = "Timeout microfono: riprova.",
+                    ),
+                )
+                finishVoiceSession(shouldResumeMusic = true)
+            }
+        }
+
         scope.launch(Dispatchers.Main) {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                speechRecognitionActive = false
-                abandonTransientDuckFocus()
-                resumeMusicIfPaused()
                 scope.launch {
                     connector.send(
                         AutoMessage.VoiceTranscript(
@@ -261,24 +288,19 @@ class PhoneRemoteMicStreamer(
                         ),
                     )
                 }
-                resumeWakeStreamIfRequested()
-                onAfterSpeechFinish?.invoke()
+                finishVoiceSession(shouldResumeMusic = true)
                 return@launch
             }
 
             destroySpeechRecognizerOnMain()
 
             var lastPartial = ""
-            var deliveredFinal = false
 
             val recognizer = runCatching {
                 SpeechRecognizer.createSpeechRecognizer(appContext)
             }.getOrNull()
 
             if (recognizer == null) {
-                speechRecognitionActive = false
-                abandonTransientDuckFocus()
-                resumeMusicIfPaused()
                 DiagnosticLogger.logError("SPEECH", "createSpeechRecognizer ha restituito null")
                 playSpeechErrorTone()
                 scope.launch {
@@ -290,8 +312,7 @@ class PhoneRemoteMicStreamer(
                         ),
                     )
                 }
-                resumeWakeStreamIfRequested()
-                onAfterSpeechFinish?.invoke()
+                finishVoiceSession(shouldResumeMusic = true)
                 return@launch
             }
 
@@ -325,8 +346,7 @@ class PhoneRemoteMicStreamer(
                     }
 
                     override fun onResults(results: Bundle?) {
-                        if (deliveredFinal) return
-                        deliveredFinal = true
+                        if (voiceSessionFinished.get()) return
                         val best = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
@@ -334,10 +354,8 @@ class PhoneRemoteMicStreamer(
                             .orEmpty()
                             .ifBlank { lastPartial }
 
-                        destroySpeechRecognizerOnMain()
-                        speechRecognitionActive = false
-                        abandonTransientDuckFocus()
-                        resumeMusicIfPaused()
+                        val shouldResume = dispatchLocalPhoneVoiceAction(best)
+
                         scope.launch {
                             connector.send(
                                 AutoMessage.VoiceTranscript(
@@ -346,17 +364,11 @@ class PhoneRemoteMicStreamer(
                                 ),
                             )
                         }
-                        resumeWakeStreamIfRequested()
-                        onAfterSpeechFinish?.invoke()
+                        finishVoiceSession(shouldResumeMusic = shouldResume)
                     }
 
                     override fun onError(error: Int) {
-                        if (deliveredFinal) return
-                        deliveredFinal = true
-                        destroySpeechRecognizerOnMain()
-                        speechRecognitionActive = false
-                        abandonTransientDuckFocus()
-                        resumeMusicIfPaused()
+                        if (voiceSessionFinished.get()) return
 
                         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
                             error == SpeechRecognizer.ERROR_CLIENT ||
@@ -370,6 +382,11 @@ class PhoneRemoteMicStreamer(
                         }
 
                         val fallbackText = lastPartial.trim()
+                        val shouldResume = if (fallbackText.isNotBlank()) {
+                            dispatchLocalPhoneVoiceAction(fallbackText)
+                        } else {
+                            true
+                        }
                         val errMsg = if (fallbackText.isBlank()) mapSpeechError(error) else null
                         scope.launch {
                             connector.send(
@@ -380,8 +397,7 @@ class PhoneRemoteMicStreamer(
                                 ),
                             )
                         }
-                        resumeWakeStreamIfRequested()
-                        onAfterSpeechFinish?.invoke()
+                        finishVoiceSession(shouldResumeMusic = shouldResume)
                     }
                 },
             )
@@ -398,10 +414,6 @@ class PhoneRemoteMicStreamer(
             runCatching {
                 recognizer.startListening(intent)
             }.onFailure { err ->
-                destroySpeechRecognizerOnMain()
-                speechRecognitionActive = false
-                abandonTransientDuckFocus()
-                resumeMusicIfPaused()
                 DiagnosticLogger.logError("SPEECH", "Eccezione startListening SpeechRecognizer", err)
                 playSpeechErrorTone()
                 scope.launch {
@@ -413,10 +425,203 @@ class PhoneRemoteMicStreamer(
                         ),
                     )
                 }
-                resumeWakeStreamIfRequested()
-                onAfterSpeechFinish?.invoke()
+                finishVoiceSession(shouldResumeMusic = true)
             }
         }
+    }
+
+    /**
+     * Centralized, idempotent voice session teardown:
+     * 1. Cancels watchdog & destroys SpeechRecognizer on Main Thread.
+     * 2. Always abandons AudioFocus so Android frees the audio channel immediately.
+     * 3. After 350ms, resumes music via MediaController if it was playing before voice and user didn't say pause/stop.
+     * 4. Signals OpenWakeWordManager to cleanly restart (with fresh buffers + AudioRecord).
+     */
+    private fun finishVoiceSession(shouldResumeMusic: Boolean) {
+        if (!voiceSessionFinished.compareAndSet(false, true)) return
+
+        voiceWatchdogJob?.cancel()
+        voiceWatchdogJob = null
+        speechRecognitionActive = false
+        val resumeAfter = wasMusicPlayingBeforeVoice && shouldResumeMusic
+        wasMusicPlayingBeforeVoice = false
+
+        scope.launch(Dispatchers.Main) {
+            destroySpeechRecognizerOnMain()
+        }
+        abandonTransientDuckFocus()
+
+        scope.launch {
+            if (resumeAfter) {
+                delay(RESUME_MUSIC_DELAY_MS)
+                resumeMusicAfterVoice()
+            }
+            resumeWakeStreamIfRequested()
+            onAfterSpeechFinish?.invoke()
+        }
+    }
+
+    /**
+     * Dispatches phone-side voice actions (volume, track skip next/prev, 2-level music search)
+     * and returns whether `finishVoiceSession` should resume the previously paused track.
+     */
+    private fun dispatchLocalPhoneVoiceAction(raw: String): Boolean {
+        val norm = normalizeVoiceText(raw)
+        if (norm.isBlank()) return true
+
+        // 1. Volume commands -> send VoiceVolumeCommand to :headunit, resume music normally.
+        parseItalianVolumeCommand(norm)?.let { volumeCmd ->
+            scope.launch { connector.send(volumeCmd) }
+            return true
+        }
+
+        // 2. Pause / Stop commands -> do NOT resume music after voice session.
+        if (isPauseOrStopCommand(norm)) {
+            return false
+        }
+
+        // 3. Track skip NEXT ("prossima canzone", "cambia canzone", "avanti", "salta", "brano successivo")
+        if (isSkipNextCommand(norm)) {
+            scope.launch {
+                delay(200L)
+                MediaBridgeListener.skipToNextActiveMedia()
+            }
+            // Let skipToNext start the new track cleanly; if it wasn't playing, resume after 350ms ensures playback.
+            return true
+        }
+
+        // 4. Track skip PREVIOUS ("canzone precedente", "torna indietro", "brano precedente", "ricomincia")
+        if (isSkipPreviousCommand(norm)) {
+            scope.launch {
+                delay(200L)
+                MediaBridgeListener.skipToPreviousActiveMedia()
+            }
+            return true
+        }
+
+        // 5. Two-level intelligent music search ("metti ...", "riproduci ...", "fai partire ...", "cerca canzone ...")
+        extractVoiceMusicSearchQuery(norm)?.let { songQuery ->
+            scope.launch {
+                delay(200L)
+                MediaBridgeListener.searchAndPlayMusicFromVoice(songQuery)
+            }
+            // Do NOT send a duplicate play() on the old track that could interrupt the newly searched song.
+            return false
+        }
+
+        return true
+    }
+
+    private fun isSkipNextCommand(norm: String): Boolean {
+        return norm == "avanti" ||
+            norm == "salta" ||
+            norm.contains("prossima canzone") ||
+            norm.contains("cambia canzone") ||
+            norm.contains("canzone successiva") ||
+            norm.contains("brano successivo") ||
+            norm.contains("salta canzone") ||
+            norm.contains("salta brano")
+    }
+
+    private fun isSkipPreviousCommand(norm: String): Boolean {
+        return norm == "indietro" ||
+            norm == "ricomincia" ||
+            norm.contains("canzone precedente") ||
+            norm.contains("torna indietro") ||
+            norm.contains("brano precedente") ||
+            norm.contains("ricomincia canzone") ||
+            norm.contains("ricomincia brano")
+    }
+
+    private fun extractVoiceMusicSearchQuery(norm: String): String? {
+        val prefixes = listOf(
+            "cerca la canzone ",
+            "cerca canzone ",
+            "fai partire la canzone ",
+            "fai partire il brano ",
+            "fai partire ",
+            "metti la canzone ",
+            "riproduci la canzone ",
+            "metti il brano ",
+            "riproduci il brano ",
+            "metti su ",
+            "riproduci ",
+            "suona ",
+            "metti ",
+        )
+        for (prefix in prefixes) {
+            val idx = norm.indexOf(prefix)
+            if (idx >= 0) {
+                val query = norm.substring(idx + prefix.length).trim()
+                if (query.isNotEmpty() &&
+                    query != "in pausa" &&
+                    query != "mi piace" &&
+                    query != "muto" &&
+                    !query.startsWith("il volume") &&
+                    !query.startsWith("volume")
+                ) {
+                    return query
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isPauseOrStopCommand(norm: String): Boolean {
+        if (norm.isBlank()) return false
+        return norm == "pausa" ||
+            norm == "stop" ||
+            norm.contains("metti in pausa") ||
+            norm.contains("ferma musica") ||
+            norm.contains("ferma la musica") ||
+            norm.contains("stop musica")
+    }
+
+    private fun parseItalianVolumeCommand(raw: String): AutoMessage.VoiceVolumeCommand? {
+        val norm = normalizeVoiceText(raw)
+        if (norm.isBlank()) return null
+
+        // Explicit numeric level: "volume al 20", "metti il volume a 15", "imposta volume 50 percento"
+        val setMatch = Regex("""(?:volume|imposta\s+volume|metti\s+(?:il\s+)?volume)\s+(?:a|al)?\s*(\d{1,3})\s*(percento|per\s+cento|%)?""")
+            .find(norm)
+        if (setMatch != null) {
+            val number = setMatch.groupValues[1].toIntOrNull()
+            if (number != null) {
+                val isPercent = setMatch.groupValues[2].isNotBlank() || norm.contains("percento") || norm.contains("%")
+                return AutoMessage.VoiceVolumeCommand(action = "SET", value = number, isPercent = isPercent)
+            }
+        }
+
+        if (norm.contains("volume al massimo") || norm.contains("volume massimo") || norm.contains("al massimo il volume")) {
+            return AutoMessage.VoiceVolumeCommand(action = "MAX")
+        }
+        if (norm == "muta" || norm == "silenzia" || norm.contains("togli l audio") || norm.contains("togli audio") || norm.contains("metti muto")) {
+            return AutoMessage.VoiceVolumeCommand(action = "MUTE")
+        }
+        if (norm.contains("riattiva l audio") || norm.contains("riattiva audio") || norm.contains("togli il muto") || norm.contains("togli muto")) {
+            return AutoMessage.VoiceVolumeCommand(action = "UNMUTE")
+        }
+        if (norm.contains("alza il volume") || norm.contains("alza volume") || norm.contains("alza un po il volume") ||
+            norm.contains("volume su") || norm == "piu alto"
+        ) {
+            return AutoMessage.VoiceVolumeCommand(action = "UP")
+        }
+        if (norm.contains("abbassa il volume") || norm.contains("abbassa volume") ||
+            norm.contains("volume giu") || norm == "meno alto"
+        ) {
+            return AutoMessage.VoiceVolumeCommand(action = "DOWN")
+        }
+        return null
+    }
+
+    private fun normalizeVoiceText(raw: String): String {
+        val decomposed = Normalizer.normalize(raw.lowercase(Locale.ITALIAN), Normalizer.Form.NFD)
+        return decomposed
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace("'", " ")
+            .replace(Regex("[^a-z0-9%\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun stopSpeechRecognizer() {
@@ -439,24 +644,21 @@ class PhoneRemoteMicStreamer(
         runCatching { audioManager.requestAudioFocus(request) }
     }
 
-    private fun pauseMusicIfPlaying() {
-        runCatching {
-            if (audioManager.isMusicActive) {
-                pausedMusicForSpeech = true
+    private fun pauseMusicForVoice() {
+        if (!MediaBridgeListener.pauseActiveMedia()) {
+            runCatching {
                 audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
                 audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
-            } else {
-                pausedMusicForSpeech = false
             }
         }
     }
 
-    private fun resumeMusicIfPaused() {
-        if (!pausedMusicForSpeech) return
-        pausedMusicForSpeech = false
-        runCatching {
-            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
-            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+    private fun resumeMusicAfterVoice() {
+        if (!MediaBridgeListener.playActiveMedia()) {
+            runCatching {
+                audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+                audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+            }
         }
     }
 
@@ -605,5 +807,7 @@ class PhoneRemoteMicStreamer(
     companion object {
         private const val SAMPLE_RATE_HZ: Int = 16_000
         private const val FRAME_SHORTS: Int = 2048
+        private const val RESUME_MUSIC_DELAY_MS: Long = 350L
+        private const val VOICE_SESSION_WATCHDOG_MS: Long = 10_000L
     }
 }

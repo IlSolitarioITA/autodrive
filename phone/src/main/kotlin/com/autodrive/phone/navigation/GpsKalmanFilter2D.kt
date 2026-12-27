@@ -202,7 +202,7 @@ class GpsKalmanFilter2D {
 
     companion object {
         private const val LAT_METERS_PER_DEG: Double = 111_320.0
-        private const val MAX_ACCURACY_METERS: Float = 25f
+        private const val MAX_ACCURACY_METERS: Float = 22f
         private const val MAX_PLAUSIBLE_SPEED_MPS: Double = 70.0 // 252 km/h impossible jump guard
         private const val BEARING_FREEZE_SPEED_MPS: Float = 2.0f // ~7.2 km/h
         private const val BEARING_INTERP_ALPHA: Float = 0.55f

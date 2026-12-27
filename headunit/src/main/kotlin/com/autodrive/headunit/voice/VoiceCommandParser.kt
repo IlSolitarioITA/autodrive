@@ -56,6 +56,10 @@ sealed interface VoiceIntent {
         override val spokenConfirmation: String,
     ) : VoiceIntent
 
+    data class VolumeHandledByPhone(
+        override val spokenConfirmation: String,
+    ) : VoiceIntent
+
     data class Unknown(
         val rawTranscript: String,
         override val spokenConfirmation: String = "Non ho capito il comando",
@@ -185,40 +189,54 @@ object VoiceCommandParser {
             )
         }
 
-        if (text.contains("alza volume") || text.contains("alza il volume")) {
-            return VoiceIntent.Media(
-                command = AutoMessage.MediaCommand(action = MediaAction.VOLUME_UP),
-                spokenConfirmation = "Volume alzato",
-            )
+        if (text.contains("alza volume") || text.contains("alza il volume") ||
+            text.contains("alza un po") || text.contains("volume su") || text == "piu alto"
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Volume alzato")
         }
 
-        if (text.contains("abbassa volume") || text.contains("abbassa il volume")) {
-            return VoiceIntent.Media(
-                command = AutoMessage.MediaCommand(action = MediaAction.VOLUME_DOWN),
-                spokenConfirmation = "Volume abbassato",
-            )
+        if (text.contains("abbassa volume") || text.contains("abbassa il volume") ||
+            text.contains("volume giu") || text == "meno alto"
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Volume abbassato")
+        }
+
+        if (text.contains("volume al massimo") || text.contains("volume massimo")) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Volume al massimo")
+        }
+
+        if (text == "muta" || text == "silenzia" || text.contains("togli l audio") || text.contains("togli l'audio")) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Audio disattivato")
+        }
+
+        if (text.contains("riattiva l audio") || text.contains("riattiva l'audio") || text.contains("togli il muto")) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Audio riattivato")
+        }
+
+        if (Regex("""(?:volume|imposta volume|metti il volume)\s+(?:a|al)\s+\d+""").containsMatchIn(text)) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Volume aggiornato")
         }
 
         if (text == "avanti" ||
+            text == "salta" ||
             text.contains("prossima") ||
             text.contains("cambia canzone") ||
             text.contains("canzone successiva") ||
-            text.contains("brano successivo")
+            text.contains("brano successivo") ||
+            text.contains("salta canzone") ||
+            text.contains("salta brano")
         ) {
-            return VoiceIntent.Media(
-                command = AutoMessage.MediaCommand(action = MediaAction.NEXT),
-                spokenConfirmation = "Brano successivo",
-            )
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Brano successivo")
         }
 
         if (text == "indietro" ||
+            text == "ricomincia" ||
             text.contains("precedente") ||
-            text.contains("torna indietro")
+            text.contains("torna indietro") ||
+            text.contains("ricomincia canzone") ||
+            text.contains("ricomincia brano")
         ) {
-            return VoiceIntent.Media(
-                command = AutoMessage.MediaCommand(action = MediaAction.PREV),
-                spokenConfirmation = "Brano precedente",
-            )
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Brano precedente")
         }
 
         if (text == "pausa" ||
@@ -235,10 +253,9 @@ object VoiceCommandParser {
             )
         }
 
-        // 5. Music search & play ("metti [canzone]", "riproduci [canzone]", "suona [canzone]")
+        // 5. Music search & play ("metti [canzone]", "riproduci [canzone]", "fai partire [canzone]", "cerca canzone [titolo]")
         extractMusicQuery(text)?.let { songQuery ->
-            return VoiceIntent.PlayMusicQuery(
-                query = songQuery,
+            return VoiceIntent.VolumeHandledByPhone(
                 spokenConfirmation = "Riproduco $songQuery",
             )
         }
@@ -248,6 +265,11 @@ object VoiceCommandParser {
 
     private fun extractMusicQuery(normalized: String): String? {
         val prefixes = listOf(
+            "cerca la canzone ",
+            "cerca canzone ",
+            "fai partire la canzone ",
+            "fai partire il brano ",
+            "fai partire ",
             "metti la canzone ",
             "riproduci la canzone ",
             "metti il brano ",

@@ -31,6 +31,14 @@ class PhoneVolumeController(
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
+    @Volatile
+    var headunitVolumeLevel: Int = 0
+        private set
+
+    @Volatile
+    var headunitMaxVolume: Int = 15
+        private set
+
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == VOLUME_CHANGED_ACTION) {
@@ -55,8 +63,13 @@ class PhoneVolumeController(
 
         scope.launch {
             connector.incomingMessages.collect { message ->
-                if (message is AutoMessage.SetVolume) {
-                    applyVolume(message.level)
+                when (message) {
+                    is AutoMessage.SetVolume -> applyVolume(message.level)
+                    is AutoMessage.VolumeState -> {
+                        headunitMaxVolume = message.max.coerceAtLeast(1)
+                        headunitVolumeLevel = message.level.coerceIn(0, headunitMaxVolume)
+                    }
+                    else -> Unit
                 }
             }
         }

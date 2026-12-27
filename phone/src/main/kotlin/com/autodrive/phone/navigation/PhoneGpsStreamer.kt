@@ -185,24 +185,25 @@ class PhoneGpsStreamer(
         isStreaming = true
 
         scope.launch(Dispatchers.Main) {
-            // Priority 1: Direct hardware GPS_PROVIDER for zero batching & instant Doppler speed.
-            val directGpsStarted = startDirectPlatformGps()
-            if (directGpsStarted) {
-                usingFusedClient = false
+            // Priority 1: FusedLocationProviderClient (fuses GPS + Galileo/GLONASS + IMU hardware for smooth, bounce-free fixes).
+            val fusedStarted = fusedClient?.let { client ->
+                runCatching {
+                    val req = FusedLocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, INTERVAL_MS)
+                        .setGranularity(Granularity.GRANULARITY_FINE)
+                        .setMinUpdateIntervalMillis(MIN_UPDATE_INTERVAL_MS)
+                        .setMaxUpdateDelayMillis(0L)
+                        .build()
+                    client.requestLocationUpdates(req, fusedCallback, Looper.getMainLooper())
+                    true
+                }.getOrDefault(false)
+            } ?: false
+
+            if (fusedStarted) {
+                usingFusedClient = true
             } else {
-                // Priority 2: Fallback to high-accuracy FusedLocationProviderClient.
-                val fusedStarted = fusedClient?.let { client ->
-                    runCatching {
-                        val req = FusedLocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, INTERVAL_MS)
-                            .setGranularity(Granularity.GRANULARITY_FINE)
-                            .setMinUpdateIntervalMillis(MIN_UPDATE_INTERVAL_MS)
-                            .setMaxUpdateDelayMillis(0L)
-                            .build()
-                        client.requestLocationUpdates(req, fusedCallback, Looper.getMainLooper())
-                        true
-                    }.getOrDefault(false)
-                } ?: false
-                usingFusedClient = fusedStarted
+                // Priority 2: Fallback to direct platform GPS_PROVIDER if Play Services FusedLocation is unavailable.
+                usingFusedClient = false
+                startDirectPlatformGps()
             }
         }
     }
@@ -252,8 +253,8 @@ class PhoneGpsStreamer(
     }
 
     companion object {
-        private const val INTERVAL_MS: Long = 250L
-        private const val MIN_UPDATE_INTERVAL_MS: Long = 200L
+        private const val INTERVAL_MS: Long = 500L
+        private const val MIN_UPDATE_INTERVAL_MS: Long = 350L
         private const val MIN_DISTANCE_M: Float = 0f
         private const val ZERO_SPEED_THRESHOLD_MPS: Float = 0.8f // ~2.9 km/h anti-jitter floor
         private const val MAX_FIX_AGE_NANOS: Long = 2_000_000_000L // 2000ms

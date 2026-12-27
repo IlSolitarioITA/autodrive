@@ -226,6 +226,7 @@ class MediaBridgeListener :
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         runtime = PhoneRuntime.getInstance(applicationContext)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         mediaSessionManager =
@@ -256,6 +257,7 @@ class MediaBridgeListener :
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         _listenerConnected.value = false
         unregisterCarBluetoothReceiver()
         unregisterMediaSessionListener()
@@ -1667,5 +1669,61 @@ class MediaBridgeListener :
 
         private val _listenerConnected = MutableStateFlow(false)
         val listenerConnected: StateFlow<Boolean> = _listenerConnected.asStateFlow()
+
+        @Volatile
+        private var activeInstance: MediaBridgeListener? = null
+
+        fun isActiveMediaPlaying(): Boolean {
+            return runCatching {
+                activeInstance?.activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
+            }.getOrDefault(false)
+        }
+
+        fun pauseActiveMedia(): Boolean {
+            val controller = activeInstance?.activeController ?: return false
+            return runCatching {
+                controller.transportControls?.pause()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun playActiveMedia(): Boolean {
+            val controller = activeInstance?.activeController ?: return false
+            return runCatching {
+                controller.transportControls?.play()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun skipToNextActiveMedia(): Boolean {
+            val instance = activeInstance ?: return false
+            val controller = instance.activeController ?: return false
+            return runCatching {
+                controller.transportControls?.skipToNext()
+                instance.scheduleTrackChangeMetadataRechecks()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun skipToPreviousActiveMedia(): Boolean {
+            val instance = activeInstance ?: return false
+            val controller = instance.activeController ?: return false
+            return runCatching {
+                controller.transportControls?.skipToPrevious()
+                instance.scheduleTrackChangeMetadataRechecks()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun searchAndPlayMusicFromVoice(query: String): Boolean {
+            val instance = activeInstance ?: return false
+            val clean = query.trim()
+            if (clean.isEmpty()) return false
+            instance.scope.launch {
+                instance.handleSearchAndPlayMusic(clean)
+                instance.scheduleTrackChangeMetadataRechecks()
+            }
+            return true
+        }
     }
 }

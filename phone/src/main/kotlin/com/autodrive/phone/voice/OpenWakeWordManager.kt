@@ -501,6 +501,8 @@ class OpenWakeWordManager(
         restartJob?.cancel()
         restartJob = scope.launch {
             delay(RESTART_DELAY_MS)
+            // Ensure previous listen loop is fully stopped so mel/embedding buffers and AudioRecord start fresh.
+            stopListeningInternal()
             evaluateLifecycle()
         }
     }
@@ -579,7 +581,7 @@ class OpenWakeWordManager(
         private const val EMBEDDING_DIM: Int = 96
         private const val EMBEDDING_WINDOW_SIZE: Int = 16
         private const val COOLDOWN_MS: Long = 2_000L
-        private const val RESTART_DELAY_MS: Long = 500L
+        private const val RESTART_DELAY_MS: Long = 600L
         private const val ZERO_STREAM_THRESHOLD_FRAMES: Int = 38 // ~3.04s of all-zero 80ms frames
         private const val ZERO_STREAM_LOG_COOLDOWN_MS: Long = 60_000L
 

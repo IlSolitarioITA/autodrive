@@ -16,6 +16,7 @@ import android.util.Base64
 import com.autodrive.headunit.data.HeadunitPreferences
 import com.autodrive.headunit.data.VolumeControlTarget
 import com.autodrive.headunit.network.AutoDriveServer
+import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.MediaLibraryItem
@@ -26,6 +27,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,7 +75,7 @@ class HeadunitMediaRepository(
     private var lastTrackKey: String = ""
 
     @Volatile
-    private var volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH
+    private var volumeControlTarget: VolumeControlTarget = VolumeControlTarget.LOCAL_TABLET
 
     @Volatile
     private var phoneVolume: Int = 8
@@ -80,10 +83,17 @@ class HeadunitMediaRepository(
     @Volatile
     private var phoneMaxVolume: Int = 15
 
+    @Volatile
+    private var volumeBeforeMute: Int? = null
+
+    private val localVolumeController = AutoCalibratingVolumeController(appContext) { currentVol, maxVol ->
+        onLocalAutoCalibratedVolumeChanged(currentVol, maxVol)
+    }
+
     private val _mediaState = MutableStateFlow(
         HeadunitMediaUiState(
-            volume = readLocalVolume(),
-            maxVolume = readLocalMaxVolume(),
+            volume = localVolumeController.readVolume(),
+            maxVolume = localVolumeController.readMaxVolume(),
         ),
     )
     val mediaState: StateFlow<HeadunitMediaUiState> = _mediaState.asStateFlow()
@@ -91,24 +101,7 @@ class HeadunitMediaRepository(
     private val _libraryState = MutableStateFlow(MediaLibraryUiState())
     val libraryState: StateFlow<MediaLibraryUiState> = _libraryState.asStateFlow()
 
-    private val volumeReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == VOLUME_CHANGED_ACTION) {
-                syncLocalVolumeToState()
-            }
-        }
-    }
-
-    private val volumeContentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) {
-            super.onChange(selfChange)
-            syncLocalVolumeToState()
-        }
-    }
-
     init {
-        registerLocalVolumeObservers()
-
         scope.launch {
             preferences.settings.collect { settings ->
                 val changed = volumeControlTarget != settings.volumeControlTarget
@@ -120,10 +113,29 @@ class HeadunitMediaRepository(
         }
 
         scope.launch {
+            server.connectionState
+                .map { it.status == ServerStatus.CONNECTED }
+                .distinctUntilChanged()
+                .collect { connected ->
+                    if (connected) {
+                        pushHeadunitVolumeStateToPhone(
+                            localVolumeController.readVolume(),
+                            localVolumeController.readMaxVolume(),
+                        )
+                    }
+                }
+        }
+
+        scope.launch {
             server.incomingMessages.collect { message ->
                 when (message) {
                     is AutoMessage.MediaState -> applyIncomingMediaState(message)
                     is AutoMessage.VolumeState -> applyIncomingVolumeState(message)
+                    is AutoMessage.SetVolume -> {
+                        val (vol, max) = localVolumeController.setVolume(message.level)
+                        pushHeadunitVolumeStateToPhone(vol, max)
+                    }
+                    is AutoMessage.VoiceVolumeCommand -> handleVoiceVolumeCommand(message)
                     is AutoMessage.MediaLibraryResponse -> applyIncomingMediaLibrary(message)
                     else -> Unit
                 }
@@ -131,40 +143,7 @@ class HeadunitMediaRepository(
         }
     }
 
-    private fun registerLocalVolumeObservers() {
-        val filter = IntentFilter(VOLUME_CHANGED_ACTION)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appContext.registerReceiver(volumeReceiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                @Suppress("UnspecifiedRegisterReceiverFlag")
-                appContext.registerReceiver(volumeReceiver, filter)
-            }
-        }
-        runCatching {
-            appContext.contentResolver.registerContentObserver(
-                Settings.System.CONTENT_URI,
-                true,
-                volumeContentObserver,
-            )
-        }
-    }
-
-    private fun readLocalVolume(): Int {
-        return runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }
-            .getOrDefault(0)
-            .coerceAtLeast(0)
-    }
-
-    private fun readLocalMaxVolume(): Int {
-        return runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
-            .getOrDefault(15)
-            .coerceAtLeast(1)
-    }
-
-    private fun syncLocalVolumeToState() {
-        val currentVol = readLocalVolume()
-        val maxVol = readLocalMaxVolume()
+    private fun onLocalAutoCalibratedVolumeChanged(currentVol: Int, maxVol: Int) {
         if (volumeControlTarget == VolumeControlTarget.LOCAL_TABLET) {
             _mediaState.update { state ->
                 if (state.volume == currentVol && state.maxVolume == maxVol) {
@@ -174,7 +153,55 @@ class HeadunitMediaRepository(
                 }
             }
         }
+        pushHeadunitVolumeStateToPhone(currentVol, maxVol)
     }
+
+    private fun handleVoiceVolumeCommand(cmd: AutoMessage.VoiceVolumeCommand) {
+        val maxVol = localVolumeController.readMaxVolume().coerceAtLeast(1)
+        val curVol = localVolumeController.readVolume()
+        val step = kotlin.math.max(1, kotlin.math.round(maxVol * 0.15f).toInt())
+
+        val target = when (cmd.action.uppercase()) {
+            "UP" -> (curVol + step).coerceIn(0, maxVol)
+            "DOWN" -> (curVol - step).coerceIn(0, maxVol)
+            "MAX" -> maxVol
+            "MUTE" -> {
+                if (curVol > 0) volumeBeforeMute = curVol
+                0
+            }
+            "UNMUTE" -> {
+                val restored = volumeBeforeMute?.takeIf { it > 0 } ?: kotlin.math.max(1, maxVol / 3)
+                volumeBeforeMute = null
+                restored.coerceIn(0, maxVol)
+            }
+            "SET" -> {
+                val rawVal = cmd.value ?: return
+                if (cmd.isPercent) {
+                    kotlin.math.round((rawVal.coerceIn(0, 100) / 100f) * maxVol).toInt().coerceIn(0, maxVol)
+                } else {
+                    rawVal.coerceIn(0, maxVol)
+                }
+            }
+            else -> return
+        }
+
+        val (finalVol, finalMax) = localVolumeController.setVolume(target)
+        _mediaState.update { state ->
+            state.copy(volume = finalVol, maxVolume = finalMax)
+        }
+        pushHeadunitVolumeStateToPhone(finalVol, finalMax)
+    }
+
+    private fun pushHeadunitVolumeStateToPhone(currentVol: Int, maxVol: Int) {
+        if (server.connectionState.value.status != ServerStatus.CONNECTED) return
+        scope.launch {
+            server.send(AutoMessage.VolumeState(level = currentVol, max = maxVol))
+        }
+    }
+
+    private fun readLocalVolume(): Int = localVolumeController.readVolume()
+
+    private fun readLocalMaxVolume(): Int = localVolumeController.readMaxVolume()
 
     private fun syncActiveVolumeToState() {
         val (vol, max) = if (volumeControlTarget == VolumeControlTarget.PHONE_BLUETOOTH) {
@@ -374,36 +401,7 @@ class HeadunitMediaRepository(
             return
         }
 
-        val maxVol = readLocalMaxVolume()
-        val clamped = level.coerceIn(0, maxVol)
-        val before = readLocalVolume()
-        if (clamped != before) {
-            runCatching {
-                audioManager.setStreamVolume(
-                    AudioManager.STREAM_MUSIC,
-                    clamped,
-                    AudioManager.FLAG_SHOW_UI,
-                )
-            }
-            // Fallback for car headunit MCUs that ignore direct setStreamVolume calls:
-            // step the volume using adjustStreamVolume with FLAG_SHOW_UI.
-            val afterSet = readLocalVolume()
-            if (afterSet != clamped) {
-                val diff = clamped - afterSet
-                val direction = if (diff > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                val steps = kotlin.math.abs(diff).coerceAtMost(maxVol)
-                repeat(steps) {
-                    runCatching {
-                        audioManager.adjustStreamVolume(
-                            AudioManager.STREAM_MUSIC,
-                            direction,
-                            AudioManager.FLAG_SHOW_UI,
-                        )
-                    }
-                }
-            }
-        }
-        val finalVol = readLocalVolume().takeIf { it == clamped } ?: clamped
+        val (finalVol, maxVol) = localVolumeController.setVolume(level)
         _mediaState.update { state ->
             if (state.volume == finalVol && state.maxVolume == maxVol) {
                 state

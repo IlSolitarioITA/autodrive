@@ -315,6 +315,14 @@ sealed interface AutoMessage {
     ) : AutoMessage
 
     @Serializable
+    @SerialName("voice_volume_command")
+    data class VoiceVolumeCommand(
+        val action: String, // UP, DOWN, SET, MAX, MUTE, UNMUTE
+        val value: Int? = null,
+        val isPercent: Boolean = false,
+    ) : AutoMessage
+
+    @Serializable
     @SerialName("request_media_library")
     data class RequestMediaLibrary(
         val parentId: String? = null,

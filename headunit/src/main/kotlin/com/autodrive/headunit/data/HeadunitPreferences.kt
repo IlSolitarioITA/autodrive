@@ -48,7 +48,7 @@ data class HeadunitSettings(
     val btMusicActivity: String = "",
     val mcuUnlockMode: McuAudioUnlockMode = McuAudioUnlockMode.AUTO,
     val mapThemeMode: MapThemePreference = MapThemePreference.AUTO,
-    val volumeControlTarget: VolumeControlTarget = VolumeControlTarget.PHONE_BLUETOOTH,
+    val volumeControlTarget: VolumeControlTarget = VolumeControlTarget.LOCAL_TABLET,
     val voiceMicSource: VoiceMicSource = VoiceMicSource.SMARTPHONE,
     val hostMode: WifiHostMode = WifiHostMode.WIFI_DIRECT,
     val wakeWordEnabled: Boolean = false,
@@ -81,7 +81,7 @@ class HeadunitPreferences(private val context: Context) {
             ?: MapThemePreference.AUTO
         val volumeTargetName = prefs[Keys.VOLUME_CONTROL_TARGET]
         val volumeControlTarget = VolumeControlTarget.entries.firstOrNull { it.name == volumeTargetName }
-            ?: VolumeControlTarget.PHONE_BLUETOOTH
+            ?: VolumeControlTarget.LOCAL_TABLET
         val voiceMicName = prefs[Keys.VOICE_MIC_SOURCE]
         val voiceMicSource = VoiceMicSource.entries.firstOrNull { it.name == voiceMicName }
             ?: VoiceMicSource.SMARTPHONE

@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -66,6 +67,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -157,11 +159,14 @@ private const val INCIDENTS_CIRCLE_LAYER_ID = "autodrive-incidents-circle-layer"
 private const val INCIDENTS_LABEL_LAYER_ID = "autodrive-incidents-label-layer"
 private const val CAR_PUCK_SOURCE_ID = "autodrive-car-puck-source"
 private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
-private const val GPS_MAX_ACCURACY_METERS = 25f
+private const val GPS_MAX_ACCURACY_METERS = 22f
 private const val GPS_SMOOTH_ALPHA = 0.35
 private const val BEARING_SMOOTH_ALPHA = 0.30f
+private const val FREE_DRIVE_BEARING_FREEZE_MPS = 3.0f // ~10.8 km/h
+private const val CAMERA_BEARING_FRAME_ALPHA = 0.10f // smooth per-frame circular camera bearing filter
 private const val HIGHWAY_NO_SMOOTH_SPEED_MPS = 2.78f // ~10 km/h
-private const val DEAD_RECKONING_MAX_MS = 1_000L // max 1.0s linear interpolation between fixes
+private const val LERP_DURATION_MS = 450L // smooth 450ms interpolation from visual pos to new fix
+private const val TUNNEL_DEAD_RECKONING_TRIGGER_MS = 1_500L // enter tunnel dead-reckoning only after 1.5s without fix
 private const val TUNNEL_DEAD_RECKONING_MAX_MS = 90_000L // max 90s extended tunnel dead-reckoning along route
 private const val TUNNEL_MIN_SPEED_MPS = 5.5f // ~20 km/h
 private const val TUNNEL_REALIGN_ANIM_MS = 400
@@ -172,7 +177,12 @@ private const val AUTO_NIGHT_BRIGHTNESS = 0.28f
 private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
 private const val CAMERA_ANIM_DURATION_MS = 250
 private const val MANUAL_PAN_REALIGN_MS = 8_000L
-private const val ROAD_SNAP_MAX_METERS = 25.0
+private const val ROAD_SNAP_MAX_METERS = 35.0
+private const val DOUBLE_TAP_MIN_MS = 60L
+private const val DOUBLE_TAP_MAX_MS = 320L
+private const val DOUBLE_TAP_COOLDOWN_MS = 650L
+private const val DOUBLE_TAP_MAX_DIST_DP = 56f
+private const val DOUBLE_TAP_DRAG_SLOP_DP = 16f
 
 /**
  * Plain non-Compose state holder for zero-overhead native MapLibre puck & camera updates.
@@ -185,7 +195,16 @@ private class NativeMapTracker(
 ) {
     @Volatile var lastLat: Double? = initialLat
     @Volatile var lastLon: Double? = initialLon
+    @Volatile var renderLat: Double? = initialLat
+    @Volatile var renderLon: Double? = initialLon
+    @Volatile var lerpStartLat: Double? = initialLat
+    @Volatile var lerpStartLon: Double? = initialLon
+    @Volatile var lerpTargetLat: Double? = initialLat
+    @Volatile var lerpTargetLon: Double? = initialLon
+    @Volatile var lerpStartElapsedMs: Long = 0L
     @Volatile var currentBearing: Float = 0f
+    @Volatile var cameraBearing: Float = 0f
+    @Volatile var hasCameraBearing: Boolean = false
     @Volatile var anchorLat: Double? = initialLat
     @Volatile var anchorLon: Double? = initialLon
     @Volatile var anchorSpeedMps: Float = 0f
@@ -569,52 +588,38 @@ fun CoolwalkMapPanel(
         durationMs: Int = CAMERA_ANIM_DURATION_MS,
         notifyNavState: Boolean = true,
     ) {
-        // Discard inaccurate fixes (> 25m).
+        // Discard inaccurate fixes (> 22m).
         if (hasAccuracy && accuracy > GPS_MAX_ACCURACY_METERS) {
             return
         }
 
-        // Disable ALL smoothing above 10 km/h (2.78 m/s) for zero highway lag.
-        val isMovingFast = speedMps > HIGHWAY_NO_SMOOTH_SPEED_MPS
-        val prevLat = nativeTracker.lastLat
-        val prevLon = nativeTracker.lastLon
-        val smoothLat = if (!isMovingFast && prevLat != null) {
-            prevLat + GPS_SMOOTH_ALPHA * (latitude - prevLat)
+        // Rigorous Snap-to-Road (< 35m) when a navigation route is active:
+        // lock puck directly to the polyline and use the road segment bearing (zero lateral jitter).
+        val activeRoute = nativeTracker.latestActiveRoute
+        val snappedRouteMatch = if (activeRoute != null && activeRoute.geometry.size >= 2) {
+            snapToRouteWithBearing(latitude, longitude, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
         } else {
-            latitude
-        }
-        val smoothLon = if (!isMovingFast && prevLon != null) {
-            prevLon + GPS_SMOOTH_ALPHA * (longitude - prevLon)
-        } else {
-            longitude
+            null
         }
 
-        // Direct bearing above 10 km/h; light circular smoothing at low speeds (> 1.5 m/s).
-        if (hasBearing && speedMps > 1.5f) {
-            nativeTracker.currentBearing = if (isMovingFast) {
-                bearing
-            } else {
-                smoothBearing(nativeTracker.currentBearing, bearing, BEARING_SMOOTH_ALPHA)
+        val displayLat: Double
+        val displayLon: Double
+        if (snappedRouteMatch != null) {
+            displayLat = snappedRouteMatch.first
+            displayLon = snappedRouteMatch.second
+            nativeTracker.currentBearing = snappedRouteMatch.third
+        } else {
+            displayLat = latitude
+            displayLon = longitude
+            // Free drive: freeze bearing below 3.0 m/s (~11 km/h) so the map never spins at low speeds.
+            if (hasBearing && speedMps >= FREE_DRIVE_BEARING_FREEZE_MPS) {
+                nativeTracker.currentBearing = bearing
             }
         }
 
-        // Latency compensation: project forward along bearing by speedMps * 0.12s so the puck
-        // is synchronized with real-world intersections even after WebSocket transport.
-        val (compensatedLat, compensatedLon) = if (speedMps > 2.0f && (hasBearing || nativeTracker.currentBearing != 0f)) {
-            val leadMeters = speedMps * ESTIMATED_LATENCY_SEC
-            val rad = Math.toRadians(nativeTracker.currentBearing.toDouble())
-            val lonScale = 111_320.0 * cos(Math.toRadians(smoothLat)).coerceAtLeast(0.01)
-            (smoothLat + (leadMeters * cos(rad)) / 111_320.0) to (smoothLon + (leadMeters * sin(rad)) / lonScale)
-        } else {
-            smoothLat to smoothLon
-        }
-
-        // Snap-to-route (< 25m) when a navigation route is active.
-        val activeRoute = nativeTracker.latestActiveRoute
-        val (displayLat, displayLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
-            snapToRouteIfClose(compensatedLat, compensatedLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
-        } else {
-            compensatedLat to compensatedLon
+        if (!nativeTracker.hasCameraBearing) {
+            nativeTracker.cameraBearing = nativeTracker.currentBearing
+            nativeTracker.hasCameraBearing = true
         }
 
         val wasInTunnel = nativeTracker.isTunnelDeadReckoning
@@ -623,8 +628,17 @@ fun CoolwalkMapPanel(
             isTunnelEstimatedGps = false
         }
 
-        val desiredZoom = targetDrivingZoom(speedMps)
-        nativeTracker.smoothedZoom = nativeTracker.smoothedZoom + (desiredZoom - nativeTracker.smoothedZoom) * 0.25
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val isFirstFix = nativeTracker.renderLat == null || nativeTracker.renderLon == null
+        nativeTracker.lerpStartLat = if (isFirstFix) displayLat else nativeTracker.renderLat
+        nativeTracker.lerpStartLon = if (isFirstFix) displayLon else nativeTracker.renderLon
+        nativeTracker.lerpTargetLat = displayLat
+        nativeTracker.lerpTargetLon = displayLon
+        nativeTracker.lerpStartElapsedMs = nowElapsed
+        if (isFirstFix) {
+            nativeTracker.renderLat = displayLat
+            nativeTracker.renderLon = displayLon
+        }
 
         nativeTracker.lastLat = displayLat
         nativeTracker.lastLon = displayLon
@@ -632,13 +646,14 @@ fun CoolwalkMapPanel(
         nativeTracker.anchorLon = displayLon
         nativeTracker.anchorSpeedMps = speedMps
         nativeTracker.anchorBearingDeg = nativeTracker.currentBearing
-        nativeTracker.anchorElapsedMs = SystemClock.elapsedRealtime()
+        nativeTracker.anchorElapsedMs = nowElapsed
         if (notifyNavState) {
             onUpdateGpsLocation(displayLat, displayLon)
         }
 
+        // First fix or tunnel exit: position immediately / animate smoothly; normal driving uses 60fps lerp.
         val map = mapRef
-        if (map != null && isMapSafe()) {
+        if ((isFirstFix || wasInTunnel) && map != null && isMapSafe()) {
             mainHandler.post {
                 if (!isMapSafe()) return@post
                 runCatching {
@@ -646,16 +661,17 @@ fun CoolwalkMapPanel(
                     if (style != null && style.isFullyLoaded) {
                         renderSnappedCarPuck(style, displayLat, displayLon, activeRoute != null)
                     }
-                    // Smooth 400ms realignment when exiting a tunnel; direct moveCamera() otherwise for zero lag.
                     if (nativeTracker.isTrackingGps) {
                         val mode = nativeTracker.orientationMode
                         val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
-                        val targetBearing = if (mode == MapOrientationMode.HEADING_UP) nativeTracker.currentBearing.toDouble() else 0.0
+                        val targetBearing = if (mode == MapOrientationMode.HEADING_UP) nativeTracker.cameraBearing.toDouble() else 0.0
+                        val desiredZoom = targetDrivingZoom(speedMps)
+                        nativeTracker.smoothedZoom = desiredZoom
                         val padding = drivingCameraPadding(mode)
                         val camUpdate = CameraUpdateFactory.newCameraPosition(
                             CameraPosition.Builder()
                                 .target(LatLng(displayLat, displayLon))
-                                .zoom(nativeTracker.smoothedZoom)
+                                .zoom(desiredZoom)
                                 .tilt(targetTilt)
                                 .bearing(targetBearing)
                                 .padding(padding)
@@ -703,7 +719,8 @@ fun CoolwalkMapPanel(
         )
     }
 
-    // Native Choreographer 30-60fps linear dead-reckoning loop OUTSIDE Compose (zero recompositions).
+    // Native Choreographer 60fps smooth lerp (450ms) + circular camera bearing smoothing (alpha=0.10)
+    // + tunnel dead-reckoning ONLY if no fix arrives for > 1.5s. Zero Compose recompositions.
     DisposableEffect(Unit) {
         val choreographer = Choreographer.getInstance()
         val frameCallback = object : Choreographer.FrameCallback {
@@ -718,83 +735,90 @@ fun CoolwalkMapPanel(
                     isMapSafe() &&
                     baseLat != null &&
                     baseLon != null &&
-                    startMs > 0L &&
-                    speed > HIGHWAY_NO_SMOOTH_SPEED_MPS
+                    startMs > 0L
                 ) {
-                    val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val elapsedSinceFixMs = (nowElapsed - startMs).coerceAtLeast(0L)
                     val activeRoute = nativeTracker.latestActiveRoute
-                    val isNormalInterpolation = elapsedMs in 1..DEAD_RECKONING_MAX_MS
-                    val isTunnelMode = elapsedMs in (DEAD_RECKONING_MAX_MS + 1)..TUNNEL_DEAD_RECKONING_MAX_MS &&
+                    val isTunnelMode = elapsedSinceFixMs > TUNNEL_DEAD_RECKONING_TRIGGER_MS &&
+                        elapsedSinceFixMs <= TUNNEL_DEAD_RECKONING_MAX_MS &&
                         activeRoute != null &&
                         activeRoute.geometry.size >= 2 &&
                         speed > TUNNEL_MIN_SPEED_MPS
 
-                    if (isNormalInterpolation || isTunnelMode) {
-                        val dtSec = elapsedMs / 1000.0
-                        val distMeters = speed * dtSec
+                    var nextLat = nativeTracker.renderLat ?: baseLat
+                    var nextLon = nativeTracker.renderLon ?: baseLon
+                    var targetBearingDeg = nativeTracker.currentBearing
 
-                        val renderLat: Double
-                        val renderLon: Double
-                        val renderBearingDeg: Double
+                    if (isTunnelMode) {
+                        val tunnelDtSec = (elapsedSinceFixMs - TUNNEL_DEAD_RECKONING_TRIGGER_MS) / 1000.0
+                        val distMeters = speed * tunnelDtSec
+                        val along = advanceAlongPolyline(
+                            startLat = baseLat,
+                            startLon = baseLon,
+                            distanceMeters = distMeters,
+                            polyline = activeRoute!!.geometry,
+                        )
+                        nextLat = along.first
+                        nextLon = along.second
+                        targetBearingDeg = along.third.toFloat()
+                        if (!nativeTracker.isTunnelDeadReckoning) {
+                            nativeTracker.isTunnelDeadReckoning = true
+                            isTunnelEstimatedGps = true
+                        }
+                    } else {
+                        if (nativeTracker.isTunnelDeadReckoning && elapsedSinceFixMs > TUNNEL_DEAD_RECKONING_MAX_MS) {
+                            nativeTracker.isTunnelDeadReckoning = false
+                            isTunnelEstimatedGps = false
+                        }
+                        val sLat = nativeTracker.lerpStartLat
+                        val sLon = nativeTracker.lerpStartLon
+                        val tLat = nativeTracker.lerpTargetLat
+                        val tLon = nativeTracker.lerpTargetLon
+                        if (sLat != null && sLon != null && tLat != null && tLon != null) {
+                            val lerpElapsed = (nowElapsed - nativeTracker.lerpStartElapsedMs).coerceAtLeast(0L)
+                            val frac = (lerpElapsed.toDouble() / LERP_DURATION_MS.toDouble()).coerceIn(0.0, 1.0)
+                            nextLat = sLat + (tLat - sLat) * frac
+                            nextLon = sLon + (tLon - sLon) * frac
+                        }
+                    }
 
-                        if (isTunnelMode) {
-                            val along = advanceAlongPolyline(
-                                startLat = baseLat,
-                                startLon = baseLon,
-                                distanceMeters = distMeters,
-                                polyline = activeRoute!!.geometry,
+                    nativeTracker.renderLat = nextLat
+                    nativeTracker.renderLon = nextLon
+
+                    // Strong per-frame circular bearing smoothing (alpha = 0.10f) for silky camera rotation.
+                    val smoothCamBearing = if (nativeTracker.hasCameraBearing) {
+                        smoothBearing(nativeTracker.cameraBearing, targetBearingDeg, CAMERA_BEARING_FRAME_ALPHA)
+                    } else {
+                        targetBearingDeg
+                    }
+                    nativeTracker.cameraBearing = smoothCamBearing
+                    nativeTracker.hasCameraBearing = true
+
+                    runCatching {
+                        val style = map.style
+                        if (style != null && style.isFullyLoaded) {
+                            renderSnappedCarPuck(style, nextLat, nextLon, activeRoute != null)
+                        }
+                        if (nativeTracker.isTrackingGps) {
+                            val mode = nativeTracker.orientationMode
+                            val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
+                            val camBearing = if (mode == MapOrientationMode.HEADING_UP) smoothCamBearing.toDouble() else 0.0
+                            val desiredZoom = targetDrivingZoom(speed)
+                            nativeTracker.smoothedZoom += (desiredZoom - nativeTracker.smoothedZoom) * 0.06
+                            val padding = drivingCameraPadding(mode)
+                            map.moveCamera(
+                                CameraUpdateFactory.newCameraPosition(
+                                    CameraPosition.Builder()
+                                        .target(LatLng(nextLat, nextLon))
+                                        .zoom(nativeTracker.smoothedZoom)
+                                        .tilt(targetTilt)
+                                        .bearing(camBearing)
+                                        .padding(padding)
+                                        .build(),
+                                ),
                             )
-                            renderLat = along.first
-                            renderLon = along.second
-                            renderBearingDeg = along.third
-                            if (!nativeTracker.isTunnelDeadReckoning) {
-                                nativeTracker.isTunnelDeadReckoning = true
-                                isTunnelEstimatedGps = true
-                            }
-                        } else {
-                            val bearingDeg = nativeTracker.anchorBearingDeg
-                            val bearingRad = Math.toRadians(bearingDeg.toDouble())
-                            val lonScale = 111_320.0 * cos(Math.toRadians(baseLat)).coerceAtLeast(0.01)
-                            val predLat = baseLat + (distMeters * cos(bearingRad)) / 111_320.0
-                            val predLon = baseLon + (distMeters * sin(bearingRad)) / lonScale
-                            val snapped = if (activeRoute != null && activeRoute.geometry.size >= 2) {
-                                snapToRouteIfClose(predLat, predLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
-                            } else {
-                                predLat to predLon
-                            }
-                            renderLat = snapped.first
-                            renderLon = snapped.second
-                            renderBearingDeg = bearingDeg.toDouble()
                         }
-
-                        runCatching {
-                            val style = map.style
-                            if (style != null && style.isFullyLoaded) {
-                                renderSnappedCarPuck(style, renderLat, renderLon, activeRoute != null)
-                            }
-                            if (nativeTracker.isTrackingGps) {
-                                val mode = nativeTracker.orientationMode
-                                val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
-                                val targetBearing = if (mode == MapOrientationMode.HEADING_UP) renderBearingDeg else 0.0
-                                val desiredZoom = targetDrivingZoom(speed)
-                                nativeTracker.smoothedZoom += (desiredZoom - nativeTracker.smoothedZoom) * 0.06
-                                val padding = drivingCameraPadding(mode)
-                                map.moveCamera(
-                                    CameraUpdateFactory.newCameraPosition(
-                                        CameraPosition.Builder()
-                                            .target(LatLng(renderLat, renderLon))
-                                            .zoom(nativeTracker.smoothedZoom)
-                                            .tilt(targetTilt)
-                                            .bearing(targetBearing)
-                                            .padding(padding)
-                                            .build(),
-                                    ),
-                                )
-                            }
-                        }
-                    } else if (nativeTracker.isTunnelDeadReckoning && elapsedMs > TUNNEL_DEAD_RECKONING_MAX_MS) {
-                        nativeTracker.isTunnelDeadReckoning = false
-                        isTunnelEstimatedGps = false
                     }
                 }
                 choreographer.postFrameCallback(this)
@@ -900,6 +924,7 @@ fun CoolwalkMapPanel(
                     isAttributionEnabled = false
                     isLogoEnabled = false
                     isCompassEnabled = false
+                    isDoubleTapGesturesEnabled = false
                 }
                 val initialLat = nativeTracker.lastLat ?: navState.currentLat ?: 45.4642
                 val initialLon = nativeTracker.lastLon ?: navState.currentLon ?: 9.1900
@@ -999,6 +1024,79 @@ fun CoolwalkMapPanel(
                 bearingDeg = currentBearing,
                 durationMs = 750,
             )
+        }
+    }
+
+    // Dedicated anti-bump double-tap detector on MapView surface (never intercepts overlay buttons).
+    val currentExpandToggle by rememberUpdatedState(onExpandToggle)
+    DisposableEffect(mapView) {
+        val density = context.resources.displayMetrics.density
+        val maxDragSlopPx = DOUBLE_TAP_DRAG_SLOP_DP * density
+        val maxTapDistPx = DOUBLE_TAP_MAX_DIST_DP * density
+
+        var downX = 0f
+        var downY = 0f
+        var gestureValid = false
+        var lastTapUpMs = 0L
+        var lastTapUpX = 0f
+        var lastTapUpY = 0f
+        var lastToggleMs = 0L
+
+        mapView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (event.pointerCount == 1) {
+                        downX = event.x
+                        downY = event.y
+                        gestureValid = true
+                    } else {
+                        gestureValid = false
+                    }
+                }
+
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    gestureValid = false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (gestureValid) {
+                        val moved = hypot(event.x - downX, event.y - downY)
+                        if (moved > maxDragSlopPx) {
+                            gestureValid = false
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (gestureValid && event.pointerCount == 1) {
+                        val now = SystemClock.elapsedRealtime()
+                        val dt = now - lastTapUpMs
+                        val dist = hypot(event.x - lastTapUpX, event.y - lastTapUpY)
+                        if (lastTapUpMs > 0L &&
+                            dt in DOUBLE_TAP_MIN_MS..DOUBLE_TAP_MAX_MS &&
+                            dist < maxTapDistPx &&
+                            (now - lastToggleMs) >= DOUBLE_TAP_COOLDOWN_MS
+                        ) {
+                            lastToggleMs = now
+                            lastTapUpMs = 0L
+                            currentExpandToggle()
+                        } else {
+                            lastTapUpMs = now
+                            lastTapUpX = event.x
+                            lastTapUpY = event.y
+                        }
+                    }
+                    gestureValid = false
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    gestureValid = false
+                }
+            }
+            false // Allow MapLibre to process single-finger pan and pinch-zoom normally.
+        }
+        onDispose {
+            mapView.setOnTouchListener(null)
         }
     }
 
@@ -2597,19 +2695,20 @@ private fun smoothBearing(previousDeg: Float, targetDeg: Float, alpha: Float): F
     return if (smoothed < 0f) smoothed + 360f else smoothed
 }
 
-private fun snapToRouteIfClose(
+private fun snapToRouteWithBearing(
     lat: Double,
     lon: Double,
     polyline: List<Pair<Double, Double>>,
     maxSnapMeters: Double,
-): Pair<Double, Double> {
-    if (polyline.size < 2) return lat to lon
+): Triple<Double, Double, Float>? {
+    if (polyline.size < 2) return null
     val latScale = 111_320.0
     val lonScale = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.01)
 
     var bestDist = Double.MAX_VALUE
     var bestLat = lat
     var bestLon = lon
+    var bestBearing = 0f
 
     for (i in 0 until polyline.size - 1) {
         val (aLat, aLon) = polyline[i]
@@ -2630,10 +2729,12 @@ private fun snapToRouteIfClose(
             bestDist = dist
             bestLat = aLat + t * (bLat - aLat)
             bestLon = aLon + t * (bLon - aLon)
+            val segBearing = ((Math.toDegrees(atan2(dx, dy)) % 360.0) + 360.0) % 360.0
+            bestBearing = segBearing.toFloat()
         }
     }
 
-    return if (bestDist <= maxSnapMeters) bestLat to bestLon else lat to lon
+    return if (bestDist <= maxSnapMeters) Triple(bestLat, bestLon, bestBearing) else null
 }
 
 private fun renderSnappedCarPuck(
