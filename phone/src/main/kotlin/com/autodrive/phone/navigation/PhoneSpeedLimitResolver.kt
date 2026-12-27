@@ -124,13 +124,21 @@ class PhoneSpeedLimitResolver(
         val current = currentSpeedLimitKmh
         val speedKmh = speedMps * 3.6f
 
-        // Overpass / side-road guard: while cruising steadily above 90 km/h on a highway (>= 100 km/h limit),
-        // ignore abrupt downward jumps (e.g. 130/110 -> 50 or 60 km/h).
+        // Overpass / side-road guard: while cruising steadily at high speed on a fast road (>= 90 km/h limit),
+        // ignore abrupt downward jumps to <= 50 km/h caused by overpasses or parallel urban streets.
         if (current != null &&
-            current >= 100 &&
-            speedKmh > 90f &&
-            candidateKmh <= 60
+            current >= 90 &&
+            speedKmh > 80f &&
+            candidateKmh <= 50
         ) {
+            return
+        }
+
+        // Accept immediately on first valid reading so the sign appears right away.
+        if (current == null) {
+            currentSpeedLimitKmh = candidateKmh
+            pendingLimitKmh = null
+            pendingConfirmCount = 0
             return
         }
 
@@ -180,7 +188,8 @@ class PhoneSpeedLimitResolver(
         speedMps: Float,
     ): Int? {
         return runCatching {
-            val query = "[out:json][timeout:4];way(around:25,$lat,$lon)[\"highway\"][\"maxspeed\"];out tags geom 5;"
+            // Tight 18m radius querying all highway ways so Italian OSM defaults also work when maxspeed is omitted.
+            val query = "[out:json][timeout:4];way(around:18,$lat,$lon)[\"highway\"];out tags geom 8;"
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = "https://overpass-api.de/api/interpreter?data=$encoded"
             val body = executeCellularGet(url)
@@ -188,23 +197,26 @@ class PhoneSpeedLimitResolver(
             val elements = root.optJSONArray("elements") ?: return@runCatching null
 
             var bestLimit: Int? = null
-            var bestAngleDiff = Double.MAX_VALUE
+            var bestDistanceM = Double.MAX_VALUE
             val checkOrientation = speedMps >= 2.0f
 
             for (i in 0 until elements.length()) {
                 val el = elements.optJSONObject(i) ?: continue
                 val tags = el.optJSONObject("tags") ?: continue
-                val limit = parseSpeedLimitString(tags.optString("maxspeed", "")) ?: continue
+                val limit = resolveItalianOsmSpeedLimit(tags) ?: continue
                 val geom = el.optJSONArray("geometry")
 
-                if (checkOrientation && geom != null && geom.length() >= 2) {
-                    val roadBearing = computeClosestSegmentBearing(lat, lon, geom)
-                    if (roadBearing != null) {
-                        val diff = bidirectionalAngleDiff(headingDeg.toDouble(), roadBearing)
-                        // Overpass protection: discard crossing roads differing by > 35°.
-                        if (diff > MAX_ROAD_HEADING_DIFF_DEG) continue
-                        if (diff < bestAngleDiff) {
-                            bestAngleDiff = diff
+                if (geom != null && geom.length() >= 2) {
+                    val closest = computeClosestSegmentDistanceAndBearing(lat, lon, geom)
+                    if (closest != null) {
+                        val (segDistM, roadBearing) = closest
+                        if (checkOrientation) {
+                            val diff = bidirectionalAngleDiff(headingDeg.toDouble(), roadBearing)
+                            // Overpass protection: discard crossing roads differing by > 35°.
+                            if (diff > MAX_ROAD_HEADING_DIFF_DEG) continue
+                        }
+                        if (segDistM < bestDistanceM) {
+                            bestDistanceM = segDistM
                             bestLimit = limit
                         }
                         continue
@@ -218,11 +230,24 @@ class PhoneSpeedLimitResolver(
         }.getOrNull()
     }
 
-    private fun computeClosestSegmentBearing(
+    private fun resolveItalianOsmSpeedLimit(tags: JSONObject): Int? {
+        val rawMaxSpeed = tags.optString("maxspeed", "").trim()
+        if (rawMaxSpeed.isNotBlank()) {
+            parseSpeedLimitString(rawMaxSpeed)?.let { return it }
+        }
+        return when (tags.optString("highway", "").trim().lowercase()) {
+            "motorway" -> 130
+            "trunk" -> 110
+            "residential", "living_street" -> 50
+            else -> null
+        }
+    }
+
+    private fun computeClosestSegmentDistanceAndBearing(
         lat: Double,
         lon: Double,
         geom: org.json.JSONArray,
-    ): Double? {
+    ): Pair<Double, Double>? {
         var bestDist = Double.MAX_VALUE
         var bestBearing: Double? = null
         for (i in 0 until geom.length() - 1) {
@@ -241,7 +266,7 @@ class PhoneSpeedLimitResolver(
                 bestBearing = computeBearingDegrees(lat1, lon1, lat2, lon2)
             }
         }
-        return bestBearing
+        return bestBearing?.let { bestDist to it }
     }
 
     private fun computeBearingDegrees(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -262,6 +287,12 @@ class PhoneSpeedLimitResolver(
     private fun parseSpeedLimitString(raw: String): Int? {
         val clean = raw.trim().uppercase()
         if (clean.isBlank()) return null
+        when (clean) {
+            "IT:URBAN" -> return 50
+            "IT:RURAL" -> return 90
+            "IT:MOTORWAY" -> return 130
+            "IT:TRUNK" -> return 110
+        }
         val match = Regex("""(\d+)""").find(clean) ?: return null
         val num = match.groupValues[1].toIntOrNull() ?: return null
         return if (clean.contains("MPH")) {

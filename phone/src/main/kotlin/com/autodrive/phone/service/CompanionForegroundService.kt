@@ -13,8 +13,10 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.MainActivity
 import com.autodrive.phone.PhoneRuntime
@@ -29,7 +31,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -40,6 +45,7 @@ class CompanionForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
     private lateinit var runtime: PhoneRuntime
     private var autoConnectLoopJob: Job? = null
+    private var wakeWordWakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -63,6 +69,24 @@ class CompanionForegroundService : Service() {
                 }
             }
         }
+
+        // Hold PARTIAL_WAKE_LOCK ONLY while connected to headunit AND wake-word is enabled,
+        // and ensure FOREGROUND_SERVICE_TYPE_MICROPHONE is active before screen turns off.
+        serviceScope.launch {
+            combine(
+                runtime.connector.state.map { it.wsStatus == WsClientStatus.CONNECTED }.distinctUntilChanged(),
+                runtime.preferences.settings.map { it.jarvisWakeWordEnabled }.distinctUntilChanged(),
+            ) { connected, wakeEnabled ->
+                connected && wakeEnabled
+            }.collect { shouldHoldWakeLock ->
+                if (shouldHoldWakeLock) {
+                    acquireWakeWordWakeLock()
+                    startForegroundWithType(buildNotification(runtime.connector.state.value))
+                } else {
+                    releaseWakeWordWakeLock()
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -73,6 +97,7 @@ class CompanionForegroundService : Service() {
                 }
                 autoConnectLoopJob?.cancel()
                 autoConnectLoopJob = null
+                releaseWakeWordWakeLock()
                 runCatching { runtime.proxyServer.stop() }
                 runCatching { runtime.connector.disconnect() }
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -216,10 +241,34 @@ class CompanionForegroundService : Service() {
     override fun onDestroy() {
         autoConnectLoopJob?.cancel()
         autoConnectLoopJob = null
+        releaseWakeWordWakeLock()
         runCatching { runtime.proxyServer.stop() }
         runCatching { runtime.connector.disconnect() }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireWakeWordWakeLock() {
+        runCatching {
+            val current = wakeWordWakeLock
+            if (current != null && current.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoDrive:WakeWordLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            wakeWordWakeLock = wl
+        }
+    }
+
+    private fun releaseWakeWordWakeLock() {
+        runCatching {
+            val current = wakeWordWakeLock
+            if (current != null && current.isHeld) {
+                current.release()
+            }
+        }
+        wakeWordWakeLock = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -243,12 +292,13 @@ class CompanionForegroundService : Service() {
             }
 
             runCatching {
-                startForeground(NOTIFICATION_ID, notification, serviceTypes)
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceTypes)
             }.onFailure {
                 // On Android 14+ background starts, microphone/location FGS types may be restricted;
                 // fall back gracefully to connectedDevice so the service never crashes.
                 runCatching {
-                    startForeground(
+                    ServiceCompat.startForeground(
+                        this,
                         NOTIFICATION_ID,
                         notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,

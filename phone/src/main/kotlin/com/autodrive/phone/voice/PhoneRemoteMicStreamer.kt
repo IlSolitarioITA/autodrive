@@ -11,6 +11,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
@@ -19,7 +20,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Base64
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
@@ -63,6 +66,9 @@ class PhoneRemoteMicStreamer(
 
     @Volatile
     private var speechRecognitionActive: Boolean = false
+
+    @Volatile
+    private var pausedMusicForSpeech: Boolean = false
 
     @Volatile
     var onBeforeSpeechStart: (() -> Unit)? = null
@@ -234,15 +240,18 @@ class PhoneRemoteMicStreamer(
             return
         }
 
-        // Pause/duck music temporarily via transient audio focus while listening.
+        // Pause music + request exclusive transient focus so background audio is muted while listening.
         onBeforeSpeechStart?.invoke()
-        requestTransientDuckFocus()
+        pauseMusicIfPlaying()
+        requestTransientExclusiveFocus()
         speechRecognitionActive = true
         stopStreaming()
 
         scope.launch(Dispatchers.Main) {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 speechRecognitionActive = false
+                abandonTransientDuckFocus()
+                resumeMusicIfPaused()
                 scope.launch {
                     connector.send(
                         AutoMessage.VoiceTranscript(
@@ -253,6 +262,7 @@ class PhoneRemoteMicStreamer(
                     )
                 }
                 resumeWakeStreamIfRequested()
+                onAfterSpeechFinish?.invoke()
                 return@launch
             }
 
@@ -267,6 +277,10 @@ class PhoneRemoteMicStreamer(
 
             if (recognizer == null) {
                 speechRecognitionActive = false
+                abandonTransientDuckFocus()
+                resumeMusicIfPaused()
+                DiagnosticLogger.logError("SPEECH", "createSpeechRecognizer ha restituito null")
+                playSpeechErrorTone()
                 scope.launch {
                     connector.send(
                         AutoMessage.VoiceTranscript(
@@ -277,6 +291,7 @@ class PhoneRemoteMicStreamer(
                     )
                 }
                 resumeWakeStreamIfRequested()
+                onAfterSpeechFinish?.invoke()
                 return@launch
             }
 
@@ -322,6 +337,7 @@ class PhoneRemoteMicStreamer(
                         destroySpeechRecognizerOnMain()
                         speechRecognitionActive = false
                         abandonTransientDuckFocus()
+                        resumeMusicIfPaused()
                         scope.launch {
                             connector.send(
                                 AutoMessage.VoiceTranscript(
@@ -340,6 +356,18 @@ class PhoneRemoteMicStreamer(
                         destroySpeechRecognizerOnMain()
                         speechRecognitionActive = false
                         abandonTransientDuckFocus()
+                        resumeMusicIfPaused()
+
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                            error == SpeechRecognizer.ERROR_CLIENT ||
+                            error == SpeechRecognizer.ERROR_AUDIO
+                        ) {
+                            DiagnosticLogger.logError(
+                                "SPEECH",
+                                "Errore SpeechRecognizer in background/schermo bloccato: code=$error (${mapSpeechError(error)})",
+                            )
+                            playSpeechErrorTone()
+                        }
 
                         val fallbackText = lastPartial.trim()
                         val errMsg = if (fallbackText.isBlank()) mapSpeechError(error) else null
@@ -372,6 +400,10 @@ class PhoneRemoteMicStreamer(
             }.onFailure { err ->
                 destroySpeechRecognizerOnMain()
                 speechRecognitionActive = false
+                abandonTransientDuckFocus()
+                resumeMusicIfPaused()
+                DiagnosticLogger.logError("SPEECH", "Eccezione startListening SpeechRecognizer", err)
+                playSpeechErrorTone()
                 scope.launch {
                     connector.send(
                         AutoMessage.VoiceTranscript(
@@ -382,6 +414,7 @@ class PhoneRemoteMicStreamer(
                     )
                 }
                 resumeWakeStreamIfRequested()
+                onAfterSpeechFinish?.invoke()
             }
         }
     }
@@ -390,6 +423,51 @@ class PhoneRemoteMicStreamer(
         speechRecognitionActive = false
         scope.launch(Dispatchers.Main) {
             destroySpeechRecognizerOnMain()
+        }
+    }
+
+    private fun requestTransientExclusiveFocus() {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .build()
+        audioFocusRequest = request
+        runCatching { audioManager.requestAudioFocus(request) }
+    }
+
+    private fun pauseMusicIfPlaying() {
+        runCatching {
+            if (audioManager.isMusicActive) {
+                pausedMusicForSpeech = true
+                audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            } else {
+                pausedMusicForSpeech = false
+            }
+        }
+    }
+
+    private fun resumeMusicIfPaused() {
+        if (!pausedMusicForSpeech) return
+        pausedMusicForSpeech = false
+        runCatching {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+        }
+    }
+
+    private fun playSpeechErrorTone() {
+        runCatching {
+            val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 75)
+            toneGen.startTone(ToneGenerator.TONE_PROP_NACK, 220)
+            scope.launch {
+                delay(320L)
+                runCatching { toneGen.release() }
+            }
         }
     }
 

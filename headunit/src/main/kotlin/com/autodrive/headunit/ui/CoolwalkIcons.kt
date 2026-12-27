@@ -604,6 +604,29 @@ object CoolwalkIcons {
         }
     }
 
+    val Layers: ImageVector by lazy {
+        vector("Layers") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(11.99f, 18.54f)
+                lineTo(4.62f, 12.81f)
+                lineTo(3f, 14.07f)
+                lineTo(12f, 21.07f)
+                lineTo(21f, 14.07f)
+                lineTo(19.37f, 12.8f)
+                lineTo(11.99f, 18.54f)
+                close()
+                moveTo(12f, 16f)
+                lineTo(19.36f, 10.27f)
+                lineTo(21f, 9f)
+                lineTo(12f, 2f)
+                lineTo(3f, 9f)
+                lineTo(4.63f, 10.27f)
+                lineTo(12f, 16f)
+                close()
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

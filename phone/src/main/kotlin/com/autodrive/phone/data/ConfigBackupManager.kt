@@ -22,7 +22,7 @@ data class AutoDriveConfigBackup(
     val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
-    val jarvisWakeWordThreshold: Float = 0.55f,
+    val jarvisWakeWordThreshold: Float = 0.48f,
     val autoPlayMusicInCar: Boolean = false,
     val autoCarBtEnabled: Boolean = true,
     val selectedBtDevices: List<BackupBtDevice> = emptyList(),

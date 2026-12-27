@@ -24,7 +24,7 @@ data class PhoneSettings(
     val otaRepoUrl: String = "",
     val tomtomApiKey: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
-    val jarvisWakeWordThreshold: Float = 0.55f,
+    val jarvisWakeWordThreshold: Float = 0.48f,
     val autoPlayMusicInCar: Boolean = false,
     val allowedNotificationPackages: Set<String> = DEFAULT_NOTIFICATION_PACKAGES,
 ) {
@@ -68,7 +68,7 @@ class PhonePreferences(private val context: Context) {
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
             tomtomApiKey = prefs[Keys.TOMTOM_API_KEY].orEmpty(),
             jarvisWakeWordEnabled = prefs[Keys.JARVIS_WAKE_WORD_ENABLED] ?: false,
-            jarvisWakeWordThreshold = prefs[Keys.JARVIS_WAKE_WORD_THRESHOLD] ?: 0.55f,
+            jarvisWakeWordThreshold = prefs[Keys.JARVIS_WAKE_WORD_THRESHOLD] ?: 0.48f,
             autoPlayMusicInCar = prefs[Keys.AUTO_PLAY_MUSIC_IN_CAR] ?: false,
             allowedNotificationPackages = prefs[Keys.ALLOWED_NOTIFICATION_PACKAGES]
                 ?: PhoneSettings.DEFAULT_NOTIFICATION_PACKAGES,

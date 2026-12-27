@@ -353,6 +353,7 @@ sealed interface AutoMessage {
         val accuracy: Float = 0f,
         val timestampMs: Long = 0L,
         val speedLimitKmh: Int? = null,
+        val fixTimestampElapsedMs: Long = 0L,
     ) : AutoMessage
 
     @Serializable

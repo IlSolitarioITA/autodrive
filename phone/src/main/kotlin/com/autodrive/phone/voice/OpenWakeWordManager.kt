@@ -12,6 +12,9 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.data.PhonePreferences
@@ -75,6 +78,7 @@ class OpenWakeWordManager(
     private var restartJob: Job? = null
     private val handoffInProgress = AtomicBoolean(false)
     private val lastTriggerElapsedMs = AtomicLong(0L)
+    private val lastZeroStreamLogElapsedMs = AtomicLong(0L)
 
     @Volatile
     private var latestConnected: Boolean = false
@@ -202,7 +206,25 @@ class OpenWakeWordManager(
             return
         }
 
-        val env = ortEnv ?: return
+        // Attach software AEC / NoiseSuppressor / AGC on the AudioRecord session for reliable voice pickup with music.
+        val sessionId = recorder.audioSessionId
+        val aec = if (runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)) {
+            runCatching { AcousticEchoCanceler.create(sessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val ns = if (runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)) {
+            runCatching { NoiseSuppressor.create(sessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+        val agc = if (runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false)) {
+            runCatching { AutomaticGainControl.create(sessionId)?.apply { enabled = true } }.getOrNull()
+        } else null
+
+        val env = ortEnv ?: run {
+            runCatching { aec?.release() }
+            runCatching { ns?.release() }
+            runCatching { agc?.release() }
+            runCatching { recorder.release() }
+            return
+        }
         val melSess = melSession ?: return
         val embSess = embeddingSession ?: return
         val kwSess = wakeWordSession ?: return
@@ -220,6 +242,8 @@ class OpenWakeWordManager(
 
         val embInputBuffer = FloatArray(MEL_WINDOW_FRAMES * MEL_BINS)
         val kwInputBuffer = FloatArray(EMBEDDING_WINDOW_SIZE * EMBEDDING_DIM)
+        var consecutiveZeroFrames = 0
+        var needAudioStreamRestart = false
 
         try {
             recorder.startRecording()
@@ -236,6 +260,33 @@ class OpenWakeWordManager(
                 if (read < FRAME_SAMPLES) {
                     if (read < 0) break
                     continue
+                }
+
+                // Zero-stream watchdog: if Android/OEM silenced AudioRecord (all zeros for > 3s),
+                // log once per 60s and cleanly restart the audio stream.
+                var hasNonZero = false
+                for (i in 0 until FRAME_SAMPLES) {
+                    if (pcmShorts[i].toInt() != 0) {
+                        hasNonZero = true
+                        break
+                    }
+                }
+                if (!hasNonZero) {
+                    consecutiveZeroFrames++
+                    if (consecutiveZeroFrames >= ZERO_STREAM_THRESHOLD_FRAMES) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastZeroStreamLogElapsedMs.get() >= ZERO_STREAM_LOG_COOLDOWN_MS) {
+                            lastZeroStreamLogElapsedMs.set(now)
+                            DiagnosticLogger.logError(
+                                "OPENWAKEWORD",
+                                "AudioRecord legge solo zeri per >3s — riavvio pulito stream audio",
+                            )
+                        }
+                        needAudioStreamRestart = true
+                        break
+                    }
+                } else {
+                    consecutiveZeroFrames = 0
                 }
 
                 // Build overlapped PCM float buffer (raw 16-bit scale expected by openWakeWord melspectrogram.onnx).
@@ -311,12 +362,22 @@ class OpenWakeWordManager(
                 DiagnosticLogger.logError("OPENWAKEWORD", "Errore loop rilevamento OpenWakeWord", t)
             }
         } finally {
+            runCatching { aec?.release() }
+            runCatching { ns?.release() }
+            runCatching { agc?.release() }
             runCatching {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     recorder.stop()
                 }
             }
             runCatching { recorder.release() }
+            if (needAudioStreamRestart && latestEnabled && latestConnected && !handoffInProgress.get()) {
+                restartJob?.cancel()
+                restartJob = scope.launch {
+                    delay(RESTART_DELAY_MS)
+                    evaluateLifecycle()
+                }
+            }
         }
     }
 
@@ -474,8 +535,8 @@ class OpenWakeWordManager(
     @SuppressLint("MissingPermission")
     private fun createAudioRecord(bufferBytes: Int): AudioRecord? {
         val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
         )
         for (source in sources) {
@@ -504,9 +565,9 @@ class OpenWakeWordManager(
     }
 
     companion object {
-        const val THRESHOLD_LOW_SENSITIVITY: Float = 0.70f
-        const val THRESHOLD_MEDIUM_SENSITIVITY: Float = 0.55f
-        const val THRESHOLD_HIGH_SENSITIVITY: Float = 0.40f
+        const val THRESHOLD_LOW_SENSITIVITY: Float = 0.62f
+        const val THRESHOLD_MEDIUM_SENSITIVITY: Float = 0.48f
+        const val THRESHOLD_HIGH_SENSITIVITY: Float = 0.35f
         const val DEFAULT_THRESHOLD: Float = THRESHOLD_MEDIUM_SENSITIVITY
 
         private const val SAMPLE_RATE_HZ: Int = 16_000
@@ -519,6 +580,8 @@ class OpenWakeWordManager(
         private const val EMBEDDING_WINDOW_SIZE: Int = 16
         private const val COOLDOWN_MS: Long = 2_000L
         private const val RESTART_DELAY_MS: Long = 500L
+        private const val ZERO_STREAM_THRESHOLD_FRAMES: Int = 38 // ~3.04s of all-zero 80ms frames
+        private const val ZERO_STREAM_LOG_COOLDOWN_MS: Long = 60_000L
 
         private const val ASSET_MEL: String = "wakeword/melspectrogram.onnx"
         private const val ASSET_EMBEDDING: String = "wakeword/embedding_model.onnx"

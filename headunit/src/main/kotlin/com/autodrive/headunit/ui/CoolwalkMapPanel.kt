@@ -143,8 +143,9 @@ import kotlin.math.tan
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 private const val MAP_NIGHT_STYLE_URL = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
-private const val DRIVING_ZOOM = 16.8
-private const val DRIVING_TILT = 45.0
+private const val DRIVING_ZOOM = 18.3
+private const val DRIVING_TILT = 58.0
+private const val ESTIMATED_LATENCY_SEC = 0.12 // 120ms GPS -> WebSocket -> render latency compensation
 private const val ROUTE_SOURCE_ID = "autodrive-route-source"
 private const val ROUTE_LAYER_ID = "autodrive-route-layer"
 private const val TRAFFIC_MOD_SOURCE_ID = "autodrive-traffic-mod-source"
@@ -195,7 +196,41 @@ private class NativeMapTracker(
     @Volatile var isTrackingGps: Boolean = true
     @Volatile var orientationMode: MapOrientationMode = MapOrientationMode.HEADING_UP
     @Volatile var isTunnelDeadReckoning: Boolean = false
+    @Volatile var smoothedZoom: Double = DRIVING_ZOOM
 }
+
+private const val SATELLITE_HYBRID_STYLE_JSON = """
+{
+  "version": 8,
+  "name": "AutoDrive Esri Satellite Hybrid",
+  "sources": {
+    "esri-imagery": {
+      "type": "raster",
+      "tiles": ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+      "tileSize": 256,
+      "maxzoom": 19
+    },
+    "esri-transportation": {
+      "type": "raster",
+      "tiles": ["https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}"],
+      "tileSize": 256,
+      "maxzoom": 19
+    },
+    "esri-labels": {
+      "type": "raster",
+      "tiles": ["https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"],
+      "tileSize": 256,
+      "maxzoom": 19
+    }
+  },
+  "layers": [
+    { "id": "bg", "type": "background", "paint": { "background-color": "#0B0E14" } },
+    { "id": "esri-imagery-layer", "type": "raster", "source": "esri-imagery" },
+    { "id": "esri-transportation-layer", "type": "raster", "source": "esri-transportation", "paint": { "raster-opacity": 0.85 } },
+    { "id": "esri-labels-layer", "type": "raster", "source": "esri-labels", "paint": { "raster-opacity": 0.95 } }
+  ]
+}
+"""
 private const val FALLBACK_DARK_STYLE_JSON = """
 {
   "version": 8,
@@ -275,6 +310,8 @@ fun CoolwalkMapPanel(
     var manualBrightnessOverride by remember { mutableStateOf<Float?>(null) }
     var brightnessPillOpen by remember { mutableStateOf(false) }
     var mapOkHttpClient by remember { mutableStateOf<OkHttpClient?>(null) }
+    val mapPrefs = remember { context.getSharedPreferences("headunit_map_prefs", Context.MODE_PRIVATE) }
+    var satelliteMode by remember { mutableStateOf(mapPrefs.getBoolean("satellite_mode", false)) }
 
     // Non-Compose holder: high-frequency GPS updates NEVER trigger Compose recompositions.
     val nativeTracker = remember {
@@ -432,6 +469,26 @@ fun CoolwalkMapPanel(
         return !mv.isDestroyed
     }
 
+    fun targetDrivingZoom(speedMps: Float): Double {
+        val kmh = speedMps * 3.6f
+        return when {
+            kmh < 45f -> 18.3
+            kmh < 85f -> 17.6
+            kmh < 115f -> 16.8
+            else -> 16.2
+        }
+    }
+
+    fun drivingCameraPadding(mode: MapOrientationMode): DoubleArray {
+        if (mode != MapOrientationMode.HEADING_UP) {
+            return doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+        }
+        val h = (mapViewRef?.height ?: 0).toDouble()
+        if (h <= 100.0) return doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+        // Google Maps first-person framing: car puck sits in the lower third, road opens ahead.
+        return doubleArrayOf(0.0, h * 0.42, 0.0, h * 0.10)
+    }
+
     fun animateToDrivingCamera(
         map: MapLibreMap?,
         lat: Double?,
@@ -446,15 +503,19 @@ fun CoolwalkMapPanel(
             runCatching {
                 val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
                 val targetBearing = if (mode == MapOrientationMode.HEADING_UP) bearingDeg.toDouble() else 0.0
+                val targetZoom = targetDrivingZoom(nativeTracker.anchorSpeedMps)
+                nativeTracker.smoothedZoom = targetZoom
+                val padding = drivingCameraPadding(mode)
                 // Cancel any in-flight animation so highway updates never queue up lag.
                 map.cancelTransitions()
                 map.animateCamera(
                     CameraUpdateFactory.newCameraPosition(
                         CameraPosition.Builder()
                             .target(LatLng(lat, lon))
-                            .zoom(DRIVING_ZOOM)
+                            .zoom(targetZoom)
                             .tilt(targetTilt)
                             .bearing(targetBearing)
+                            .padding(padding)
                             .build(),
                     ),
                     durationMs,
@@ -463,7 +524,12 @@ fun CoolwalkMapPanel(
         }
     }
 
-    fun applyMapStyle(map: MapLibreMap, nightMode: Boolean, activeRoute: ActiveRoute?) {
+    fun applyMapStyle(
+        map: MapLibreMap,
+        nightMode: Boolean,
+        isSatellite: Boolean,
+        activeRoute: ActiveRoute?,
+    ) {
         if (!isMapSafe()) return
         mainHandler.post {
             if (!isMapSafe()) return@post
@@ -471,12 +537,17 @@ fun CoolwalkMapPanel(
                 // Always apply the phone HTTP proxy BEFORE calling setStyle().
                 ensureMapLibreProxyClient(proxyHost)
                 styleLoadFailed = false
-                val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
-                map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
+                val styleBuilder = if (isSatellite) {
+                    Style.Builder().fromJson(SATELLITE_HYBRID_STYLE_JSON)
+                } else {
+                    val styleUrl = if (nightMode) MAP_NIGHT_STYLE_URL else MAP_DAY_STYLE_URL
+                    Style.Builder().fromUri(styleUrl)
+                }
+                map.setStyle(styleBuilder) { style ->
                     if (!isMapSafe() || !style.isFullyLoaded) return@setStyle
                     mapTilesLoaded = true
                     styleLoadFailed = false
-                    if (nightMode) {
+                    if (!isSatellite && nightMode) {
                         enhanceNightRoadContrast(style)
                     }
                     enableGpsTrackingIfPermitted(context, map, style)
@@ -527,12 +598,23 @@ fun CoolwalkMapPanel(
             }
         }
 
+        // Latency compensation: project forward along bearing by speedMps * 0.12s so the puck
+        // is synchronized with real-world intersections even after WebSocket transport.
+        val (compensatedLat, compensatedLon) = if (speedMps > 2.0f && (hasBearing || nativeTracker.currentBearing != 0f)) {
+            val leadMeters = speedMps * ESTIMATED_LATENCY_SEC
+            val rad = Math.toRadians(nativeTracker.currentBearing.toDouble())
+            val lonScale = 111_320.0 * cos(Math.toRadians(smoothLat)).coerceAtLeast(0.01)
+            (smoothLat + (leadMeters * cos(rad)) / 111_320.0) to (smoothLon + (leadMeters * sin(rad)) / lonScale)
+        } else {
+            smoothLat to smoothLon
+        }
+
         // Snap-to-route (< 25m) when a navigation route is active.
         val activeRoute = nativeTracker.latestActiveRoute
         val (displayLat, displayLon) = if (activeRoute != null && activeRoute.geometry.size >= 2) {
-            snapToRouteIfClose(smoothLat, smoothLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
+            snapToRouteIfClose(compensatedLat, compensatedLon, activeRoute.geometry, ROAD_SNAP_MAX_METERS)
         } else {
-            smoothLat to smoothLon
+            compensatedLat to compensatedLon
         }
 
         val wasInTunnel = nativeTracker.isTunnelDeadReckoning
@@ -540,6 +622,9 @@ fun CoolwalkMapPanel(
         if (isTunnelEstimatedGps) {
             isTunnelEstimatedGps = false
         }
+
+        val desiredZoom = targetDrivingZoom(speedMps)
+        nativeTracker.smoothedZoom = nativeTracker.smoothedZoom + (desiredZoom - nativeTracker.smoothedZoom) * 0.25
 
         nativeTracker.lastLat = displayLat
         nativeTracker.lastLon = displayLon
@@ -566,12 +651,14 @@ fun CoolwalkMapPanel(
                         val mode = nativeTracker.orientationMode
                         val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
                         val targetBearing = if (mode == MapOrientationMode.HEADING_UP) nativeTracker.currentBearing.toDouble() else 0.0
+                        val padding = drivingCameraPadding(mode)
                         val camUpdate = CameraUpdateFactory.newCameraPosition(
                             CameraPosition.Builder()
                                 .target(LatLng(displayLat, displayLon))
-                                .zoom(DRIVING_ZOOM)
+                                .zoom(nativeTracker.smoothedZoom)
                                 .tilt(targetTilt)
                                 .bearing(targetBearing)
+                                .padding(padding)
                                 .build(),
                         )
                         if (wasInTunnel) {
@@ -689,13 +776,17 @@ fun CoolwalkMapPanel(
                                 val mode = nativeTracker.orientationMode
                                 val targetTilt = if (mode == MapOrientationMode.HEADING_UP) DRIVING_TILT else 0.0
                                 val targetBearing = if (mode == MapOrientationMode.HEADING_UP) renderBearingDeg else 0.0
+                                val desiredZoom = targetDrivingZoom(speed)
+                                nativeTracker.smoothedZoom += (desiredZoom - nativeTracker.smoothedZoom) * 0.06
+                                val padding = drivingCameraPadding(mode)
                                 map.moveCamera(
                                     CameraUpdateFactory.newCameraPosition(
                                         CameraPosition.Builder()
                                             .target(LatLng(renderLat, renderLon))
-                                            .zoom(DRIVING_ZOOM)
+                                            .zoom(nativeTracker.smoothedZoom)
                                             .tilt(targetTilt)
                                             .bearing(targetBearing)
+                                            .padding(padding)
                                             .build(),
                                     ),
                                 )
@@ -831,7 +922,7 @@ fun CoolwalkMapPanel(
                     }
                 }
 
-                applyMapStyle(map, effectiveNightMode, navState.activeRoute)
+                applyMapStyle(map, effectiveNightMode, satelliteMode, navState.activeRoute)
 
                 addOnDidFailLoadingMapListener { errorMessage ->
                     if (isDestroyed) return@addOnDidFailLoadingMapListener
@@ -862,14 +953,15 @@ fun CoolwalkMapPanel(
         }
     }
 
-    // Apply real style reload ONLY when Day/Night state actually changes (manual Sun/Moon tap or astronomical Auto).
-    var lastAppliedNightMode by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(mapRef, effectiveNightMode) {
+    // Apply real style reload ONLY when Day/Night or Satellite state actually changes.
+    var lastAppliedStyleKey by remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
+    LaunchedEffect(mapRef, effectiveNightMode, satelliteMode) {
         val map = mapRef ?: return@LaunchedEffect
-        if (lastAppliedNightMode != null && lastAppliedNightMode != effectiveNightMode) {
-            applyMapStyle(map, effectiveNightMode, nativeTracker.latestActiveRoute)
+        val key = effectiveNightMode to satelliteMode
+        if (lastAppliedStyleKey != null && lastAppliedStyleKey != key) {
+            applyMapStyle(map, effectiveNightMode, satelliteMode, nativeTracker.latestActiveRoute)
         }
-        lastAppliedNightMode = effectiveNightMode
+        lastAppliedStyleKey = key
     }
 
     // When phone connects and configures proxy, apply OkHttpClient and reload style ONLY if previous style load failed.
@@ -879,7 +971,7 @@ fun CoolwalkMapPanel(
         }
         val map = mapRef
         if (map != null && proxyHost.isNotBlank() && styleLoadFailed) {
-            applyMapStyle(map, effectiveNightMode, nativeTracker.latestActiveRoute)
+            applyMapStyle(map, effectiveNightMode, satelliteMode, nativeTracker.latestActiveRoute)
         }
     }
 
@@ -1182,15 +1274,6 @@ fun CoolwalkMapPanel(
                             onClick = { dialogMode = MapPlaceDialogMode.FAVORITE },
                         )
                     }
-                    // Discreet 1-tap Home Quick Suggestions Card (Casa, Lavoro, up to 2 recent destinations)
-                    if (homePlace != null || workPlace != null || recentTwoPlaces.isNotEmpty()) {
-                        HomeQuickDestinationsCard(
-                            home = homePlace,
-                            work = workPlace,
-                            recents = recentTwoPlaces,
-                            onSelectPlace = onNavigatePlace,
-                        )
-                    }
                     if (tripStats != null && tripStats.distanceKm >= 0.1) {
                         val mins = (tripStats.durationSec / 60L).coerceAtLeast(1L)
                         Surface(
@@ -1331,6 +1414,31 @@ fun CoolwalkMapPanel(
                             imageVector = if (navState.voiceGuidanceMuted) CoolwalkIcons.VolumeOff else CoolwalkIcons.VolumeUp,
                             contentDescription = if (navState.voiceGuidanceMuted) "Voce navigazione disattivata" else "Voce navigazione attiva",
                             tint = if (navState.voiceGuidanceMuted) Color(0xFFEF4444) else CoolwalkPalette.AccentCyan,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                // Satellite Hybrid / Standard Map Layer toggle button (next to Sun/Moon)
+                Surface(
+                    onClick = {
+                        val nextSat = !satelliteMode
+                        satelliteMode = nextSat
+                        mapPrefs.edit().putBoolean("satellite_mode", nextSat).apply()
+                    },
+                    shape = CircleShape,
+                    color = if (satelliteMode) Color(0xE6103048) else CoolwalkPalette.ElevatedSurfaceTranslucent,
+                    border = BorderStroke(
+                        1.dp,
+                        if (satelliteMode) CoolwalkPalette.AccentCyan else CoolwalkPalette.GlassBorderColor,
+                    ),
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = CoolwalkIcons.Layers,
+                            contentDescription = if (satelliteMode) "Vista Satellitare attiva" else "Attiva vista Satellitare",
+                            tint = if (satelliteMode) CoolwalkPalette.AccentCyan else CoolwalkPalette.TextPrimary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -1517,7 +1625,7 @@ fun CoolwalkMapPanel(
 
             // Bottom-left Google Maps-style Speed + Road Speed Limit badges (+ tunnel DR badge)
             SpeedAndLimitBadges(
-                speedMps = navState.currentSpeedMps,
+                speedMps = navState.phoneGpsFix?.speedMps ?: navState.currentSpeedMps,
                 speedLimitKmh = navState.currentSpeedLimitKmh,
                 isTunnelEstimatedGps = isTunnelEstimatedGps,
                 modifier = Modifier
@@ -1787,67 +1895,6 @@ private fun AlongRoutePoiOverlayCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun HomeQuickDestinationsCard(
-    home: SavedPlace?,
-    work: SavedPlace?,
-    recents: List<SavedPlace>,
-    onSelectPlace: (SavedPlace) -> Unit,
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = CoolwalkPalette.ElevatedSurfaceTranslucent,
-        border = CoolwalkPalette.GlassBorder,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (home != null) {
-                QuickDestPill(label = "🏠 Casa", accent = true, onClick = { onSelectPlace(home) })
-            }
-            if (work != null) {
-                QuickDestPill(label = "💼 Lavoro", accent = true, onClick = { onSelectPlace(work) })
-            }
-            for (recent in recents.take(2)) {
-                QuickDestPill(label = "🕒 ${recent.label}", accent = false, onClick = { onSelectPlace(recent) })
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickDestPill(
-    label: String,
-    accent: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        shape = CoolwalkPalette.PillShape,
-        color = if (accent) Color(0xFF173154) else Color.White.copy(alpha = 0.07f),
-        border = BorderStroke(
-            1.dp,
-            if (accent) CoolwalkPalette.AccentCyan.copy(alpha = 0.55f) else CoolwalkPalette.GlassBorderColor,
-        ),
-    ) {
-        Text(
-            text = label,
-            color = Color.White,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-        )
     }
 }
 

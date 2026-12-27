@@ -205,7 +205,7 @@ class GpsKalmanFilter2D {
         private const val MAX_ACCURACY_METERS: Float = 25f
         private const val MAX_PLAUSIBLE_SPEED_MPS: Double = 70.0 // 252 km/h impossible jump guard
         private const val BEARING_FREEZE_SPEED_MPS: Float = 2.0f // ~7.2 km/h
-        private const val BEARING_INTERP_ALPHA: Float = 0.45f
-        private const val PROCESS_ACCEL_VARIANCE: Double = 9.0 // (3 m/s^2)^2 responsive automotive dynamics
+        private const val BEARING_INTERP_ALPHA: Float = 0.55f
+        private const val PROCESS_ACCEL_VARIANCE: Double = 36.0 // (6 m/s^2)^2 high processNoise -> zero longitudinal lag
     }
 }

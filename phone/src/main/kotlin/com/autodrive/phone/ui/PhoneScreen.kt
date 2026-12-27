@@ -1078,9 +1078,9 @@ fun PhonePhase1Screen(
                                     color = PhoneAutomotivePalette.TextSecondary,
                                 )
                                 val sensitivityOptions = listOf(
-                                    "Bassa" to 0.70f,
-                                    "Media" to 0.55f,
-                                    "Alta" to 0.40f,
+                                    "Bassa" to 0.62f,
+                                    "Media" to 0.48f,
+                                    "Alta" to 0.35f,
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
