@@ -69,6 +69,9 @@ class PhoneGpsStreamer(
     @Volatile
     private var prevFallbackLocation: Location? = null
 
+    @Volatile
+    private var lastForwardedElapsedNanos: Long = 0L
+
     private val fusedCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             val location = result.lastLocation ?: return
@@ -104,15 +107,24 @@ class PhoneGpsStreamer(
 
     private fun handleRawLocation(location: Location) {
         if (!isStreaming) return
-        // Discard stale fixes older than 2000ms using monotonic elapsedRealtimeNanos().
-        val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+        // Discard stale fixes older than 2000ms or older than the latest already-forwarded fix.
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val ageNanos = nowNanos - location.elapsedRealtimeNanos
         if (ageNanos > MAX_FIX_AGE_NANOS) return
+        if (location.elapsedRealtimeNanos <= lastForwardedElapsedNanos) return
+        if (location.hasAccuracy() && location.accuracy > MAX_ACCURACY_METERS) return
+
+        lastForwardedElapsedNanos = location.elapsedRealtimeNanos
 
         val ts = if (location.time > 0L) location.time else System.currentTimeMillis()
         val elapsedMs = location.elapsedRealtimeNanos / 1_000_000L
+        val fixAgeMs = (ageNanos / 1_000_000L).coerceAtLeast(0L)
 
-        // Hardware Doppler GPS speed (never replaced by unstable Kalman derivatives).
-        val rawSpeedMps = if (location.hasSpeed() && location.speed >= 0f) {
+        // Resilient speed calculation:
+        // 1. Hardware Doppler speed when from GPS_PROVIDER or > 0.3 m/s.
+        // 2. Otherwise fallback distanceBetween / dtSec when 0.2s <= dtSec <= 5.0s and accuracy <= 35m.
+        val isDirectGps = location.provider.equals(LocationManager.GPS_PROVIDER, ignoreCase = true)
+        val rawSpeedMps = if (location.hasSpeed() && location.speed >= 0f && (isDirectGps || location.speed > 0.3f)) {
             location.speed
         } else {
             computeFallbackSpeedMps(location)
@@ -156,6 +168,7 @@ class PhoneGpsStreamer(
             timestampMs = filtered.timestampMs,
             speedLimitKmh = speedLimitResolver.currentSpeedLimitKmh,
             fixTimestampElapsedMs = elapsedMs,
+            fixAgeMs = fixAgeMs,
         )
         scope.launch {
             connector.send(msg)
@@ -163,11 +176,13 @@ class PhoneGpsStreamer(
     }
 
     private fun computeFallbackSpeedMps(current: Location): Float {
+        if (current.hasAccuracy() && current.accuracy > FALLBACK_SPEED_MAX_ACCURACY_M) return 0f
         val prev = prevFallbackLocation ?: return 0f
         val dtSec = ((current.elapsedRealtimeNanos - prev.elapsedRealtimeNanos) / 1_000_000_000.0)
-        if (dtSec <= 0.1 || dtSec > 5.0) return 0f
-        val distM = prev.distanceTo(current).toDouble()
-        val speed = (distM / dtSec).toFloat()
+        if (dtSec < 0.2 || dtSec > 5.0) return 0f
+        val distResult = FloatArray(1)
+        Location.distanceBetween(prev.latitude, prev.longitude, current.latitude, current.longitude, distResult)
+        val speed = (distResult[0].toDouble() / dtSec).toFloat()
         return if (speed.isFinite() && speed in 0f..70f) speed else 0f
     }
 
@@ -182,29 +197,26 @@ class PhoneGpsStreamer(
 
         kalmanFilter.reset()
         prevFallbackLocation = null
+        lastForwardedElapsedNanos = 0L
         isStreaming = true
 
         scope.launch(Dispatchers.Main) {
-            // Priority 1: FusedLocationProviderClient (fuses GPS + Galileo/GLONASS + IMU hardware for smooth, bounce-free fixes).
+            // Run BOTH direct hardware GPS_PROVIDER (minTime=0) AND high-accuracy FusedLocation in parallel,
+            // forwarding whichever produces the freshest elapsedRealtimeNanos fix.
+            startDirectPlatformGps()
             val fusedStarted = fusedClient?.let { client ->
                 runCatching {
-                    val req = FusedLocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, INTERVAL_MS)
+                    val req = FusedLocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, FUSED_INTERVAL_MS)
                         .setGranularity(Granularity.GRANULARITY_FINE)
-                        .setMinUpdateIntervalMillis(MIN_UPDATE_INTERVAL_MS)
+                        .setMinUpdateIntervalMillis(FUSED_MIN_UPDATE_INTERVAL_MS)
                         .setMaxUpdateDelayMillis(0L)
+                        .setWaitForAccurateLocation(false)
                         .build()
                     client.requestLocationUpdates(req, fusedCallback, Looper.getMainLooper())
                     true
                 }.getOrDefault(false)
             } ?: false
-
-            if (fusedStarted) {
-                usingFusedClient = true
-            } else {
-                // Priority 2: Fallback to direct platform GPS_PROVIDER if Play Services FusedLocation is unavailable.
-                usingFusedClient = false
-                startDirectPlatformGps()
-            }
+            usingFusedClient = fusedStarted
         }
     }
 
@@ -214,9 +226,9 @@ class PhoneGpsStreamer(
         return runCatching {
             if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) return@runCatching false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val request = PlatformLocationRequest.Builder(INTERVAL_MS)
+                val request = PlatformLocationRequest.Builder(DIRECT_GPS_INTERVAL_MS)
                     .setQuality(PlatformLocationRequest.QUALITY_HIGH_ACCURACY)
-                    .setMinUpdateIntervalMillis(MIN_UPDATE_INTERVAL_MS)
+                    .setMinUpdateIntervalMillis(0L)
                     .setMaxUpdateDelayMillis(0L)
                     .setMinUpdateDistanceMeters(MIN_DISTANCE_M)
                     .build()
@@ -229,7 +241,7 @@ class PhoneGpsStreamer(
             } else {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    INTERVAL_MS,
+                    0L,
                     MIN_DISTANCE_M,
                     platformListener,
                     Looper.getMainLooper(),
@@ -253,10 +265,13 @@ class PhoneGpsStreamer(
     }
 
     companion object {
-        private const val INTERVAL_MS: Long = 500L
-        private const val MIN_UPDATE_INTERVAL_MS: Long = 350L
+        private const val DIRECT_GPS_INTERVAL_MS: Long = 0L
+        private const val FUSED_INTERVAL_MS: Long = 250L
+        private const val FUSED_MIN_UPDATE_INTERVAL_MS: Long = 200L
         private const val MIN_DISTANCE_M: Float = 0f
-        private const val ZERO_SPEED_THRESHOLD_MPS: Float = 0.8f // ~2.9 km/h anti-jitter floor
+        private const val MAX_ACCURACY_METERS: Float = 45f
+        private const val FALLBACK_SPEED_MAX_ACCURACY_M: Float = 35f
+        private const val ZERO_SPEED_THRESHOLD_MPS: Float = 0.7f // ~2.5 km/h anti-jitter floor
         private const val MAX_FIX_AGE_NANOS: Long = 2_000_000_000L // 2000ms
     }
 }

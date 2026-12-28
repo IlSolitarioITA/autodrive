@@ -5,6 +5,7 @@ import android.content.Intent
 import android.location.Location
 import android.net.Uri
 import android.provider.Settings
+import com.autodrive.headunit.diagnostics.DiagnosticLogger
 import com.autodrive.headunit.network.AutoDriveServer
 import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.protocol.AlongRoutePoi
@@ -41,6 +42,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class SearchResultPlace(
     val name: String,
@@ -129,6 +131,7 @@ data class NavigationUiState(
     val currentLat: Double? = null,
     val currentLon: Double? = null,
     val currentSpeedMps: Float = 0f,
+    val currentSpeedKmh: Int = 0,
     val currentSpeedLimitKmh: Int? = null,
     val phoneGpsFix: AutoMessage.LocationUpdate? = null,
     val phoneGpsReceivedAtMs: Long = 0L,
@@ -164,6 +167,15 @@ class GoogleMapsLauncher(
     @Volatile
     private var latestSpeedMps: Float = 0f
 
+    @Volatile
+    private var lastSpeedUiUpdateMs: Long = 0L
+
+    @Volatile
+    private var lastLoggedRouteSpeedLimit: Int? = null
+
+    private val _speedKmh = MutableStateFlow(0)
+    val speedKmh: StateFlow<Int> = _speedKmh.asStateFlow()
+
     private val spokenStepThresholds = ConcurrentHashMap.newKeySet<String>()
     private val lastSpeedCameraTtsByType = ConcurrentHashMap<String, Long>()
 
@@ -198,17 +210,29 @@ class GoogleMapsLauncher(
                             latestBearingDegrees = message.bearing
                         }
                         latestSpeedMps = message.speedMps
+                        val nowMs = System.currentTimeMillis()
+                        val computedSpeedKmh = (message.speedMps * 3.6f).roundToInt().coerceAtLeast(0)
+                        if (nowMs - lastSpeedUiUpdateMs >= SPEED_UI_THROTTLE_MS || computedSpeedKmh == 0) {
+                            lastSpeedUiUpdateMs = nowMs
+                            _speedKmh.value = computedSpeedKmh
+                        }
+
                         val activeRoute = _state.value.activeRoute
                         // Priority 1: TomTom route speedLimit section (100% immune to overpasses).
                         // Priority 2: Free-drive anti-overpass speedLimitKmh from :phone.
-                        val resolvedLimit = resolveRouteSpeedLimit(activeRoute, message.lat, message.lon)
-                            ?: message.speedLimitKmh
+                        val routeLimit = resolveRouteSpeedLimit(activeRoute, message.lat, message.lon)
+                        if (routeLimit != null && routeLimit != lastLoggedRouteSpeedLimit) {
+                            lastLoggedRouteSpeedLimit = routeLimit
+                            DiagnosticLogger.logInfo("SPEED_LIMIT", "Limite rilevato (TOMTOM_ROUTE): $routeLimit km/h")
+                        }
+                        val resolvedLimit = routeLimit ?: message.speedLimitKmh
                         _state.update {
                             it.copy(
                                 currentSpeedMps = message.speedMps,
+                                currentSpeedKmh = _speedKmh.value,
                                 currentSpeedLimitKmh = resolvedLimit ?: it.currentSpeedLimitKmh,
                                 phoneGpsFix = message,
-                                phoneGpsReceivedAtMs = System.currentTimeMillis(),
+                                phoneGpsReceivedAtMs = nowMs,
                             )
                         }
                         updateGpsLocation(message.lat, message.lon)
@@ -1640,5 +1664,6 @@ class GoogleMapsLauncher(
         private const val REROUTE_COOLDOWN_MS: Long = 8_000L
         private const val SPEED_CAMERA_TTS_COOLDOWN_MS: Long = 60_000L
         private const val SPEED_CAMERA_BANNER_TIMEOUT_MS: Long = 5_000L
+        private const val SPEED_UI_THROTTLE_MS: Long = 160L
     }
 }

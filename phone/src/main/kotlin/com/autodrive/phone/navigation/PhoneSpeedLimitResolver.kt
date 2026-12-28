@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +24,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -67,6 +69,9 @@ class PhoneSpeedLimitResolver(
     @Volatile
     private var queryInFlight: Boolean = false
 
+    @Volatile
+    private var lastLoggedKey: String = ""
+
     fun reset() {
         currentSpeedLimitKmh = null
         pendingLimitKmh = null
@@ -104,15 +109,35 @@ class PhoneSpeedLimitResolver(
             try {
                 val normalizedHeading = (((headingDeg.toInt()) % 360) + 360) % 360
                 val tomtomKey = runCatching { preferences.settings.first().tomtomApiKey.trim() }.getOrDefault("")
+                var sourceTag = "OVERPASS"
                 val candidate = if (tomtomKey.isNotBlank()) {
-                    queryTomTomReverseGeocode(lat, lon, normalizedHeading, tomtomKey)
-                        ?: queryOverpassSpeedLimit(lat, lon, normalizedHeading, speedMps)
+                    val rev = queryTomTomReverseGeocode(lat, lon, normalizedHeading, tomtomKey)
+                    if (rev != null) {
+                        sourceTag = "TOMTOM_REV"
+                        rev
+                    } else {
+                        sourceTag = "OVERPASS"
+                        queryOverpassSpeedLimit(lat, lon, normalizedHeading, speedMps)
+                    }
                 } else {
                     queryOverpassSpeedLimit(lat, lon, normalizedHeading, speedMps)
                 }
 
                 if (candidate != null && candidate in 10..200) {
+                    val prev = currentSpeedLimitKmh
                     applyWithOverpassGuardAndHysteresis(candidate, speedMps)
+                    val updated = currentSpeedLimitKmh
+                    val logKey = "$sourceTag:$updated"
+                    if (updated != null && (updated != prev || logKey != lastLoggedKey)) {
+                        lastLoggedKey = logKey
+                        DiagnosticLogger.logInfo("SPEED_LIMIT", "Limite rilevato ($sourceTag): $updated km/h")
+                    }
+                }
+            } catch (t: Throwable) {
+                val errKey = "ERR:${t.javaClass.simpleName}"
+                if (errKey != lastLoggedKey) {
+                    lastLoggedKey = errKey
+                    DiagnosticLogger.logError("SPEED_LIMIT", "Errore rilevamento limite velocità", t)
                 }
             } finally {
                 queryInFlight = false
@@ -176,8 +201,11 @@ class PhoneSpeedLimitResolver(
             val root = JSONObject(body)
             val addresses = root.optJSONArray("addresses") ?: return@runCatching null
             if (addresses.length() == 0) return@runCatching null
-            val addrObj = addresses.getJSONObject(0).optJSONObject("address") ?: return@runCatching null
-            parseSpeedLimitString(addrObj.optString("speedLimit", ""))
+            val firstEntry = addresses.getJSONObject(0)
+            val addrObj = firstEntry.optJSONObject("address")
+            val rawLimit = addrObj?.optString("speedLimit", "")?.takeIf { it.isNotBlank() }
+                ?: firstEntry.optString("speedLimit", "")
+            parseSpeedLimitString(rawLimit)
         }.getOrNull()
     }
 
@@ -188,8 +216,8 @@ class PhoneSpeedLimitResolver(
         speedMps: Float,
     ): Int? {
         return runCatching {
-            // Tight 18m radius querying all highway ways so Italian OSM defaults also work when maxspeed is omitted.
-            val query = "[out:json][timeout:4];way(around:18,$lat,$lon)[\"highway\"];out tags geom 8;"
+            // 35m radius querying all highway ways so Italian OSM defaults also work when maxspeed is omitted.
+            val query = "[out:json][timeout:4];way(around:35,$lat,$lon)[\"highway\"];out tags geom 10;"
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = "https://overpass-api.de/api/interpreter?data=$encoded"
             val body = executeCellularGet(url)
@@ -236,9 +264,10 @@ class PhoneSpeedLimitResolver(
             parseSpeedLimitString(rawMaxSpeed)?.let { return it }
         }
         return when (tags.optString("highway", "").trim().lowercase()) {
-            "motorway" -> 130
-            "trunk" -> 110
-            "residential", "living_street" -> 50
+            "motorway", "motorway_link" -> 130
+            "trunk", "trunk_link" -> 110
+            "primary", "secondary" -> 90
+            "residential", "living_street", "unclassified" -> 50
             else -> null
         }
     }
@@ -293,10 +322,10 @@ class PhoneSpeedLimitResolver(
             "IT:MOTORWAY" -> return 130
             "IT:TRUNK" -> return 110
         }
-        val match = Regex("""(\d+)""").find(clean) ?: return null
-        val num = match.groupValues[1].toIntOrNull() ?: return null
+        val match = Regex("""\d+(\.\d+)?""").find(clean) ?: return null
+        val num = match.value.toDoubleOrNull()?.roundToInt() ?: return null
         return if (clean.contains("MPH")) {
-            (num * 1.60934).toInt()
+            (num * 1.60934).roundToInt()
         } else {
             num
         }

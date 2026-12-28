@@ -362,6 +362,7 @@ sealed interface AutoMessage {
         val timestampMs: Long = 0L,
         val speedLimitKmh: Int? = null,
         val fixTimestampElapsedMs: Long = 0L,
+        val fixAgeMs: Long = 0L,
     ) : AutoMessage
 
     @Serializable
