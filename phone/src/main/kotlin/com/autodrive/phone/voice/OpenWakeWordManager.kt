@@ -10,11 +10,13 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.ToneGenerator
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.data.PhonePreferences
@@ -64,6 +66,8 @@ class OpenWakeWordManager(
     private val remoteMicStreamer: PhoneRemoteMicStreamer,
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         DiagnosticLogger.logError("OPENWAKEWORD", "Eccezione coroutine OpenWakeWord", throwable)
     }
@@ -76,9 +80,19 @@ class OpenWakeWordManager(
     private var wakeWordSession: OrtSession? = null
     private var listenJob: Job? = null
     private var restartJob: Job? = null
+    private var otherAppResumeJob: Job? = null
     private val handoffInProgress = AtomicBoolean(false)
     private val lastTriggerElapsedMs = AtomicLong(0L)
-    private val lastZeroStreamLogElapsedMs = AtomicLong(0L)
+    private val systemSilenceLoggedOnce = AtomicBoolean(false)
+
+    @Volatile
+    private var activeAudioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
+
+    @Volatile
+    private var pausedForOtherApp: Boolean = false
+
+    @Volatile
+    private var suspendedBySystemSilence: Boolean = false
 
     @Volatile
     private var latestConnected: Boolean = false
@@ -92,7 +106,61 @@ class OpenWakeWordManager(
     private val _statusText = MutableStateFlow("Disattivata")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+    private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+            val list = configs.orEmpty()
+            val ourSession = activeAudioSessionId
+
+            val otherAppActive = list.any { cfg ->
+                ourSession == AudioManager.AUDIO_SESSION_ID_GENERATE || cfg.clientAudioSessionId != ourSession
+            }
+            val ourSilenced = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ourSession != AudioManager.AUDIO_SESSION_ID_GENERATE
+            ) {
+                list.any { cfg -> cfg.clientAudioSessionId == ourSession && cfg.isClientSilenced }
+            } else {
+                false
+            }
+
+            if (otherAppActive) {
+                // Another app (WhatsApp, Telegram, call, camera, etc.) is recording:
+                // release AudioRecord immediately so that app gets 100% clean mic access.
+                otherAppResumeJob?.cancel()
+                otherAppResumeJob = null
+                if (!pausedForOtherApp) {
+                    pausedForOtherApp = true
+                    stopListeningInternal()
+                    if (latestEnabled && latestConnected) {
+                        _statusText.value = "In pausa (microfono in uso da altra app)"
+                    }
+                }
+                return
+            }
+
+            if (pausedForOtherApp) {
+                // The other app stopped recording: automatically resume after 1.5s.
+                otherAppResumeJob?.cancel()
+                otherAppResumeJob = scope.launch {
+                    delay(OTHER_APP_RESUME_DELAY_MS)
+                    pausedForOtherApp = false
+                    suspendedBySystemSilence = false
+                    systemSilenceLoggedOnce.set(false)
+                    evaluateLifecycle()
+                }
+                return
+            }
+
+            if (ourSilenced && !handoffInProgress.get()) {
+                handleSystemSilencedMicrophone()
+            }
+        }
+    }
+
     init {
+        runCatching {
+            audioManager.registerAudioRecordingCallback(recordingCallback, mainHandler)
+        }
+
         remoteMicStreamer.onBeforeSpeechStart = {
             pauseForSpeechRecognizer()
         }
@@ -111,6 +179,11 @@ class OpenWakeWordManager(
                 latestConnected = connected
                 latestEnabled = enabled
                 latestThreshold = threshold.coerceIn(0.20f, 0.95f)
+                if (!connected || !enabled) {
+                    pausedForOtherApp = false
+                    suspendedBySystemSilence = false
+                    systemSilenceLoggedOnce.set(false)
+                }
                 evaluateLifecycle()
             }
         }
@@ -118,7 +191,40 @@ class OpenWakeWordManager(
 
     fun refreshAfterPermissionGrant() {
         scope.launch {
+            suspendedBySystemSilence = false
+            systemSilenceLoggedOnce.set(false)
             evaluateLifecycle()
+        }
+    }
+
+    /**
+     * Called from MainActivity.onResume() when the user brings the app to foreground
+     * during an active car session: clears any system-silence suspension and restarts wake-word
+     * with a fresh microphone FGS token so it keeps working even after locking the screen again.
+     */
+    fun resumeFromForeground() {
+        scope.launch {
+            val wasSuspended = suspendedBySystemSilence
+            suspendedBySystemSilence = false
+            systemSilenceLoggedOnce.set(false)
+            if (wasSuspended || (latestEnabled && latestConnected && listenJob?.isActive != true)) {
+                evaluateLifecycle()
+            }
+        }
+    }
+
+    private fun handleSystemSilencedMicrophone() {
+        if (suspendedBySystemSilence) return
+        suspendedBySystemSilence = true
+        stopListeningInternal()
+        if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
+            DiagnosticLogger.logInfo(
+                "OPENWAKEWORD",
+                "Microfono sospeso dal sistema: altra app in uso o avvio a schermo bloccato",
+            )
+        }
+        if (latestEnabled && latestConnected) {
+            _statusText.value = "Sospesa dal sistema (apri app per riattivare)"
         }
     }
 
@@ -141,7 +247,7 @@ class OpenWakeWordManager(
             _statusText.value = "In attesa di connessione auto"
             return
         }
-        if (handoffInProgress.get()) {
+        if (handoffInProgress.get() || pausedForOtherApp || suspendedBySystemSilence) {
             return
         }
 
@@ -206,22 +312,16 @@ class OpenWakeWordManager(
             return
         }
 
-        // Attach software AEC / NoiseSuppressor / AGC on the AudioRecord session for reliable voice pickup with music.
+        // Attach NoiseSuppressor only if available (no VOICE_COMMUNICATION / AEC VoIP mode that blocks WhatsApp).
         val sessionId = recorder.audioSessionId
-        val aec = if (runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)) {
-            runCatching { AcousticEchoCanceler.create(sessionId)?.apply { enabled = true } }.getOrNull()
-        } else null
+        activeAudioSessionId = sessionId
         val ns = if (runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)) {
             runCatching { NoiseSuppressor.create(sessionId)?.apply { enabled = true } }.getOrNull()
         } else null
-        val agc = if (runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false)) {
-            runCatching { AutomaticGainControl.create(sessionId)?.apply { enabled = true } }.getOrNull()
-        } else null
 
         val env = ortEnv ?: run {
-            runCatching { aec?.release() }
+            activeAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
             runCatching { ns?.release() }
-            runCatching { agc?.release() }
             runCatching { recorder.release() }
             return
         }
@@ -243,7 +343,6 @@ class OpenWakeWordManager(
         val embInputBuffer = FloatArray(MEL_WINDOW_FRAMES * MEL_BINS)
         val kwInputBuffer = FloatArray(EMBEDDING_WINDOW_SIZE * EMBEDDING_DIM)
         var consecutiveZeroFrames = 0
-        var needAudioStreamRestart = false
 
         try {
             recorder.startRecording()
@@ -254,7 +353,9 @@ class OpenWakeWordManager(
                 listenJob?.isActive == true &&
                 latestEnabled &&
                 latestConnected &&
-                !handoffInProgress.get()
+                !handoffInProgress.get() &&
+                !pausedForOtherApp &&
+                !suspendedBySystemSilence
             ) {
                 val read = readFullFrame(recorder, pcmShorts)
                 if (read < FRAME_SAMPLES) {
@@ -262,8 +363,8 @@ class OpenWakeWordManager(
                     continue
                 }
 
-                // Zero-stream watchdog: if Android/OEM silenced AudioRecord (all zeros for > 3s),
-                // log once per 60s and cleanly restart the audio stream.
+                // Zero-stream guard: if Android silenced the mic in background (>3s of all zeros),
+                // pause cleanly instead of retrying in an infinite 60s loop.
                 var hasNonZero = false
                 for (i in 0 until FRAME_SAMPLES) {
                     if (pcmShorts[i].toInt() != 0) {
@@ -274,15 +375,7 @@ class OpenWakeWordManager(
                 if (!hasNonZero) {
                     consecutiveZeroFrames++
                     if (consecutiveZeroFrames >= ZERO_STREAM_THRESHOLD_FRAMES) {
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastZeroStreamLogElapsedMs.get() >= ZERO_STREAM_LOG_COOLDOWN_MS) {
-                            lastZeroStreamLogElapsedMs.set(now)
-                            DiagnosticLogger.logError(
-                                "OPENWAKEWORD",
-                                "AudioRecord legge solo zeri per >3s — riavvio pulito stream audio",
-                            )
-                        }
-                        needAudioStreamRestart = true
+                        handleSystemSilencedMicrophone()
                         break
                     }
                 } else {
@@ -350,34 +443,32 @@ class OpenWakeWordManager(
                 val now = SystemClock.elapsedRealtime()
                 if (score >= latestThreshold && now - lastTriggerElapsedMs.get() >= COOLDOWN_MS) {
                     lastTriggerElapsedMs.set(now)
-                    // Immediately stop and release AudioRecord before launching SpeechRecognizer.
-                    runCatching { recorder.stop() }
+                    // Immediately stop and release AudioRecord + NoiseSuppressor before handing off to SpeechRecognizer.
+                    activeAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
+                    runCatching { ns?.release() }
+                    runCatching {
+                        if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            recorder.stop()
+                        }
+                    }
                     runCatching { recorder.release() }
                     onJarvisDetected(score)
                     return
                 }
             }
         } catch (t: Throwable) {
-            if (latestEnabled && latestConnected && !handoffInProgress.get()) {
+            if (latestEnabled && latestConnected && !handoffInProgress.get() && !pausedForOtherApp && !suspendedBySystemSilence) {
                 DiagnosticLogger.logError("OPENWAKEWORD", "Errore loop rilevamento OpenWakeWord", t)
             }
         } finally {
-            runCatching { aec?.release() }
+            activeAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
             runCatching { ns?.release() }
-            runCatching { agc?.release() }
             runCatching {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     recorder.stop()
                 }
             }
             runCatching { recorder.release() }
-            if (needAudioStreamRestart && latestEnabled && latestConnected && !handoffInProgress.get()) {
-                restartJob?.cancel()
-                restartJob = scope.launch {
-                    delay(RESTART_DELAY_MS)
-                    evaluateLifecycle()
-                }
-            }
         }
     }
 
@@ -536,8 +627,8 @@ class OpenWakeWordManager(
 
     @SuppressLint("MissingPermission")
     private fun createAudioRecord(bufferBytes: Int): AudioRecord? {
+        // Use VOICE_RECOGNITION (fallback MIC); NEVER VOICE_COMMUNICATION (triggers VoIP routing & blocks WhatsApp).
         val sources = listOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
         )
@@ -582,8 +673,8 @@ class OpenWakeWordManager(
         private const val EMBEDDING_WINDOW_SIZE: Int = 16
         private const val COOLDOWN_MS: Long = 2_000L
         private const val RESTART_DELAY_MS: Long = 600L
+        private const val OTHER_APP_RESUME_DELAY_MS: Long = 1_500L
         private const val ZERO_STREAM_THRESHOLD_FRAMES: Int = 38 // ~3.04s of all-zero 80ms frames
-        private const val ZERO_STREAM_LOG_COOLDOWN_MS: Long = 60_000L
 
         private const val ASSET_MEL: String = "wakeword/melspectrogram.onnx"
         private const val ASSET_EMBEDDING: String = "wakeword/embedding_model.onnx"

@@ -340,9 +340,9 @@ class PhoneSpeedCameraDetector(
 
     private fun buildOutboundHttpClient(cellularNetwork: Network?): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .callTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
         if (cellularNetwork != null) {
             builder.socketFactory(cellularNetwork.socketFactory)
             builder.dns(

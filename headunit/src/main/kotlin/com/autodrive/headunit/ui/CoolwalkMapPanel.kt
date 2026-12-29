@@ -1,15 +1,8 @@
 package com.autodrive.headunit.ui
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.PackageManager
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -85,7 +78,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -111,9 +103,6 @@ import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
-import org.maplibre.android.location.LocationComponentActivationOptions
-import org.maplibre.android.location.modes.CameraMode
-import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -569,9 +558,8 @@ fun CoolwalkMapPanel(
                     if (!isSatellite && nightMode) {
                         enhanceNightRoadContrast(style)
                     }
-                    enableGpsTrackingIfPermitted(context, map, style)
                     renderRouteOnStyle(style, activeRoute)
-                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, activeRoute != null)
+                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
                 }
             }
         }
@@ -684,7 +672,7 @@ fun CoolwalkMapPanel(
                     runCatching {
                         val style = map.style
                         if (style != null && style.isFullyLoaded) {
-                            renderSnappedCarPuck(style, targetLat, targetLon, activeRoute != null)
+                            renderSnappedCarPuck(style, targetLat, targetLon, showSnappedPuck = true)
                         }
                         if (nativeTracker.isTrackingGps) {
                             val mode = nativeTracker.orientationMode
@@ -710,22 +698,7 @@ fun CoolwalkMapPanel(
         }
     }
 
-    fun processGpsFix(location: Location) {
-        val ageMs = ((SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L).coerceAtLeast(0L)
-        processGpsCoordinates(
-            latitude = location.latitude,
-            longitude = location.longitude,
-            speedMps = if (location.hasSpeed()) location.speed else 0f,
-            hasBearing = location.hasBearing(),
-            bearing = location.bearing,
-            hasAccuracy = location.hasAccuracy(),
-            accuracy = location.accuracy,
-            fixAgeMs = ageMs,
-            notifyNavState = true,
-        )
-    }
-
-    // Primary GPS source: high-priority fixes streamed from :phone over WebSocket.
+    // Exclusive GPS source: high-priority fixes streamed from :phone over WebSocket (Android Auto style).
     LaunchedEffect(navState.phoneGpsFix, navState.phoneGpsReceivedAtMs) {
         val fix = navState.phoneGpsFix ?: return@LaunchedEffect
         processGpsCoordinates(
@@ -836,7 +809,7 @@ fun CoolwalkMapPanel(
                     runCatching {
                         val style = map.style
                         if (style != null && style.isFullyLoaded) {
-                            renderSnappedCarPuck(style, curRenderLat, curRenderLon, hasRoute)
+                            renderSnappedCarPuck(style, curRenderLat, curRenderLon, showSnappedPuck = true)
                         }
                         if (nativeTracker.isTrackingGps) {
                             val mode = nativeTracker.orientationMode
@@ -881,61 +854,6 @@ fun CoolwalkMapPanel(
                 bearingDeg = currentBearing,
                 durationMs = CAMERA_ANIM_DURATION_MS,
             )
-        }
-    }
-
-    // Fallback local tablet GPS (used automatically if no phone GPS fix arrived in the last 3s).
-    DisposableEffect(context) {
-        val fineGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-        val coarseGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-
-        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        val listener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                val phoneFixAgeMs = System.currentTimeMillis() - nativeTracker.latestPhoneGpsReceivedAtMs
-                if (nativeTracker.latestPhoneGpsReceivedAtMs > 0L && phoneFixAgeMs <= PHONE_GPS_FALLBACK_TIMEOUT_MS) {
-                    return
-                }
-                processGpsFix(location)
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-        }
-
-        if ((fineGranted || coarseGranted) && locationManager != null) {
-            runCatching {
-                val lastKnown = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                    ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                if (lastKnown != null) {
-                    processGpsFix(lastKnown)
-                }
-                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        1_500L,
-                        2f,
-                        listener,
-                    )
-                } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER,
-                        4_000L,
-                        10f,
-                        listener,
-                    )
-                }
-            }
-        }
-
-        onDispose {
-            runCatching { locationManager?.removeUpdates(listener) }
         }
     }
 
@@ -1004,9 +922,8 @@ fun CoolwalkMapPanel(
                         runCatching {
                             map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                                 if (!isDestroyed && style.isFullyLoaded) {
-                                    enableGpsTrackingIfPermitted(context, map, style)
                                     renderRouteOnStyle(style, nativeTracker.latestActiveRoute)
-                                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, nativeTracker.latestActiveRoute != null)
+                                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
                                 }
                             }
                         }
@@ -1048,7 +965,7 @@ fun CoolwalkMapPanel(
             val style = map.style
             if (style != null && style.isFullyLoaded) {
                 renderRouteOnStyle(style, route)
-                renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, route != null)
+                renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
             }
         }
         if (route != null) {
@@ -1681,8 +1598,6 @@ fun CoolwalkMapPanel(
                                     bearingDeg = currentBearing,
                                     durationMs = 600,
                                 )
-                            } else {
-                                recenterOnGps(context, mapRef)
                             }
                         },
                         shape = CoolwalkPalette.PillShape,
@@ -1723,8 +1638,6 @@ fun CoolwalkMapPanel(
                                     bearingDeg = currentBearing,
                                     durationMs = 600,
                                 )
-                            } else {
-                                recenterOnGps(context, mapRef)
                             }
                         },
                         shape = CircleShape,
@@ -3040,66 +2953,6 @@ private fun MapShortcutChip(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
         )
-    }
-}
-
-@SuppressLint("MissingPermission")
-private fun enableGpsTrackingIfPermitted(
-    context: Context,
-    map: MapLibreMap,
-    style: Style,
-) {
-    val fineGranted = ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.ACCESS_FINE_LOCATION,
-    ) == PackageManager.PERMISSION_GRANTED
-    val coarseGranted = ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.ACCESS_COARSE_LOCATION,
-    ) == PackageManager.PERMISSION_GRANTED
-
-    if (!fineGranted && !coarseGranted) return
-
-    runCatching {
-        val locationComponent = map.locationComponent
-        locationComponent.activateLocationComponent(
-            LocationComponentActivationOptions.builder(context, style).build(),
-        )
-        locationComponent.isLocationComponentEnabled = true
-        locationComponent.cameraMode = CameraMode.TRACKING_COMPASS
-        locationComponent.renderMode = RenderMode.GPS
-    }
-}
-
-@SuppressLint("MissingPermission")
-private fun recenterOnGps(
-    context: Context,
-    map: MapLibreMap?,
-) {
-    if (map == null) return
-    val fineGranted = ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.ACCESS_FINE_LOCATION,
-    ) == PackageManager.PERMISSION_GRANTED
-    if (!fineGranted) return
-
-    runCatching {
-        val locComp = map.locationComponent
-        if (locComp.isLocationComponentActivated) {
-            locComp.cameraMode = CameraMode.TRACKING_COMPASS
-            locComp.lastKnownLocation?.let { loc ->
-                map.animateCamera(
-                    CameraUpdateFactory.newCameraPosition(
-                        CameraPosition.Builder()
-                            .target(LatLng(loc.latitude, loc.longitude))
-                            .zoom(16.0)
-                            .tilt(40.0)
-                            .build(),
-                    ),
-                    650,
-                )
-            }
-        }
     }
 }
 

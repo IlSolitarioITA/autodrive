@@ -20,6 +20,7 @@ import com.autodrive.phone.MainActivity
 import com.autodrive.phone.data.PhonePreferences
 import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
+import com.autodrive.phone.network.WifiLinkStatus
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.NetworkConfig
@@ -179,6 +180,21 @@ class OtaManagerPhone(
             }
 
             val (cellularNet, releaseCellularCallback) = acquireCellularNetworkForOta()
+            val connState = connector.state.value
+            val onOfflineHeadunitWifi =
+                connState.wifiStatus == WifiLinkStatus.CONNECTED || connState.wsStatus == WsClientStatus.CONNECTED
+            if (cellularNet == null && onOfflineHeadunitWifi && !autoInstallPhoneUpdate) {
+                releaseCellularCallback()
+                // Automatic background/connect check while on headunit Wi-Fi Direct without cellular yet:
+                // silently defer instead of failing with UnknownHostException.
+                _state.update {
+                    it.copy(
+                        status = PhoneOtaStatus.IDLE,
+                        statusMessage = "In attesa rete 4G/5G per controllo OTA...",
+                    )
+                }
+                return@launch
+            }
             val client = buildOutboundHttpClient(cellularNet)
 
             try {

@@ -134,6 +134,12 @@ class CompanionForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_PROMOTE_MIC_FGS -> {
+                startForegroundWithType(buildNotification(runtime.connector.state.value))
+                runtime.wakeWordManager.resumeFromForeground()
+                return START_STICKY
+            }
+
             ACTION_START_AUTO_CONNECT -> {
                 startForegroundWithType(buildNotification(runtime.connector.state.value))
                 startAutoConnectLoop()
@@ -539,6 +545,7 @@ class CompanionForegroundService : Service() {
         const val ACTION_STOP: String = "com.autodrive.phone.action.STOP"
         const val ACTION_START_AUTO_CONNECT: String = "com.autodrive.phone.action.START_AUTO_CONNECT"
         const val ACTION_STOP_AUTO_CONNECT: String = "com.autodrive.phone.action.STOP_AUTO_CONNECT"
+        const val ACTION_PROMOTE_MIC_FGS: String = "com.autodrive.phone.action.PROMOTE_MIC_FGS"
         const val EXTRA_SSID: String = "extra_ssid"
         const val EXTRA_PASSPHRASE: String = "extra_passphrase"
         const val EXTRA_HOST_OVERRIDE: String = "extra_host_override"
@@ -588,6 +595,13 @@ class CompanionForegroundService : Service() {
                 action = ACTION_STOP_AUTO_CONNECT
             }
             runCatching { context.startService(intent) }
+        }
+
+        fun promoteMicrophoneForeground(context: Context) {
+            val intent = Intent(context, CompanionForegroundService::class.java).apply {
+                action = ACTION_PROMOTE_MIC_FGS
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
         }
 
         private fun safeStartForegroundService(context: Context, intent: Intent): Boolean {

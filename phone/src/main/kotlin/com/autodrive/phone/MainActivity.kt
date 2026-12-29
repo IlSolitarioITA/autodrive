@@ -127,6 +127,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         permissionsMissingState.value = hasMissingEssentialPermissions()
         ignoringBatteryState.value = isIgnoringBatteryOptimizations()
+        if (::runtime.isInitialized && runtime.connector.state.value.serviceRunning) {
+            CompanionForegroundService.promoteMicrophoneForeground(this)
+            runtime.wakeWordManager.resumeFromForeground()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

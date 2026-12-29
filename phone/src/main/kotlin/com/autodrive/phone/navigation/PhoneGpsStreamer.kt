@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.data.PhonePreferences
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.protocol.AutoMessage
@@ -199,6 +200,7 @@ class PhoneGpsStreamer(
         prevFallbackLocation = null
         lastForwardedElapsedNanos = 0L
         isStreaming = true
+        DiagnosticLogger.logInfo("GPS", "GPS attivo su smartphone (sorgente primaria per headunit)")
 
         scope.launch(Dispatchers.Main) {
             // Run BOTH direct hardware GPS_PROVIDER (minTime=0) AND high-accuracy FusedLocation in parallel,
