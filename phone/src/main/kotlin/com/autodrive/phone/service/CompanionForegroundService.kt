@@ -49,7 +49,8 @@ class CompanionForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
     private lateinit var runtime: PhoneRuntime
     private var autoConnectLoopJob: Job? = null
-    private var wakeWordWakeLock: PowerManager.WakeLock? = null
+    private var sessionWakeLock: PowerManager.WakeLock? = null
+    private var sessionWifiLock: WifiManager.WifiLock? = null
     private var wifiStateReceiverRegistered: Boolean = false
 
     @Volatile
@@ -96,22 +97,23 @@ class CompanionForegroundService : Service() {
             }
         }
 
-        // Hold PARTIAL_WAKE_LOCK ONLY while connected to headunit AND wake-word is enabled,
-        // and ensure FOREGROUND_SERVICE_TYPE_MICROPHONE is active before screen turns off.
+        // Hold PARTIAL_WAKE_LOCK + WifiLock for the ENTIRE connected tablet session
+        // (keeps GPS + HTTP proxy :8766 + wake-word responsive even while phone screen is locked).
         serviceScope.launch {
-            combine(
-                runtime.connector.state.map { it.wsStatus == WsClientStatus.CONNECTED }.distinctUntilChanged(),
-                runtime.preferences.settings.map { it.jarvisWakeWordEnabled }.distinctUntilChanged(),
-            ) { connected, wakeEnabled ->
-                connected && wakeEnabled
-            }.collect { shouldHoldWakeLock ->
-                if (shouldHoldWakeLock) {
-                    acquireWakeWordWakeLock()
-                    startForegroundWithType(buildNotification(runtime.connector.state.value))
-                } else {
-                    releaseWakeWordWakeLock()
+            runtime.connector.state
+                .map { state ->
+                    state.wsStatus == WsClientStatus.CONNECTED ||
+                        state.wifiStatus == com.autodrive.phone.network.WifiLinkStatus.CONNECTED
                 }
-            }
+                .distinctUntilChanged()
+                .collect { connectedToTablet ->
+                    if (connectedToTablet) {
+                        acquireSessionLocks()
+                        startForegroundWithType(buildNotification(runtime.connector.state.value))
+                    } else {
+                        releaseSessionLocks()
+                    }
+                }
         }
     }
 
@@ -126,7 +128,7 @@ class CompanionForegroundService : Service() {
                 cancelWifiOffNotification()
                 autoConnectLoopJob?.cancel()
                 autoConnectLoopJob = null
-                releaseWakeWordWakeLock()
+                releaseSessionLocks()
                 runCatching { runtime.proxyServer.stop() }
                 runCatching { runtime.connector.disconnect() }
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -180,7 +182,7 @@ class CompanionForegroundService : Service() {
         unregisterWifiStateReceiver()
         autoConnectLoopJob?.cancel()
         autoConnectLoopJob = null
-        releaseWakeWordWakeLock()
+        releaseSessionLocks()
         runCatching { runtime.proxyServer.stop() }
         runCatching { runtime.connector.disconnect() }
         serviceScope.cancel()
@@ -401,27 +403,54 @@ class CompanionForegroundService : Service() {
         wifiStateReceiverRegistered = false
     }
 
-    private fun acquireWakeWordWakeLock() {
+    private fun acquireSessionLocks() {
         runCatching {
-            val current = wakeWordWakeLock
-            if (current != null && current.isHeld) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoDrive:WakeWordLock").apply {
-                setReferenceCounted(false)
-                acquire()
+            val current = sessionWakeLock
+            if (current == null || !current.isHeld) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    sessionWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoDrive:SessionWakeLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
             }
-            wakeWordWakeLock = wl
+        }
+        runCatching {
+            val currentWifi = sessionWifiLock
+            if (currentWifi == null || !currentWifi.isHeld) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    sessionWifiLock = wm.createWifiLock(lockMode, "AutoDrive:SessionWifiLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
+            }
         }
     }
 
-    private fun releaseWakeWordWakeLock() {
+    private fun releaseSessionLocks() {
         runCatching {
-            val current = wakeWordWakeLock
+            val current = sessionWakeLock
             if (current != null && current.isHeld) {
                 current.release()
             }
         }
-        wakeWordWakeLock = null
+        sessionWakeLock = null
+        runCatching {
+            val currentWifi = sessionWifiLock
+            if (currentWifi != null && currentWifi.isHeld) {
+                currentWifi.release()
+            }
+        }
+        sessionWifiLock = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

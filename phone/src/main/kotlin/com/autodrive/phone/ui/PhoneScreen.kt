@@ -119,6 +119,8 @@ fun PhonePhase1Screen(
     carBtConnected: Boolean,
     ignoringBatteryOptimizations: Boolean = true,
     hasMissingEssentialPermissions: Boolean = false,
+    hasBackgroundLocationPermission: Boolean = true,
+    onOpenAppPermissionsSettings: () -> Unit = {},
     connectionStateFlow: StateFlow<PhoneConnectionState>,
     proxyStateFlow: StateFlow<ProxyServerState>,
     mediaBridgeActiveFlow: StateFlow<Boolean>,
@@ -395,6 +397,7 @@ fun PhonePhase1Screen(
                     // Single collapsible "Salute Sistema" pill (disappears completely when all checks pass)
                     val healthItems = remember(
                         hasMissingEssentialPermissions,
+                        hasBackgroundLocationPermission,
                         mediaBridgeActive,
                         ignoringBatteryOptimizations,
                         savedSettings.tomtomApiKey,
@@ -407,6 +410,16 @@ fun PhonePhase1Screen(
                                         title = "Permessi essenziali mancanti",
                                         subtitle = "Posizione, Microfono, Bluetooth, Chiamate e Rubrica",
                                         actionLabel = "Concedi",
+                                    ),
+                                )
+                            }
+                            if (!hasBackgroundLocationPermission) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "bg_location",
+                                        title = "Posizione sempre attiva (per avvio a schermo spento)",
+                                        subtitle = "Imposta 'Consenti sempre' per GPS e mappa immediata a telefono bloccato",
+                                        actionLabel = "Impostazioni",
                                     ),
                                 )
                             }
@@ -1387,6 +1400,16 @@ fun PhonePhase1Screen(
             if (hasMissingEssentialPermissions) {
                 add(SystemHealthIssue("perms", "Permessi essenziali mancanti", "Posizione, Microfono, Bluetooth, Chiamate e Rubrica", "Concedi"))
             }
+            if (!hasBackgroundLocationPermission) {
+                add(
+                    SystemHealthIssue(
+                        "bg_location",
+                        "Posizione sempre attiva (per avvio a schermo spento)",
+                        "Imposta 'Consenti sempre' per GPS e mappa immediata a telefono bloccato",
+                        "Impostazioni",
+                    ),
+                )
+            }
             if (!mediaBridgeActive) {
                 add(SystemHealthIssue("notif", "Accesso notifiche disattivato", "Necessario per musica, messaggi e auto-connect BT", "Abilita"))
             }
@@ -1459,6 +1482,7 @@ fun PhonePhase1Screen(
                                         showSystemHealthSheet = false
                                         when (issue.id) {
                                             "perms" -> onRequestPermissions()
+                                            "bg_location" -> onOpenAppPermissionsSettings()
                                             "notif" -> onOpenNotificationAccess()
                                             "battery" -> onRequestIgnoreBatteryOptimizations()
                                             "apikeys" -> activeTab = PhoneTab.SETTINGS

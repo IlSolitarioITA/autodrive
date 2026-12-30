@@ -499,7 +499,18 @@ class PhoneRemoteMicStreamer(
             return true
         }
 
-        // 5. Two-level intelligent music search ("metti ...", "riproduci ...", "fai partire ...", "cerca canzone ...")
+        // 5. Dedicated Playlist playback ("metti la playlist ...", "riproduci la playlist ...", "playlist ...")
+        // Supports spoken Italian emoji names (e.g. "cuore giallo" -> 💛).
+        extractVoicePlaylistQuery(norm)?.let { playlistName ->
+            scope.launch {
+                delay(200L)
+                MediaBridgeListener.searchAndPlayPlaylistFromVoice(playlistName)
+            }
+            // Leave the newly started playlist playing without sending a duplicate play().
+            return false
+        }
+
+        // 6. Two-level intelligent music search ("metti ...", "riproduci ...", "fai partire ...", "cerca canzone ...")
         extractVoiceMusicSearchQuery(norm)?.let { songQuery ->
             scope.launch {
                 delay(200L)
@@ -531,6 +542,32 @@ class PhoneRemoteMicStreamer(
             norm.contains("brano precedente") ||
             norm.contains("ricomincia canzone") ||
             norm.contains("ricomincia brano")
+    }
+
+    private fun extractVoicePlaylistQuery(norm: String): String? {
+        val prefixes = listOf(
+            "fai partire la playlist ",
+            "fai partire playlist ",
+            "riproduci la playlist ",
+            "riproduci playlist ",
+            "metti la playlist ",
+            "metti playlist ",
+            "avvia la playlist ",
+            "avvia playlist ",
+            "cerca la playlist ",
+            "cerca playlist ",
+            "playlist ",
+        )
+        for (prefix in prefixes) {
+            val idx = norm.indexOf(prefix)
+            if (idx >= 0) {
+                val name = norm.substring(idx + prefix.length).trim()
+                if (name.isNotEmpty()) {
+                    return name
+                }
+            }
+        }
+        return null
     }
 
     private fun extractVoiceMusicSearchQuery(norm: String): String? {

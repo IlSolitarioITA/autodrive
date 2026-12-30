@@ -202,6 +202,10 @@ class PhoneGpsStreamer(
         isStreaming = true
         DiagnosticLogger.logInfo("GPS", "GPS attivo su smartphone (sorgente primaria per headunit)")
 
+        // Immediately send the last known location so :headunit centers the map right away
+        // without waiting for a cold GPS fix (works even when phone screen is off).
+        emitImmediateLastKnownLocation()
+
         scope.launch(Dispatchers.Main) {
             // Run BOTH direct hardware GPS_PROVIDER (minTime=0) AND high-accuracy FusedLocation in parallel,
             // forwarding whichever produces the freshest elapsedRealtimeNanos fix.
@@ -219,6 +223,54 @@ class PhoneGpsStreamer(
                 }.getOrDefault(false)
             } ?: false
             usingFusedClient = fusedStarted
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun emitImmediateLastKnownLocation() {
+        val lm = locationManager
+        val platformBest = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER,
+        ).mapNotNull { provider ->
+            runCatching { lm?.getLastKnownLocation(provider) }.getOrNull()
+        }.maxByOrNull { it.time }
+
+        if (platformBest != null) {
+            sendLastKnownSeedLocation(platformBest)
+        }
+
+        fusedClient?.let { client ->
+            runCatching {
+                client.lastLocation.addOnSuccessListener { fusedLoc ->
+                    if (fusedLoc != null && isStreaming && lastForwardedElapsedNanos == 0L) {
+                        if (platformBest == null || fusedLoc.time > platformBest.time) {
+                            sendLastKnownSeedLocation(fusedLoc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendLastKnownSeedLocation(location: Location) {
+        if (!isStreaming) return
+        val ageMs = (System.currentTimeMillis() - location.time).coerceAtLeast(0L)
+        if (ageMs > LAST_KNOWN_MAX_AGE_MS) return
+        val msg = AutoMessage.LocationUpdate(
+            lat = location.latitude,
+            lon = location.longitude,
+            speedMps = 0f,
+            bearing = if (location.hasBearing()) location.bearing else 0f,
+            accuracy = if (location.hasAccuracy()) location.accuracy else 25f,
+            timestampMs = System.currentTimeMillis(),
+            speedLimitKmh = speedLimitResolver.currentSpeedLimitKmh,
+            fixTimestampElapsedMs = SystemClock.elapsedRealtime(),
+            fixAgeMs = 0L,
+        )
+        scope.launch {
+            connector.send(msg)
         }
     }
 
@@ -275,5 +327,6 @@ class PhoneGpsStreamer(
         private const val FALLBACK_SPEED_MAX_ACCURACY_M: Float = 35f
         private const val ZERO_SPEED_THRESHOLD_MPS: Float = 0.7f // ~2.5 km/h anti-jitter floor
         private const val MAX_FIX_AGE_NANOS: Long = 2_000_000_000L // 2000ms
+        private const val LAST_KNOWN_MAX_AGE_MS: Long = 30L * 60L * 1_000L // 30 min seed window
     }
 }

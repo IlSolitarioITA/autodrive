@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private var pendingAssociationMac: String? = null
     private var pendingBackupIncludeApiKeys: Boolean = false
     private val permissionsMissingState = mutableStateOf(false)
+    private val backgroundLocationGrantedState = mutableStateOf(true)
     private val ignoringBatteryState = mutableStateOf(true)
 
     private val exportBackupLauncher = registerForActivityResult(
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         permissionsMissingState.value = hasMissingEssentialPermissions()
+        backgroundLocationGrantedState.value = hasBackgroundLocationPermission()
         if (::runtime.isInitialized) {
             runtime.callManager.refreshListenerIfPermitted()
             runtime.wakeWordManager.refreshAfterPermissionGrant()
@@ -126,6 +128,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         permissionsMissingState.value = hasMissingEssentialPermissions()
+        backgroundLocationGrantedState.value = hasBackgroundLocationPermission()
         ignoringBatteryState.value = isIgnoringBatteryOptimizations()
         if (::runtime.isInitialized && runtime.connector.state.value.serviceRunning) {
             CompanionForegroundService.promoteMicrophoneForeground(this)
@@ -167,12 +170,14 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(!PhoneApplication.readLastCrash(this@MainActivity).isNullOrBlank())
             }
             val hasMissingPerms by remember { permissionsMissingState }
+            val hasBackgroundLocation by remember { backgroundLocationGrantedState }
 
             LaunchedEffect(Unit) {
                 bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
                 carBtConnected = runtime.carBluetoothPrefs.queryActiveTargetBluetoothConnected()
                 ignoringBatteryState.value = isIgnoringBatteryOptimizations()
                 permissionsMissingState.value = hasMissingEssentialPermissions()
+                backgroundLocationGrantedState.value = hasBackgroundLocationPermission()
                 if (runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
                     carBtConnected &&
                     runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
@@ -189,6 +194,8 @@ class MainActivity : ComponentActivity() {
                     carBtConnected = carBtConnected,
                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     hasMissingEssentialPermissions = hasMissingPerms,
+                    hasBackgroundLocationPermission = hasBackgroundLocation,
+                    onOpenAppPermissionsSettings = { openAppPermissionsSettings() },
                     connectionStateFlow = runtime.connector.state,
                     proxyStateFlow = runtime.proxyServer.state,
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
@@ -593,6 +600,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
             cdm.associate(request, callback, null)
+        }
+    }
+
+    private fun hasBackgroundLocationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun openAppPermissionsSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
         }
     }
 

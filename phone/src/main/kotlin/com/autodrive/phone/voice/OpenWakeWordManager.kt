@@ -89,6 +89,9 @@ class OpenWakeWordManager(
     private var activeAudioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
 
     @Volatile
+    private var lastKnownOurSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
+
+    @Volatile
     private var pausedForOtherApp: Boolean = false
 
     @Volatile
@@ -108,11 +111,17 @@ class OpenWakeWordManager(
 
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+            // If suspended due to system silence (background / locked screen start), NEVER schedule
+            // an automatic retry from audio config churn — wait strictly for foreground resume.
+            if (suspendedBySystemSilence) return
+
             val list = configs.orEmpty()
             val ourSession = activeAudioSessionId
+            val lastOurSession = lastKnownOurSessionId
 
             val otherAppActive = list.any { cfg ->
-                ourSession == AudioManager.AUDIO_SESSION_ID_GENERATE || cfg.clientAudioSessionId != ourSession
+                val sid = cfg.clientAudioSessionId
+                sid != ourSession && sid != lastOurSession
             }
             val ourSilenced = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                 ourSession != AudioManager.AUDIO_SESSION_ID_GENERATE
@@ -143,9 +152,9 @@ class OpenWakeWordManager(
                 otherAppResumeJob = scope.launch {
                     delay(OTHER_APP_RESUME_DELAY_MS)
                     pausedForOtherApp = false
-                    suspendedBySystemSilence = false
-                    systemSilenceLoggedOnce.set(false)
-                    evaluateLifecycle()
+                    if (!suspendedBySystemSilence) {
+                        evaluateLifecycle()
+                    }
                 }
                 return
             }
@@ -216,6 +225,11 @@ class OpenWakeWordManager(
     private fun handleSystemSilencedMicrophone() {
         if (suspendedBySystemSilence) return
         suspendedBySystemSilence = true
+        pausedForOtherApp = false
+        restartJob?.cancel()
+        restartJob = null
+        otherAppResumeJob?.cancel()
+        otherAppResumeJob = null
         stopListeningInternal()
         if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
             DiagnosticLogger.logInfo(
@@ -315,6 +329,7 @@ class OpenWakeWordManager(
         // Attach NoiseSuppressor only if available (no VOICE_COMMUNICATION / AEC VoIP mode that blocks WhatsApp).
         val sessionId = recorder.audioSessionId
         activeAudioSessionId = sessionId
+        lastKnownOurSessionId = sessionId
         val ns = if (runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)) {
             runCatching { NoiseSuppressor.create(sessionId)?.apply { enabled = true } }.getOrNull()
         } else null
@@ -590,6 +605,7 @@ class OpenWakeWordManager(
     private fun scheduleRestartAfterSpeech() {
         handoffInProgress.set(false)
         restartJob?.cancel()
+        if (suspendedBySystemSilence) return
         restartJob = scope.launch {
             delay(RESTART_DELAY_MS)
             // Ensure previous listen loop is fully stopped so mel/embedding buffers and AudioRecord start fresh.

@@ -3,6 +3,7 @@ package com.autodrive.headunit.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -114,6 +115,8 @@ import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.LineString
+import org.maplibre.geojson.MultiLineString
 import okhttp3.Cache
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
@@ -125,6 +128,7 @@ import java.net.Proxy
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -170,6 +174,11 @@ private const val PHONE_GPS_FALLBACK_TIMEOUT_MS = 3_000L
 private const val CAMERA_ANIM_DURATION_MS = 250
 private const val MANUAL_PAN_REALIGN_MS = 8_000L
 private const val ROAD_SNAP_MAX_METERS = 30.0
+private const val FREE_DRIVE_SNAP_MAX_METERS = 14.0
+private const val FREE_DRIVE_SNAP_MIN_SPEED_MPS = 1.5f
+private const val FREE_DRIVE_SNAP_MAX_ANGLE_DEG = 45.0
+private const val FREE_DRIVE_SNAP_QUERY_RADIUS_PX = 24f
+private const val FREE_DRIVE_SNAP_INTERVAL_MS = 200L // max 5 Hz queryRenderedFeatures
 private const val DOUBLE_TAP_MIN_MS = 60L
 private const val DOUBLE_TAP_MAX_MS = 320L
 private const val DOUBLE_TAP_COOLDOWN_MS = 650L
@@ -203,6 +212,8 @@ private class NativeMapTracker(
     @Volatile var orientationMode: MapOrientationMode = MapOrientationMode.HEADING_UP
     @Volatile var isTunnelDeadReckoning: Boolean = false
     @Volatile var smoothedZoom: Double = DRIVING_ZOOM
+    @Volatile var lastFreeDriveSnapMs: Long = 0L
+    @Volatile var roadLayerIds: Array<String> = emptyArray()
 }
 
 private const val SATELLITE_HYBRID_STYLE_JSON = """
@@ -555,6 +566,7 @@ fun CoolwalkMapPanel(
                     if (!isMapSafe() || !style.isFullyLoaded) return@setStyle
                     mapTilesLoaded = true
                     styleLoadFailed = false
+                    nativeTracker.roadLayerIds = extractRenderedRoadLayerIds(style)
                     if (!isSatellite && nightMode) {
                         enhanceNightRoadContrast(style)
                     }
@@ -621,11 +633,40 @@ fun CoolwalkMapPanel(
             targetLon = snappedRouteMatch.second
             nativeTracker.currentBearing = snappedRouteMatch.third
         } else {
-            targetLat = compLat
-            targetLon = compLon
             // Free drive: freeze bearing below 2.5 m/s (~9 km/h) so map never spins when slow/stopped.
             if (hasBearing && speedMps >= FREE_DRIVE_BEARING_FREEZE_MPS) {
                 nativeTracker.currentBearing = bearing
+            }
+            // Free-drive local MapLibre Snap-to-Road (<= 14m, +-45 deg bearing, max 5 Hz) when moving >= 1.5 m/s.
+            val nowSnapMs = SystemClock.elapsedRealtime()
+            val map = mapRef
+            val roadIds = nativeTracker.roadLayerIds
+            val freeDriveSnapped = if (
+                activeRoute == null &&
+                speedMps >= FREE_DRIVE_SNAP_MIN_SPEED_MPS &&
+                map != null &&
+                isMapSafe() &&
+                roadIds.isNotEmpty() &&
+                nowSnapMs - nativeTracker.lastFreeDriveSnapMs >= FREE_DRIVE_SNAP_INTERVAL_MS
+            ) {
+                nativeTracker.lastFreeDriveSnapMs = nowSnapMs
+                snapToRenderedRoad(
+                    map = map,
+                    lat = compLat,
+                    lon = compLon,
+                    bearingDeg = nativeTracker.currentBearing.toDouble(),
+                    useBearingFilter = hasBearing || nativeTracker.hasCameraBearing,
+                    roadLayerIds = roadIds,
+                )
+            } else {
+                null
+            }
+            if (freeDriveSnapped != null) {
+                targetLat = freeDriveSnapped.first
+                targetLon = freeDriveSnapped.second
+            } else {
+                targetLat = compLat
+                targetLon = compLon
             }
         }
 
@@ -944,13 +985,14 @@ fun CoolwalkMapPanel(
         lastAppliedStyleKey = key
     }
 
-    // When phone connects and configures proxy, apply OkHttpClient and reload style ONLY if previous style load failed.
+    // When phone connects and proxy becomes reachable, apply OkHttpClient and force style reload
+    // if MapLibre had failed or not yet loaded tiles during offline tablet boot.
     LaunchedEffect(mapRef, proxyHost, proxyActive) {
         if (proxyHost.isNotBlank()) {
             ensureMapLibreProxyClient(proxyHost)
         }
         val map = mapRef
-        if (map != null && proxyHost.isNotBlank() && styleLoadFailed) {
+        if (map != null && proxyHost.isNotBlank() && (styleLoadFailed || !mapTilesLoaded)) {
             applyMapStyle(map, effectiveNightMode, satelliteMode, nativeTracker.latestActiveRoute)
         }
     }
@@ -2689,6 +2731,139 @@ private fun snapToRouteWithBearing(
     }
 
     return if (bestDist <= maxSnapMeters) Triple(bestLat, bestLon, bestBearing) else null
+}
+
+/**
+ * Extracts vector road LineLayer IDs from the currently loaded MapLibre style
+ * (compatible with both OpenFreeMap Liberty Day and Carto Dark Matter Night).
+ */
+private fun extractRenderedRoadLayerIds(style: Style): Array<String> {
+    if (!style.isFullyLoaded) return emptyArray()
+    return runCatching {
+        style.layers
+            .asSequence()
+            .filterIsInstance<LineLayer>()
+            .map { it.id }
+            .filter { id ->
+                val lower = id.lowercase(java.util.Locale.ROOT)
+                !lower.startsWith("autodrive-") && (
+                    lower.contains("road") ||
+                        lower.contains("highway") ||
+                        lower.contains("street") ||
+                        lower.contains("motorway") ||
+                        lower.contains("trunk") ||
+                        lower.contains("primary") ||
+                        lower.contains("secondary") ||
+                        lower.contains("tertiary") ||
+                        lower.contains("residential") ||
+                        lower.contains("service") ||
+                        lower.contains("bridge") ||
+                        lower.contains("tunnel") ||
+                        lower.contains("transport")
+                    )
+            }
+            .toList()
+            .toTypedArray()
+    }.getOrDefault(emptyArray())
+}
+
+/**
+ * Free-drive local Snap-to-Road using MapLibre rendered vector road features within +-24px.
+ * Projects (lat, lon) onto the closest road centerline segment within 14m, preferring segments
+ * aligned within +-45 degrees of vehicle bearing. Returns null in parking lots/squares (>14m).
+ */
+private fun snapToRenderedRoad(
+    map: MapLibreMap,
+    lat: Double,
+    lon: Double,
+    bearingDeg: Double,
+    useBearingFilter: Boolean,
+    roadLayerIds: Array<String>,
+): Pair<Double, Double>? {
+    if (roadLayerIds.isEmpty()) return null
+    val style = map.style ?: return null
+    if (!style.isFullyLoaded) return null
+
+    return runCatching {
+        val screenPt = map.projection.toScreenLocation(LatLng(lat, lon))
+        val queryRect = RectF(
+            screenPt.x - FREE_DRIVE_SNAP_QUERY_RADIUS_PX,
+            screenPt.y - FREE_DRIVE_SNAP_QUERY_RADIUS_PX,
+            screenPt.x + FREE_DRIVE_SNAP_QUERY_RADIUS_PX,
+            screenPt.y + FREE_DRIVE_SNAP_QUERY_RADIUS_PX,
+        )
+        val features = map.queryRenderedFeatures(queryRect, *roadLayerIds)
+        if (features.isEmpty()) return null
+
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+
+        var bestDist = Double.MAX_VALUE
+        var bestLat = lat
+        var bestLon = lon
+        var foundCompatible = false
+
+        fun evaluateLineString(ls: LineString) {
+            val pts = ls.coordinates()
+            if (pts.size < 2) return
+            for (i in 0 until pts.lastIndex) {
+                val p1 = pts[i]
+                val p2 = pts[i + 1]
+                val aLat = p1.latitude()
+                val aLon = p1.longitude()
+                val bLat = p2.latitude()
+                val bLon = p2.longitude()
+
+                val ax = (aLon - lon) * lonScale
+                val ay = (aLat - lat) * latScale
+                val bx = (bLon - lon) * lonScale
+                val by = (bLat - lat) * latScale
+
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                if (lenSq < 1e-4) continue
+
+                val t = (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                val projX = ax + t * dx
+                val projY = ay + t * dy
+                val distM = hypot(projX, projY)
+                if (distM > FREE_DRIVE_SNAP_MAX_METERS) continue
+
+                if (useBearingFilter) {
+                    val segBearing = ((Math.toDegrees(atan2(dx, dy)) + 360.0) % 360.0)
+                    val diffFwd = abs(((segBearing - bearingDeg + 540.0) % 360.0) - 180.0)
+                    val diffRev = abs(((((segBearing + 180.0) % 360.0) - bearingDeg + 540.0) % 360.0) - 180.0)
+                    val minAngleDiff = minOf(diffFwd, diffRev)
+                    if (minAngleDiff > FREE_DRIVE_SNAP_MAX_ANGLE_DEG) continue
+                }
+
+                if (distM < bestDist) {
+                    bestDist = distM
+                    bestLat = aLat + t * (bLat - aLat)
+                    bestLon = aLon + t * (bLon - aLon)
+                    foundCompatible = true
+                }
+            }
+        }
+
+        for (feature in features) {
+            when (val geom = feature.geometry()) {
+                is LineString -> evaluateLineString(geom)
+                is MultiLineString -> {
+                    for (ls in geom.lineStrings()) {
+                        evaluateLineString(ls)
+                    }
+                }
+            }
+        }
+
+        if (foundCompatible && bestDist <= FREE_DRIVE_SNAP_MAX_METERS) {
+            bestLat to bestLon
+        } else {
+            null
+        }
+    }.getOrNull()
 }
 
 private fun renderSnappedCarPuck(

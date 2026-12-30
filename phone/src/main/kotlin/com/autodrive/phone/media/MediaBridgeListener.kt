@@ -3,6 +3,7 @@ package com.autodrive.phone.media
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
+import android.app.SearchManager
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
@@ -23,6 +24,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.support.v4.media.MediaBrowserCompat
@@ -31,6 +33,7 @@ import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.data.PhoneSettings
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.phone.service.CompanionForegroundService
+import com.autodrive.phone.voice.EmojiVoiceMapper
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.MediaAction
 import com.autodrive.protocol.MediaLibraryItem
@@ -78,6 +81,13 @@ class MediaBridgeListener :
         val artist: String,
     )
 
+    private data class IndexedPlaylist(
+        val mediaId: String,
+        val title: String,
+        val isPlayable: Boolean,
+        val isBrowsable: Boolean,
+    )
+
     private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
@@ -91,6 +101,7 @@ class MediaBridgeListener :
     private var mediaBrowser: MediaBrowserCompat? = null
     private var mediaBrowserPackage: String? = null
     private val indexedLibraryTracks = CopyOnWriteArrayList<IndexedTrack>()
+    private val indexedPlaylists = CopyOnWriteArrayList<IndexedPlaylist>()
     private val nonEmptyBrowsableIds = ConcurrentHashMap.newKeySet<String>()
     private val emptyOrFailedBrowsableIds = ConcurrentHashMap.newKeySet<String>()
 
@@ -574,6 +585,26 @@ class MediaBridgeListener :
         }
     }
 
+    private fun cachePlaylistNodes(items: List<MediaLibraryItem>) {
+        if (indexedPlaylists.size >= MAX_INDEXED_PLAYLISTS) return
+        val existingIds = indexedPlaylists.map { it.mediaId }.toHashSet()
+        for (item in items) {
+            if (item.mediaId.isBlank() || item.title.isBlank()) continue
+            if (!item.isBrowsable && !item.isPlayable) continue
+            if (existingIds.add(item.mediaId)) {
+                indexedPlaylists.add(
+                    IndexedPlaylist(
+                        mediaId = item.mediaId,
+                        title = item.title,
+                        isPlayable = item.isPlayable,
+                        isBrowsable = item.isBrowsable,
+                    ),
+                )
+                if (indexedPlaylists.size >= MAX_INDEXED_PLAYLISTS) break
+            }
+        }
+    }
+
     private fun triggerBackgroundLibraryIndexing(packageName: String) {
         if (packageName.isBlank()) return
         if (indexedPackageName == packageName && (libraryIndexJob?.isActive == true || indexedLibraryTracks.isNotEmpty())) {
@@ -581,6 +612,7 @@ class MediaBridgeListener :
         }
         indexedPackageName = packageName
         indexedLibraryTracks.clear()
+        indexedPlaylists.clear()
         nonEmptyBrowsableIds.clear()
         emptyOrFailedBrowsableIds.clear()
 
@@ -590,6 +622,7 @@ class MediaBridgeListener :
                 val (rootOk, rootItems) = browseActiveMediaService(packageName, null)
                 if (!rootOk || rootItems.isEmpty()) return@launch
                 cachePlayableItems(rootItems)
+                cachePlaylistNodes(rootItems.filter { it.isBrowsable })
 
                 val browsableRoots = rootItems.filter { it.isBrowsable }.take(12)
                 for (rootCat in browsableRoots) {
@@ -599,13 +632,15 @@ class MediaBridgeListener :
                     if (catOk && usable.isNotEmpty()) {
                         nonEmptyBrowsableIds.add(rootCat.mediaId)
                         cachePlayableItems(usable)
+                        cachePlaylistNodes(usable.filter { it.isBrowsable })
                         // Descend one more level into playlists/albums if present.
-                        for (sub in usable.filter { it.isBrowsable }.take(6)) {
+                        for (sub in usable.filter { it.isBrowsable }.take(12)) {
                             if (indexedLibraryTracks.size >= MAX_INDEXED_TRACKS) break
                             val (subOk, subChildren) = browseActiveMediaService(packageName, sub.mediaId)
                             if (subOk && subChildren.isNotEmpty()) {
                                 nonEmptyBrowsableIds.add(sub.mediaId)
                                 cachePlayableItems(subChildren)
+                                cachePlaylistNodes(subChildren.filter { it.isBrowsable })
                             } else {
                                 emptyOrFailedBrowsableIds.add(sub.mediaId)
                             }
@@ -616,6 +651,99 @@ class MediaBridgeListener :
                 }
             }
         }
+    }
+
+    /**
+     * Two-level voice playlist search with Italian spoken emoji mapping (e.g. "cuore giallo" -> 💛):
+     * Level 1: Search indexed MediaBrowser playlists/nodes matching raw name OR emoji-mapped name
+     *          (exact/contains or fuzzy >= 70%) -> playFromMediaId (or first playable child if browsable-only).
+     * Level 2: Global fallback via playFromSearch(mappedQuery, extras) with Playlist media focus.
+     */
+    private suspend fun handleSearchAndPlayPlaylist(rawName: String) {
+        val cleanRaw = rawName.trim()
+        if (cleanRaw.isBlank()) return
+        val mappedQuery = EmojiVoiceMapper.mapItalianWordsToEmoji(cleanRaw).ifBlank { cleanRaw }
+
+        val controller = activeController ?: return
+        val controls = controller.transportControls ?: return
+        val pkg = controller.packageName.orEmpty()
+
+        if (pkg.isNotBlank() && indexedPlaylists.isEmpty()) {
+            triggerBackgroundLibraryIndexing(pkg)
+            withTimeoutOrNull(2_000L) {
+                libraryIndexJob?.join()
+            }
+        }
+
+        // Level 1: Local MediaBrowser playlist match (comparing both original and emoji-mapped names).
+        val bestPlaylist = findBestPlaylistMatch(cleanRaw, mappedQuery, indexedPlaylists.toList())
+        if (bestPlaylist != null) {
+            if (bestPlaylist.isPlayable) {
+                runCatching { controls.playFromMediaId(bestPlaylist.mediaId, null) }
+                return
+            }
+            if (bestPlaylist.isBrowsable && pkg.isNotBlank()) {
+                val (ok, children) = browseActiveMediaService(pkg, bestPlaylist.mediaId)
+                val firstPlayable = if (ok) children.firstOrNull { it.isPlayable && it.mediaId.isNotBlank() } else null
+                if (firstPlayable != null) {
+                    runCatching { controls.playFromMediaId(firstPlayable.mediaId, null) }
+                    return
+                }
+            }
+            runCatching { controls.playFromMediaId(bestPlaylist.mediaId, null) }
+            return
+        }
+
+        // Level 2: Global player fallback with Playlist EXTRA_MEDIA_FOCUS + emoji-mapped query.
+        val extras = Bundle().apply {
+            putString(MediaStore.EXTRA_MEDIA_FOCUS, MediaStore.Audio.Playlists.ENTRY_CONTENT_TYPE)
+            putString(SearchManager.QUERY, mappedQuery)
+        }
+        runCatching {
+            controls.playFromSearch(mappedQuery, extras)
+        }
+    }
+
+    private fun findBestPlaylistMatch(
+        rawQuery: String,
+        mappedQuery: String,
+        candidates: List<IndexedPlaylist>,
+    ): IndexedPlaylist? {
+        if (candidates.isEmpty()) return null
+        val rawLower = rawQuery.lowercase(Locale.ITALIAN).trim()
+        val mappedLower = mappedQuery.lowercase(Locale.ITALIAN).trim()
+        val normRaw = normalizeForSearch(rawQuery)
+        val normMapped = normalizeForSearch(mappedQuery)
+
+        var best: IndexedPlaylist? = null
+        var bestScore = 0.0
+
+        for (pl in candidates) {
+            val titleLower = pl.title.lowercase(Locale.ITALIAN).trim()
+            val normTitle = normalizeForSearch(pl.title)
+
+            // Direct raw/emoji comparison first (normalizeForSearch strips non-alphanumeric emojis).
+            val directScore = when {
+                mappedLower.isNotEmpty() && titleLower == mappedLower -> 1.0
+                rawLower.isNotEmpty() && titleLower == rawLower -> 1.0
+                mappedLower.isNotEmpty() && titleLower.contains(mappedLower) -> 0.94
+                rawLower.isNotEmpty() && titleLower.contains(rawLower) -> 0.92
+                else -> 0.0
+            }
+            val fuzzyRaw = if (normRaw.isNotBlank() && normTitle.isNotBlank()) {
+                computeFuzzyScore(normRaw, normTitle)
+            } else 0.0
+            val fuzzyMapped = if (normMapped.isNotBlank() && normTitle.isNotBlank()) {
+                computeFuzzyScore(normMapped, normTitle)
+            } else 0.0
+
+            val score = max(directScore, max(fuzzyRaw, fuzzyMapped))
+            if (score > bestScore) {
+                bestScore = score
+                best = pl
+            }
+        }
+        return if (bestScore >= FUZZY_MATCH_THRESHOLD) best else null
     }
 
     /**
@@ -1662,6 +1790,7 @@ class MediaBridgeListener :
         private const val MAX_CACHED_REPLIES: Int = 50
         private const val MAX_LIBRARY_ITEMS: Int = 80
         private const val MAX_INDEXED_TRACKS: Int = 400
+        private const val MAX_INDEXED_PLAYLISTS: Int = 120
         private const val FUZZY_MATCH_THRESHOLD: Double = 0.70
         private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
         private const val AUTO_PLAY_DELAY_MS: Long = 1_500L
@@ -1721,6 +1850,17 @@ class MediaBridgeListener :
             if (clean.isEmpty()) return false
             instance.scope.launch {
                 instance.handleSearchAndPlayMusic(clean)
+                instance.scheduleTrackChangeMetadataRechecks()
+            }
+            return true
+        }
+
+        fun searchAndPlayPlaylistFromVoice(playlistName: String): Boolean {
+            val instance = activeInstance ?: return false
+            val clean = playlistName.trim()
+            if (clean.isEmpty()) return false
+            instance.scope.launch {
+                instance.handleSearchAndPlayPlaylist(clean)
                 instance.scheduleTrackChangeMetadataRechecks()
             }
             return true
