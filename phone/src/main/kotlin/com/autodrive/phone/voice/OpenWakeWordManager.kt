@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.autodrive.phone.data.PhonePreferences
 import com.autodrive.phone.diagnostics.DiagnosticLogger
@@ -96,6 +97,9 @@ class OpenWakeWordManager(
 
     @Volatile
     private var suspendedBySystemSilence: Boolean = false
+
+    private val _isSuspendedBySystem = MutableStateFlow(false)
+    val isSuspendedBySystem: StateFlow<Boolean> = _isSuspendedBySystem.asStateFlow()
 
     @Volatile
     private var latestConnected: Boolean = false
@@ -191,6 +195,7 @@ class OpenWakeWordManager(
                 if (!connected || !enabled) {
                     pausedForOtherApp = false
                     suspendedBySystemSilence = false
+                    _isSuspendedBySystem.value = false
                     systemSilenceLoggedOnce.set(false)
                 }
                 evaluateLifecycle()
@@ -201,13 +206,14 @@ class OpenWakeWordManager(
     fun refreshAfterPermissionGrant() {
         scope.launch {
             suspendedBySystemSilence = false
+            _isSuspendedBySystem.value = false
             systemSilenceLoggedOnce.set(false)
             evaluateLifecycle()
         }
     }
 
     /**
-     * Called from MainActivity.onResume() when the user brings the app to foreground
+     * Called from MainActivity.onResume(), VoiceWakeBootstrapActivity, or ACTION_USER_PRESENT
      * during an active car session: clears any system-silence suspension and restarts wake-word
      * with a fresh microphone FGS token so it keeps working even after locking the screen again.
      */
@@ -215,6 +221,7 @@ class OpenWakeWordManager(
         scope.launch {
             val wasSuspended = suspendedBySystemSilence
             suspendedBySystemSilence = false
+            _isSuspendedBySystem.value = false
             systemSilenceLoggedOnce.set(false)
             if (wasSuspended || (latestEnabled && latestConnected && listenJob?.isActive != true)) {
                 evaluateLifecycle()
@@ -225,20 +232,28 @@ class OpenWakeWordManager(
     private fun handleSystemSilencedMicrophone() {
         if (suspendedBySystemSilence) return
         suspendedBySystemSilence = true
+        _isSuspendedBySystem.value = true
         pausedForOtherApp = false
         restartJob?.cancel()
         restartJob = null
         otherAppResumeJob?.cancel()
         otherAppResumeJob = null
         stopListeningInternal()
+        val canDrawOverlays = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
         if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
-            DiagnosticLogger.logInfo(
-                "OPENWAKEWORD",
-                "Microfono sospeso dal sistema: altra app in uso o avvio a schermo bloccato",
-            )
+            val msg = if (!canDrawOverlays) {
+                "Serve 'Appare in alto' per avviare Jarvis a schermo bloccato"
+            } else {
+                "Microfono sospeso dal sistema: avvio bootstrap microfono in corso"
+            }
+            DiagnosticLogger.logInfo("OPENWAKEWORD", msg)
         }
         if (latestEnabled && latestConnected) {
-            _statusText.value = "Sospesa dal sistema (apri app per riattivare)"
+            _statusText.value = if (!canDrawOverlays) {
+                "Sospesa (attiva 'Appare in alto' per avvio a schermo bloccato)"
+            } else {
+                "Sospesa dal sistema (sblocca o apri app per riattivare)"
+            }
         }
     }
 

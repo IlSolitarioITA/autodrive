@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
     private var pendingBackupIncludeApiKeys: Boolean = false
     private val permissionsMissingState = mutableStateOf(false)
     private val backgroundLocationGrantedState = mutableStateOf(true)
+    private val canDrawOverlaysState = mutableStateOf(true)
     private val ignoringBatteryState = mutableStateOf(true)
 
     private val exportBackupLauncher = registerForActivityResult(
@@ -129,6 +130,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         permissionsMissingState.value = hasMissingEssentialPermissions()
         backgroundLocationGrantedState.value = hasBackgroundLocationPermission()
+        canDrawOverlaysState.value = Settings.canDrawOverlays(this)
         ignoringBatteryState.value = isIgnoringBatteryOptimizations()
         if (::runtime.isInitialized && runtime.connector.state.value.serviceRunning) {
             CompanionForegroundService.promoteMicrophoneForeground(this)
@@ -171,6 +173,7 @@ class MainActivity : ComponentActivity() {
             }
             val hasMissingPerms by remember { permissionsMissingState }
             val hasBackgroundLocation by remember { backgroundLocationGrantedState }
+            val canDrawOverlays by remember { canDrawOverlaysState }
 
             LaunchedEffect(Unit) {
                 bondedBtDevices = runtime.carBluetoothPrefs.loadBondedDevices()
@@ -178,6 +181,7 @@ class MainActivity : ComponentActivity() {
                 ignoringBatteryState.value = isIgnoringBatteryOptimizations()
                 permissionsMissingState.value = hasMissingEssentialPermissions()
                 backgroundLocationGrantedState.value = hasBackgroundLocationPermission()
+                canDrawOverlaysState.value = Settings.canDrawOverlays(this@MainActivity)
                 if (runtime.carBluetoothPrefs.state.value.autoTriggerEnabled &&
                     carBtConnected &&
                     runtime.connector.state.value.wsStatus != WsClientStatus.CONNECTED
@@ -195,7 +199,9 @@ class MainActivity : ComponentActivity() {
                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     hasMissingEssentialPermissions = hasMissingPerms,
                     hasBackgroundLocationPermission = hasBackgroundLocation,
+                    canDrawOverlays = canDrawOverlays,
                     onOpenAppPermissionsSettings = { openAppPermissionsSettings() },
+                    onOpenOverlayPermissionSettings = { openOverlayPermissionSettings() },
                     connectionStateFlow = runtime.connector.state,
                     proxyStateFlow = runtime.proxyServer.state,
                     mediaBridgeActiveFlow = MediaBridgeListener.listenerConnected,
@@ -616,6 +622,18 @@ class MainActivity : ComponentActivity() {
             val intent = Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.fromParts("package", packageName, null),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName"),
             ).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

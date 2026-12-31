@@ -28,6 +28,7 @@ import com.autodrive.phone.R
 import com.autodrive.phone.network.BluetoothSppCredentialClient
 import com.autodrive.phone.network.PhoneConnectionState
 import com.autodrive.phone.network.WsClientStatus
+import com.autodrive.phone.voice.VoiceWakeBootstrapActivity
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,13 @@ class CompanionForegroundService : Service() {
     private var sessionWakeLock: PowerManager.WakeLock? = null
     private var sessionWifiLock: WifiManager.WifiLock? = null
     private var wifiStateReceiverRegistered: Boolean = false
+    private var userPresentReceiverRegistered: Boolean = false
+
+    @Volatile
+    private var voiceBootstrapAttemptedForSession: Boolean = false
+
+    @Volatile
+    private var userPresentResumeAttemptedForSession: Boolean = false
 
     @Volatile
     private var waitingForWifiEnable: Boolean = false
@@ -73,11 +81,27 @@ class CompanionForegroundService : Service() {
         }
     }
 
+    private val userPresentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_USER_PRESENT) return
+            val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+            if (wsConnected &&
+                runtime.wakeWordManager.isSuspendedBySystem.value &&
+                !userPresentResumeAttemptedForSession
+            ) {
+                userPresentResumeAttemptedForSession = true
+                startForegroundWithType(buildNotification(runtime.connector.state.value))
+                runtime.wakeWordManager.resumeFromForeground()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         runtime = PhoneRuntime.getInstance(applicationContext)
         createNotificationChannel()
         registerWifiStateReceiver()
+        registerUserPresentReceiver()
 
         serviceScope.launch {
             runtime.connector.state.collect { state ->
@@ -111,9 +135,40 @@ class CompanionForegroundService : Service() {
                         acquireSessionLocks()
                         startForegroundWithType(buildNotification(runtime.connector.state.value))
                     } else {
+                        voiceBootstrapAttemptedForSession = false
+                        userPresentResumeAttemptedForSession = false
                         releaseSessionLocks()
                     }
                 }
+        }
+
+        // One-shot transparent bootstrap Activity when wake-word is silenced by OS on locked-screen start
+        // and SYSTEM_ALERT_WINDOW ("Appare in alto") is granted.
+        serviceScope.launch {
+            combine(
+                runtime.connector.state.map { it.wsStatus == WsClientStatus.CONNECTED }.distinctUntilChanged(),
+                runtime.wakeWordManager.isSuspendedBySystem,
+            ) { wsConnected, suspended ->
+                wsConnected && suspended
+            }.distinctUntilChanged().collect { needsBootstrap ->
+                if (needsBootstrap && !voiceBootstrapAttemptedForSession) {
+                    if (Settings.canDrawOverlays(this@CompanionForegroundService)) {
+                        voiceBootstrapAttemptedForSession = true
+                        runCatching {
+                            val bootstrapIntent = Intent(
+                                this@CompanionForegroundService,
+                                VoiceWakeBootstrapActivity::class.java,
+                            ).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_NO_ANIMATION,
+                                )
+                            }
+                            startActivity(bootstrapIntent)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -180,6 +235,7 @@ class CompanionForegroundService : Service() {
         wifiOffTtsSpokenForCurrentOutage = false
         cancelWifiOffNotification()
         unregisterWifiStateReceiver()
+        unregisterUserPresentReceiver()
         autoConnectLoopJob?.cancel()
         autoConnectLoopJob = null
         releaseSessionLocks()
@@ -401,6 +457,26 @@ class CompanionForegroundService : Service() {
         if (!wifiStateReceiverRegistered) return
         runCatching { unregisterReceiver(wifiStateReceiver) }
         wifiStateReceiverRegistered = false
+    }
+
+    private fun registerUserPresentReceiver() {
+        if (userPresentReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(userPresentReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(userPresentReceiver, filter)
+            }
+            userPresentReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterUserPresentReceiver() {
+        if (!userPresentReceiverRegistered) return
+        runCatching { unregisterReceiver(userPresentReceiver) }
+        userPresentReceiverRegistered = false
     }
 
     private fun acquireSessionLocks() {

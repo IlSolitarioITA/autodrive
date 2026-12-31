@@ -1,5 +1,6 @@
 package com.autodrive.headunit.ui
 
+import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
@@ -30,6 +31,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -83,15 +85,21 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.palette.graphics.Palette
@@ -104,13 +112,30 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
+
+private const val LYRICS_PREFS_NAME = "headunit_lyrics_prefs"
+private const val KEY_LYRICS_OFFSET_MS = "lyrics_offset_ms"
+private const val DEFAULT_LYRICS_OFFSET_MS = -350L // Bluetooth A2DP audio latency compensation
+private const val LYRICS_OFFSET_STEP_MS = 500L
+private const val MIN_LYRICS_OFFSET_MS = -5_000L
+private const val MAX_LYRICS_OFFSET_MS = 5_000L
+private const val DOUBLE_TAP_MIN_MS = 60L
+private const val DOUBLE_TAP_MAX_MS = 320L
+private const val DOUBLE_TAP_COOLDOWN_MS = 650L
+private const val DOUBLE_TAP_MAX_DIST_DP = 56f
+private const val DOUBLE_TAP_DRAG_SLOP_DP = 16f
 
 @Composable
 fun CoolwalkMediaPlayerCard(
     mediaState: HeadunitMediaUiState,
     libraryState: MediaLibraryUiState = MediaLibraryUiState(),
     isExpanded: Boolean,
+    isKaraokeFullScreen: Boolean = false,
+    showLyrics: Boolean? = null,
+    onShowLyricsChange: ((Boolean) -> Unit)? = null,
     onToggleExpand: () -> Unit,
     onOpenMediaLibrary: () -> Unit = {},
     onBrowseLibraryFolder: (mediaId: String, title: String) -> Unit = { _, _ -> },
@@ -165,9 +190,33 @@ fun CoolwalkMediaPlayerCard(
     )
 
     // Smooth local progress ticker between WebSocket MediaState updates while playing.
-    // Runs at 80ms when Lyrics view is open for silky progressive word highlighting.
-    var showLyrics by remember { mutableStateOf(false) }
-    val swipeThresholdPx = with(LocalDensity.current) { 48.dp.toPx() }
+    // Runs at 50ms when Lyrics view is open for silky progressive word highlighting.
+    val context = LocalContext.current
+    val lyricsPrefs = remember(context) {
+        context.getSharedPreferences(LYRICS_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    var lyricsOffsetMs by remember(lyricsPrefs) {
+        mutableLongStateOf(lyricsPrefs.getLong(KEY_LYRICS_OFFSET_MS, DEFAULT_LYRICS_OFFSET_MS))
+    }
+    fun updateLyricsOffset(nextOffsetMs: Long) {
+        val clamped = nextOffsetMs.coerceIn(MIN_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        lyricsOffsetMs = clamped
+        lyricsPrefs.edit().putLong(KEY_LYRICS_OFFSET_MS, clamped).apply()
+    }
+
+    var internalShowLyrics by remember { mutableStateOf(false) }
+    val activeShowLyrics = showLyrics ?: internalShowLyrics
+    val setShowLyrics: (Boolean) -> Unit = { next ->
+        if (onShowLyricsChange != null) {
+            onShowLyricsChange(next)
+        } else {
+            internalShowLyrics = next
+        }
+    }
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 48.dp.toPx() }
+    val doubleTapMaxDistPx = with(density) { DOUBLE_TAP_MAX_DIST_DP.dp.toPx() }
+    val doubleTapDragSlopPx = with(density) { DOUBLE_TAP_DRAG_SLOP_DP.dp.toPx() }
 
     var livePositionMs by remember(mediaState.positionMs, mediaState.lastSyncedElapsedMs, mediaState.lastSyncedAtMs) {
         mutableLongStateOf(mediaState.positionMs)
@@ -181,10 +230,16 @@ fun CoolwalkMediaPlayerCard(
         mediaState.lastSyncedElapsedMs,
         mediaState.lastSyncedAtMs,
         mediaState.durationMs,
-        showLyrics,
+        activeShowLyrics,
     ) {
-        livePositionMs = mediaState.positionMs
-        val tickMs = if (showLyrics) 80L else 500L
+        val initialElapsed = if (mediaState.isPlaying && mediaState.lastSyncedElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - mediaState.lastSyncedElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val initialPos = mediaState.positionMs + initialElapsed
+        livePositionMs = if (mediaState.durationMs > 0L) initialPos.coerceIn(0L, mediaState.durationMs) else initialPos
+        val tickMs = if (activeShowLyrics) 50L else 500L
         while (mediaState.isPlaying) {
             delay(tickMs)
             if (!isScrubbing) {
@@ -218,11 +273,18 @@ fun CoolwalkMediaPlayerCard(
         livePositionMs
     }
 
+    val cardShape = if (isKaraokeFullScreen) RoundedCornerShape(0.dp) else CoolwalkPalette.CardShape
     Surface(
-        modifier = modifier.clip(CoolwalkPalette.CardShape),
-        shape = CoolwalkPalette.CardShape,
+        modifier = modifier
+            .clip(cardShape)
+            .antiBumpDoubleTap(
+                maxDistPx = doubleTapMaxDistPx,
+                dragSlopPx = doubleTapDragSlopPx,
+                onDoubleTap = onToggleExpand,
+            ),
+        shape = cardShape,
         color = CoolwalkPalette.ElevatedSurface,
-        border = CoolwalkPalette.GlassBorder,
+        border = if (isKaraokeFullScreen) null else CoolwalkPalette.GlassBorder,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // Adaptive blurred album artwork atmospheric backdrop.
@@ -261,7 +323,7 @@ fun CoolwalkMediaPlayerCard(
             )
 
             AnimatedContent(
-                targetState = showLyrics,
+                targetState = activeShowLyrics,
                 transitionSpec = {
                     if (targetState) {
                         (slideInVertically(tween(260)) { it / 3 } + fadeIn(tween(220)))
@@ -275,7 +337,7 @@ fun CoolwalkMediaPlayerCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
-                        if (!showLyrics) {
+                        if (!activeShowLyrics) {
                             Modifier.pointerInput(swipeThresholdPx) {
                                 var totalDragY = 0f
                                 detectVerticalDragGestures(
@@ -283,7 +345,7 @@ fun CoolwalkMediaPlayerCard(
                                     onVerticalDrag = { _, dragAmount -> totalDragY += dragAmount },
                                     onDragEnd = {
                                         if (totalDragY < -swipeThresholdPx) {
-                                            showLyrics = true
+                                            setShowLyrics(true)
                                         }
                                         totalDragY = 0f
                                     },
@@ -299,9 +361,26 @@ fun CoolwalkMediaPlayerCard(
                     SyncedLyricsContent(
                         mediaState = mediaState,
                         livePositionMs = livePositionMs,
+                        sliderValue = sliderValue,
+                        durationMs = durationMs,
+                        onScrubChange = { frac ->
+                            isScrubbing = true
+                            scrubFraction = frac
+                        },
+                        onScrubFinished = {
+                            isScrubbing = false
+                            if (durationMs > 0L) {
+                                onSeek((scrubFraction * durationMs).toLong())
+                            }
+                        },
+                        lyricsOffsetMs = lyricsOffsetMs,
+                        onAdjustOffsetMs = { delta -> updateLyricsOffset(lyricsOffsetMs + delta) },
+                        onResetOffset = { updateLyricsOffset(DEFAULT_LYRICS_OFFSET_MS) },
+                        isFullScreen = isKaraokeFullScreen,
                         accent = accent,
                         swipeThresholdPx = swipeThresholdPx,
-                        onClose = { showLyrics = false },
+                        onCloseLyrics = { setShowLyrics(false) },
+                        onToggleFullScreen = onToggleExpand,
                         onPrev = onPrev,
                         onPlayPause = onPlayPause,
                         onNext = onNext,
@@ -311,6 +390,7 @@ fun CoolwalkMediaPlayerCard(
                     ExpandedMediaContent(
                         mediaState = mediaState,
                         libraryState = libraryState,
+                        isKaraokeFullScreen = isKaraokeFullScreen,
                         accent = accent,
                         artworkScale = artworkScale,
                         sliderValue = sliderValue,
@@ -326,7 +406,7 @@ fun CoolwalkMediaPlayerCard(
                                 onSeek((scrubFraction * durationMs).toLong())
                             }
                         },
-                        onOpenLyrics = { showLyrics = true },
+                        onOpenLyrics = { setShowLyrics(true) },
                         onToggleExpand = onToggleExpand,
                         onOpenMediaLibrary = onOpenMediaLibrary,
                         onBrowseLibraryFolder = onBrowseLibraryFolder,
@@ -361,7 +441,7 @@ fun CoolwalkMediaPlayerCard(
                                 onSeek((scrubFraction * durationMs).toLong())
                             }
                         },
-                        onOpenLyrics = { showLyrics = true },
+                        onOpenLyrics = { setShowLyrics(true) },
                         onToggleExpand = onToggleExpand,
                         onPlayPause = onPlayPause,
                         onNext = onNext,
@@ -585,6 +665,7 @@ private fun CompactMediaContent(
 private fun ExpandedMediaContent(
     mediaState: HeadunitMediaUiState,
     libraryState: MediaLibraryUiState,
+    isKaraokeFullScreen: Boolean = false,
     accent: Color,
     artworkScale: Float,
     sliderValue: Float,
@@ -718,22 +799,40 @@ private fun ExpandedMediaContent(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                             )
                         }
-                        IconButton(onClick = onOpenLyrics) {
-                            Icon(
-                                imageVector = CoolwalkIcons.Lyrics,
-                                contentDescription = "Testo brano",
-                                tint = if (mediaState.lyrics?.isSynced == true || !mediaState.lyrics?.plainText.isNullOrBlank()) {
-                                    accent
-                                } else {
-                                    Color.White.copy(alpha = 0.80f)
-                                },
-                            )
+                        Surface(
+                            onClick = onOpenLyrics,
+                            shape = CoolwalkPalette.PillShape,
+                            color = accent.copy(alpha = 0.20f),
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = CoolwalkIcons.Lyrics,
+                                    contentDescription = "Testi Karaoke",
+                                    tint = accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = if (isKaraokeFullScreen) "Testi Karaoke ↑" else "Testi",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
                         }
-                        IconButton(onClick = onToggleExpand) {
+                        IconButton(
+                            onClick = onToggleExpand,
+                            modifier = Modifier.size(if (isKaraokeFullScreen) 56.dp else 44.dp),
+                        ) {
                             Icon(
                                 imageVector = CoolwalkIcons.SplitScreen,
-                                contentDescription = "Split Screen",
-                                tint = Color.White.copy(alpha = 0.85f),
+                                contentDescription = if (isKaraokeFullScreen) "Riduci a Split" else "Schermo intero",
+                                tint = Color.White.copy(alpha = 0.90f),
+                                modifier = Modifier.size(24.dp),
                             )
                         }
                     }
@@ -804,13 +903,192 @@ private fun ExpandedMediaContent(
     }
 }
 
+/**
+ * Anti-bump automotive double-tap detector on the Main pointer pass:
+ * - Only triggers on unconsumed single-finger taps (so child buttons, sliders, and clickable rows
+ *   never accidentally fire double-tap).
+ * - Filters interval 60..320ms, max distance < 56dp, drag slop < 16dp, cooldown 650ms.
+ */
+private fun Modifier.antiBumpDoubleTap(
+    maxDistPx: Float,
+    dragSlopPx: Float,
+    onDoubleTap: () -> Unit,
+): Modifier = pointerInput(maxDistPx, dragSlopPx, onDoubleTap) {
+    var lastTapUpMs = 0L
+    var lastTapUpX = 0f
+    var lastTapUpY = 0f
+    var lastToggleMs = 0L
+
+    awaitPointerEventScope {
+        while (true) {
+            val downEvent = awaitPointerEvent(PointerEventPass.Main)
+            val pressedChanges = downEvent.changes.filter { it.pressed }
+            if (pressedChanges.size != 1) continue
+            val downChange = pressedChanges.first()
+            if (downChange.previousPressed || downChange.isConsumed) continue
+
+            val downX = downChange.position.x
+            val downY = downChange.position.y
+            var gestureValid = true
+
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                if (event.changes.size > 1) {
+                    gestureValid = false
+                }
+                val change = event.changes.firstOrNull { it.id == downChange.id } ?: break
+                if (change.isConsumed) {
+                    gestureValid = false
+                }
+                val moved = hypot(change.position.x - downX, change.position.y - downY)
+                if (moved > dragSlopPx) {
+                    gestureValid = false
+                }
+                if (!change.pressed) {
+                    if (gestureValid && !change.isConsumed) {
+                        val now = SystemClock.elapsedRealtime()
+                        val dt = now - lastTapUpMs
+                        val dist = hypot(change.position.x - lastTapUpX, change.position.y - lastTapUpY)
+                        if (lastTapUpMs > 0L &&
+                            dt in DOUBLE_TAP_MIN_MS..DOUBLE_TAP_MAX_MS &&
+                            dist < maxDistPx &&
+                            (now - lastToggleMs) >= DOUBLE_TAP_COOLDOWN_MS
+                        ) {
+                            lastToggleMs = now
+                            lastTapUpMs = 0L
+                            onDoubleTap()
+                        } else {
+                            lastTapUpMs = now
+                            lastTapUpX = change.position.x
+                            lastTapUpY = change.position.y
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Dynamically computes the largest readable font size for a lyric line using [rememberTextMeasurer]
+ * so that:
+ * 1. Full-Screen Karaoke active line scales up to 54.sp (min 22.sp), adjacent lines 68%.
+ * 2. Split-Screen active line scales up to 32.sp (min 16.sp), adjacent lines 72%.
+ * 3. No single word is ever broken mid-word across lines, total height <= 42% of viewport height,
+ *    and line count <= 2 (or 3 for very long verses) with zero visual overflow.
+ */
+@Composable
+private fun AutoSizedLyricText(
+    text: String,
+    annotatedString: AnnotatedString?,
+    isActive: Boolean,
+    isFullScreen: Boolean,
+    maxWidthPx: Int,
+    maxHeightPx: Int,
+    color: Color,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier,
+) {
+    val textMeasurer = rememberTextMeasurer()
+    val safeWidthPx = maxWidthPx.coerceAtLeast(80)
+    val safeHeightPx = maxHeightPx.coerceAtLeast(80)
+
+    val optimalFontSp = remember(text, safeWidthPx, safeHeightPx, isActive, isFullScreen) {
+        val activeMaxSp = if (isFullScreen) 54 else 32
+        val activeMinSp = if (isFullScreen) 22 else 16
+        val ratio = if (isFullScreen) 0.68f else 0.72f
+        val maxSp = if (isActive) activeMaxSp else (activeMaxSp * ratio).roundToInt()
+        val minSp = if (isActive) activeMinSp else (activeMinSp * ratio).roundToInt().coerceAtLeast(13)
+
+        val longestWord = text.trim().split(Regex("\\s+")).maxByOrNull { it.length }.orEmpty()
+        val maxAllowedLines = if (text.length > 52) 3 else 2
+        val maxAllowedHeightPx = (safeHeightPx * 0.42f).roundToInt().coerceAtLeast(48)
+
+        var chosen = minSp
+        var candidate = maxSp
+        while (candidate >= minSp) {
+            val style = TextStyle(
+                fontSize = candidate.sp,
+                lineHeight = (candidate * 1.18f).sp,
+                fontWeight = fontWeight,
+                textAlign = TextAlign.Center,
+            )
+            // Guarantee the longest single word fits on one line without mid-word wrapping.
+            val wordFits = if (longestWord.isNotEmpty()) {
+                val wordLayout = textMeasurer.measure(
+                    text = longestWord,
+                    style = style,
+                    maxLines = 1,
+                    softWrap = false,
+                    constraints = Constraints(maxWidth = safeWidthPx),
+                )
+                !wordLayout.hasVisualOverflow && wordLayout.size.width <= safeWidthPx
+            } else {
+                true
+            }
+
+            if (wordFits) {
+                val fullLayout = textMeasurer.measure(
+                    text = text,
+                    style = style,
+                    maxLines = maxAllowedLines,
+                    softWrap = true,
+                    constraints = Constraints(maxWidth = safeWidthPx),
+                )
+                if (!fullLayout.hasVisualOverflow &&
+                    fullLayout.lineCount <= maxAllowedLines &&
+                    fullLayout.size.height <= maxAllowedHeightPx
+                ) {
+                    chosen = candidate
+                    break
+                }
+            }
+            candidate -= 2
+        }
+        chosen
+    }
+
+    val lineHeightSp = (optimalFontSp * 1.18f).sp
+    if (annotatedString != null) {
+        Text(
+            text = annotatedString,
+            fontSize = optimalFontSp.sp,
+            lineHeight = lineHeightSp,
+            textAlign = TextAlign.Center,
+            softWrap = true,
+            modifier = modifier,
+        )
+    } else {
+        Text(
+            text = text,
+            fontSize = optimalFontSp.sp,
+            lineHeight = lineHeightSp,
+            fontWeight = fontWeight,
+            color = color,
+            textAlign = TextAlign.Center,
+            softWrap = true,
+            modifier = modifier,
+        )
+    }
+}
+
 @Composable
 private fun SyncedLyricsContent(
     mediaState: HeadunitMediaUiState,
     livePositionMs: Long,
+    sliderValue: Float,
+    durationMs: Long,
+    onScrubChange: (Float) -> Unit,
+    onScrubFinished: () -> Unit,
+    lyricsOffsetMs: Long,
+    onAdjustOffsetMs: (Long) -> Unit,
+    onResetOffset: () -> Unit,
+    isFullScreen: Boolean,
     accent: Color,
     swipeThresholdPx: Float,
-    onClose: () -> Unit,
+    onCloseLyrics: () -> Unit,
+    onToggleFullScreen: () -> Unit,
     onPrev: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -819,6 +1097,7 @@ private fun SyncedLyricsContent(
     val lyrics: AutoMessage.MediaLyricsState? = mediaState.lyrics
     val listState = rememberLazyListState()
     var lastManualScrollElapsedMs by remember { mutableLongStateOf(0L) }
+    val effectivePosMs = (livePositionMs + lyricsOffsetMs).coerceAtLeast(0L)
 
     // Detect free manual scrolling by the user and pause auto-scroll for 4 seconds.
     LaunchedEffect(listState) {
@@ -829,14 +1108,14 @@ private fun SyncedLyricsContent(
         }
     }
 
-    val activeIndex = remember(lyrics, livePositionMs) {
+    val activeIndex = remember(lyrics, effectivePosMs) {
         val lines = lyrics?.lines.orEmpty()
         if (lines.isEmpty()) {
             -1
         } else {
             var idx = 0
             for (i in lines.indices) {
-                if (lines[i].timeMs <= livePositionMs) {
+                if (lines[i].timeMs <= effectivePosMs) {
                     idx = i
                 } else {
                     break
@@ -846,7 +1125,7 @@ private fun SyncedLyricsContent(
         }
     }
 
-    LaunchedEffect(activeIndex, lyrics?.trackKey) {
+    LaunchedEffect(activeIndex, lyrics?.trackKey, isFullScreen) {
         if (activeIndex >= 0 && lyrics?.isSynced == true) {
             val sinceManual = SystemClock.elapsedRealtime() - lastManualScrollElapsedMs
             if (lastManualScrollElapsedMs == 0L || sinceManual >= 4_000L) {
@@ -863,7 +1142,10 @@ private fun SyncedLyricsContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(
+                horizontal = if (isFullScreen) 24.dp else 10.dp,
+                vertical = if (isFullScreen) 14.dp else 10.dp,
+            ),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         // Top swipe-down header + handle
@@ -877,7 +1159,7 @@ private fun SyncedLyricsContent(
                         onVerticalDrag = { _, dragAmount -> totalDragY += dragAmount },
                         onDragEnd = {
                             if (totalDragY > swipeThresholdPx) {
-                                onClose()
+                                onCloseLyrics()
                             }
                             totalDragY = 0f
                         },
@@ -888,10 +1170,10 @@ private fun SyncedLyricsContent(
         ) {
             Box(
                 modifier = Modifier
-                    .width(42.dp)
+                    .width(46.dp)
                     .height(4.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.28f)),
+                    .background(Color.White.copy(alpha = 0.30f)),
             )
             Spacer(modifier = Modifier.height(6.dp))
             Row(
@@ -899,10 +1181,10 @@ private fun SyncedLyricsContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = mediaState.title.ifBlank { "Testo brano" },
-                        style = MaterialTheme.typography.titleMedium,
+                        style = if (isFullScreen) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                         maxLines = 1,
@@ -911,38 +1193,109 @@ private fun SyncedLyricsContent(
                     if (mediaState.artist.isNotBlank()) {
                         Text(
                             text = mediaState.artist,
-                            style = MaterialTheme.typography.bodySmall,
+                            style = if (isFullScreen) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.68f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                Surface(
-                    onClick = onClose,
-                    shape = CoolwalkPalette.PillShape,
-                    color = Color.White.copy(alpha = 0.10f),
-                    border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "Chiudi",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
+                    if (lyrics?.isSynced == true) {
+                        val offsetLabel = String.format(Locale.US, "%+.2fs", lyricsOffsetMs / 1000f)
+                        Surface(
+                            shape = CoolwalkPalette.PillShape,
+                            color = Color.White.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "-0.5s",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clip(CoolwalkPalette.PillShape)
+                                        .clickable { onAdjustOffsetMs(-LYRICS_OFFSET_STEP_MS) }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                                Text(
+                                    text = offsetLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = accent,
+                                    modifier = Modifier
+                                        .clip(CoolwalkPalette.PillShape)
+                                        .clickable { onResetOffset() }
+                                        .padding(horizontal = 5.dp, vertical = 4.dp),
+                                )
+                                Text(
+                                    text = "+0.5s",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier
+                                        .clip(CoolwalkPalette.PillShape)
+                                        .clickable { onAdjustOffsetMs(LYRICS_OFFSET_STEP_MS) }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    Surface(
+                        onClick = onCloseLyrics,
+                        shape = CoolwalkPalette.PillShape,
+                        color = Color.White.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                    ) {
+                        Text(
+                            text = "Copertina",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        )
+                    }
+                    if (isFullScreen) {
+                        // Dedicated 56.dp touch target exit/reduce button in Full-Screen Karaoke
+                        Surface(
+                            onClick = onToggleFullScreen,
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                            modifier = Modifier.size(56.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = CoolwalkIcons.SplitScreen,
+                                    contentDescription = "Esci da Full-Screen",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Main lyrics viewport
-        Box(
+        // Main lyrics viewport with BoxWithConstraints for exact AutoSizedLyricText measurement
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(vertical = 8.dp),
+                .padding(vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val viewportWidthPx = constraints.maxWidth
+            val viewportHeightPx = constraints.maxHeight
+
             when {
                 !mediaState.hasActiveTrack -> {
                     Text(
@@ -959,24 +1312,28 @@ private fun SyncedLyricsContent(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
                             color = accent,
                         )
                         Text(
                             text = "Ricerca testo sincronizzato...",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = Color.White.copy(alpha = 0.72f),
                         )
                     }
                 }
 
                 lyrics.isSynced && lyrics.lines.isNotEmpty() -> {
+                    val lineHorizontalPadPx = with(LocalDensity.current) {
+                        (if (isFullScreen) 24.dp else 8.dp).roundToPx()
+                    }
+                    val usableTextWidthPx = (viewportWidthPx - lineHorizontalPadPx * 2).coerceAtLeast(100)
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 72.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(vertical = if (isFullScreen) 96.dp else 64.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 20.dp else 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         itemsIndexed(
@@ -989,22 +1346,28 @@ private fun SyncedLyricsContent(
                                 val nextLineTimeMs = lyrics.lines.getOrNull(index + 1)?.timeMs
                                     ?: mediaState.durationMs.takeIf { it > line.timeMs }
                                     ?: (line.timeMs + 4_000L)
-                                val lineDurationMs = (nextLineTimeMs - line.timeMs).coerceAtLeast(800L)
-                                val lineProgress = ((livePositionMs - line.timeMs).toFloat() / lineDurationMs.toFloat())
+                                val lineDurationMs = (nextLineTimeMs - line.timeMs).coerceIn(900L, 6_500L)
+                                val rawProgress = ((effectivePosMs - line.timeMs).toFloat() / lineDurationMs.toFloat())
                                     .coerceIn(0f, 1f)
+                                // Complete word highlighting at 90% of the line window so the final word always lights up in time.
+                                val scaledProgress = (rawProgress / 0.90f).coerceIn(0f, 1f)
 
                                 val words = remember(line.text) {
                                     line.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
                                 }
-                                val highlightedCount = if (words.isEmpty()) {
-                                    0
-                                } else {
-                                    ((lineProgress * words.size) + 0.35f).toInt().coerceIn(0, words.size)
+                                val totalWeight = remember(words) {
+                                    words.sumOf { it.length.coerceAtLeast(1) + 1 }.coerceAtLeast(1)
                                 }
+                                val targetWeight = scaledProgress * totalWeight.toFloat()
 
                                 val annotated = buildAnnotatedString {
+                                    var cumulativeWeight = 0f
                                     words.forEachIndexed { wIdx, word ->
-                                        val wordColor = if (wIdx < highlightedCount) {
+                                        val wordWeight = (word.length.coerceAtLeast(1) + 1).toFloat()
+                                        val isWordLit = scaledProgress >= 1f ||
+                                            (cumulativeWeight + wordWeight * 0.35f) <= targetWeight
+                                        cumulativeWeight += wordWeight
+                                        val wordColor = if (isWordLit) {
                                             Color.White
                                         } else {
                                             Color.White.copy(alpha = 0.42f)
@@ -1021,34 +1384,40 @@ private fun SyncedLyricsContent(
                                     }
                                 }
 
-                                Text(
-                                    text = annotated,
-                                    fontSize = 21.sp,
-                                    lineHeight = 28.sp,
-                                    textAlign = TextAlign.Center,
+                                AutoSizedLyricText(
+                                    text = line.text,
+                                    annotatedString = annotated,
+                                    isActive = true,
+                                    isFullScreen = isFullScreen,
+                                    maxWidthPx = usableTextWidthPx,
+                                    maxHeightPx = viewportHeightPx,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
                                         .clickable { onSeek(line.timeMs) }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        .padding(horizontal = if (isFullScreen) 12.dp else 4.dp, vertical = 4.dp),
                                 )
                             } else {
                                 val alpha = when (dist) {
                                     1 -> 0.35f
                                     else -> 0.22f
                                 }
-                                Text(
+                                AutoSizedLyricText(
                                     text = line.text,
-                                    fontSize = if (dist == 1) 16.sp else 15.sp,
-                                    lineHeight = 22.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    annotatedString = null,
+                                    isActive = false,
+                                    isFullScreen = isFullScreen,
+                                    maxWidthPx = usableTextWidthPx,
+                                    maxHeightPx = viewportHeightPx,
                                     color = Color.White.copy(alpha = alpha),
-                                    textAlign = TextAlign.Center,
+                                    fontWeight = FontWeight.Medium,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable { onSeek(line.timeMs) }
-                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        .padding(horizontal = if (isFullScreen) 12.dp else 4.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -1062,7 +1431,7 @@ private fun SyncedLyricsContent(
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 12.dp else 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         items(plainLines) { plainLine ->
@@ -1071,8 +1440,8 @@ private fun SyncedLyricsContent(
                             } else {
                                 Text(
                                     text = plainLine,
-                                    fontSize = 16.sp,
-                                    lineHeight = 23.sp,
+                                    fontSize = if (isFullScreen) 24.sp else 16.sp,
+                                    lineHeight = if (isFullScreen) 32.sp else 23.sp,
                                     color = Color.White.copy(alpha = 0.86f),
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.fillMaxWidth(),
@@ -1085,7 +1454,7 @@ private fun SyncedLyricsContent(
                 else -> {
                     Text(
                         text = "Testo non disponibile per questo brano",
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = if (isFullScreen) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyLarge,
                         color = Color.White.copy(alpha = 0.58f),
                         textAlign = TextAlign.Center,
                     )
@@ -1093,50 +1462,76 @@ private fun SyncedLyricsContent(
             }
         }
 
-        // Compact bottom mini playback bar
-        Surface(
-            shape = CoolwalkPalette.PillShape,
-            color = Color.White.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+        // Bottom compact bar (with subtle seekbar in Full-Screen Karaoke + Prev/PlayPause/Next)
+        Column(
             modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+            if (isFullScreen && durationMs > 0L) {
+                Slider(
+                    value = sliderValue.coerceIn(0f, 1f),
+                    onValueChange = onScrubChange,
+                    onValueChangeFinished = onScrubFinished,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = accent,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.20f),
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp),
+                )
+            }
+            Surface(
+                shape = CoolwalkPalette.PillShape,
+                color = Color.White.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                IconButton(onClick = onPrev, modifier = Modifier.size(42.dp)) {
-                    Icon(
-                        imageVector = CoolwalkIcons.SkipPrevious,
-                        contentDescription = "Precedente",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-                Surface(
-                    onClick = onPlayPause,
-                    shape = CircleShape,
-                    color = accent,
-                    modifier = Modifier.size(44.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    IconButton(
+                        onClick = onPrev,
+                        modifier = Modifier.size(if (isFullScreen) 52.dp else 42.dp),
+                    ) {
                         Icon(
-                            imageVector = if (mediaState.isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
-                            contentDescription = if (mediaState.isPlaying) "Pausa" else "Riproduci",
-                            tint = Color(0xFF0A0D12),
-                            modifier = Modifier.size(24.dp),
+                            imageVector = CoolwalkIcons.SkipPrevious,
+                            contentDescription = "Precedente",
+                            tint = Color.White,
+                            modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
                         )
                     }
-                }
-                IconButton(onClick = onNext, modifier = Modifier.size(42.dp)) {
-                    Icon(
-                        imageVector = CoolwalkIcons.SkipNext,
-                        contentDescription = "Successivo",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp),
-                    )
+                    Surface(
+                        onClick = onPlayPause,
+                        shape = CircleShape,
+                        color = accent,
+                        modifier = Modifier.size(if (isFullScreen) 54.dp else 44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (mediaState.isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
+                                contentDescription = if (mediaState.isPlaying) "Pausa" else "Riproduci",
+                                tint = Color(0xFF0A0D12),
+                                modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onNext,
+                        modifier = Modifier.size(if (isFullScreen) 52.dp else 42.dp),
+                    ) {
+                        Icon(
+                            imageVector = CoolwalkIcons.SkipNext,
+                            contentDescription = "Successivo",
+                            tint = Color.White,
+                            modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
+                        )
+                    }
                 }
             }
         }

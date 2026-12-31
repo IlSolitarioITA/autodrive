@@ -153,6 +153,7 @@ class MediaBridgeListener :
 
     private var artworkRecheckJob: Job? = null
     private var trackChangeRecheckJob: Job? = null
+    private var positionHeartbeatJob: Job? = null
 
     @Volatile
     private var localFavoriteOverride: Boolean? = null
@@ -1174,8 +1175,13 @@ class MediaBridgeListener :
                     if (connected) {
                         pushCurrentMediaState(forceIncludeArtwork = true)
                         maybeTriggerAutoPlayForSession()
+                        updatePositionSyncHeartbeat(
+                            isPlaying = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING,
+                            wsConnected = true,
+                        )
                     } else {
                         resetAutoPlaySession()
+                        updatePositionSyncHeartbeat(isPlaying = false, wsConnected = false)
                     }
                 }
         }
@@ -1378,6 +1384,7 @@ class MediaBridgeListener :
 
                 val lyricsTrackKey = "$artist|$title"
                 val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+                updatePositionSyncHeartbeat(isPlaying = isPlaying, wsConnected = wsConnected)
                 if (wsConnected && title.isNotBlank() && (lyricsTrackKey != lastLyricsTrackKey || forceIncludeArtwork)) {
                     lastLyricsTrackKey = lyricsTrackKey
                     fetchAndSendLyricsAsync(title = title, artist = artist, durationMs = durationMs)
@@ -1525,15 +1532,36 @@ class MediaBridgeListener :
         }.getOrNull()
     }
 
+    private fun updatePositionSyncHeartbeat(isPlaying: Boolean, wsConnected: Boolean) {
+        if (!isPlaying || !wsConnected) {
+            positionHeartbeatJob?.cancel()
+            positionHeartbeatJob = null
+            return
+        }
+        if (positionHeartbeatJob?.isActive == true) return
+        positionHeartbeatJob = scope.launch {
+            while (true) {
+                delay(POSITION_HEARTBEAT_INTERVAL_MS)
+                val connected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+                val playing = activeController?.playbackState?.state == PlaybackState.STATE_PLAYING
+                if (!connected || !playing) break
+                pushCurrentMediaState(forceIncludeArtwork = false)
+            }
+        }
+    }
+
     private fun computeCurrentPositionMs(playback: PlaybackState?, durationMs: Long): Long {
         if (playback == null) return 0L
-        var pos = playback.position.coerceAtLeast(0L)
-        if (playback.state == PlaybackState.STATE_PLAYING && playback.lastPositionUpdateTime > 0L) {
+        val basePos = playback.position.coerceAtLeast(0L)
+        val exactPosMs = if (playback.state == PlaybackState.STATE_PLAYING && playback.lastPositionUpdateTime > 0L) {
+            val speed = playback.playbackSpeed.takeIf { it > 0f } ?: 1.0f
             val elapsed = (SystemClock.elapsedRealtime() - playback.lastPositionUpdateTime)
                 .coerceAtLeast(0L)
-            pos += (elapsed * playback.playbackSpeed).toLong()
+            (basePos + (elapsed * speed).toLong()).coerceAtLeast(0L)
+        } else {
+            basePos
         }
-        return if (durationMs > 0L) pos.coerceIn(0L, durationMs) else pos
+        return if (durationMs > 0L) exactPosMs.coerceIn(0L, durationMs) else exactPosMs
     }
 
     private fun resolveFavoriteState(metadata: MediaMetadata?): Boolean {
@@ -1825,6 +1853,7 @@ class MediaBridgeListener :
         private const val FUZZY_MATCH_THRESHOLD: Double = 0.70
         private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
         private const val AUTO_PLAY_DELAY_MS: Long = 1_500L
+        private const val POSITION_HEARTBEAT_INTERVAL_MS: Long = 3_000L
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
 
         private val _listenerConnected = MutableStateFlow(false)

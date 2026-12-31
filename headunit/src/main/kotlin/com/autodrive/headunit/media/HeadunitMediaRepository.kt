@@ -273,20 +273,34 @@ class HeadunitMediaRepository(
 
         _mediaState.update { current ->
             val currentLyrics = if (trackChanged) null else current.lyrics
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val estimatedLocalPosMs = if (current.isPlaying && current.lastSyncedElapsedMs > 0L) {
+                current.positionMs + (nowElapsed - current.lastSyncedElapsedMs).coerceAtLeast(0L)
+            } else {
+                current.positionMs
+            }
+            val playStateChanged = current.isPlaying != incoming.isPlaying
+            val driftMs = kotlin.math.abs(incoming.positionMs - estimatedLocalPosMs)
+            val shouldRealignClock = trackChanged ||
+                playStateChanged ||
+                !incoming.isPlaying ||
+                current.lastSyncedElapsedMs == 0L ||
+                driftMs > 120L
+
             HeadunitMediaUiState(
                 title = incoming.title,
                 artist = incoming.artist,
                 album = incoming.album,
                 isPlaying = incoming.isPlaying,
-                positionMs = incoming.positionMs,
+                positionMs = if (shouldRealignClock) incoming.positionMs else current.positionMs,
                 durationMs = incoming.durationMs,
                 volume = activeVol,
                 maxVolume = activeMaxVol,
                 isFavorite = incoming.isFavorite,
                 artworkBitmap = nextBitmap,
                 palette = nextPalette,
-                lastSyncedAtMs = System.currentTimeMillis(),
-                lastSyncedElapsedMs = SystemClock.elapsedRealtime(),
+                lastSyncedAtMs = if (shouldRealignClock) System.currentTimeMillis() else current.lastSyncedAtMs,
+                lastSyncedElapsedMs = if (shouldRealignClock) nowElapsed else current.lastSyncedElapsedMs,
                 lyrics = currentLyrics,
             )
         }

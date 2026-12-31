@@ -1,6 +1,7 @@
 package com.autodrive.headunit.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -48,6 +49,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.data.MapThemePreference
@@ -187,6 +189,8 @@ fun CoolwalkDashboardScreen(
     var destination by remember { mutableStateOf(CoolwalkDestination.HOME_SPLIT) }
     var lastQuickApp by remember { mutableStateOf(CoolwalkDestination.MAPS_FULL) }
     var audioPillExpanded by remember { mutableStateOf(false) }
+    var isMusicFullScreen by remember { mutableStateOf(false) }
+    var musicShowLyrics by remember { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -219,10 +223,14 @@ fun CoolwalkDashboardScreen(
                         if (target != CoolwalkDestination.MAPS_FULL) {
                             audioPillExpanded = false
                         }
+                        if (target == CoolwalkDestination.MAPS_FULL) {
+                            isMusicFullScreen = false
+                        }
                         destination = target
                     },
                     onToggleSplitExpand = {
                         audioPillExpanded = false
+                        isMusicFullScreen = false
                         destination = if (destination == CoolwalkDestination.HOME_SPLIT) {
                             CoolwalkDestination.MAPS_FULL
                         } else {
@@ -278,6 +286,7 @@ fun CoolwalkDashboardScreen(
                             onOpenGoogleMaps = onLaunchGoogleMaps,
                             onExpandToggle = {
                                 audioPillExpanded = false
+                                isMusicFullScreen = false
                                 if (destination == CoolwalkDestination.HOME_SPLIT) {
                                     lastQuickApp = CoolwalkDestination.MAPS_FULL
                                     destination = CoolwalkDestination.MAPS_FULL
@@ -311,11 +320,22 @@ fun CoolwalkDashboardScreen(
                         if (sideMusicWeight > 0.02f) {
                             CoolwalkMediaPlayerCard(
                                 mediaState = mediaState,
+                                libraryState = mediaLibraryState,
                                 isExpanded = false,
+                                isKaraokeFullScreen = false,
+                                showLyrics = musicShowLyrics,
+                                onShowLyricsChange = { musicShowLyrics = it },
                                 onToggleExpand = {
-                                    lastQuickApp = CoolwalkDestination.MUSIC_FULL
-                                    destination = CoolwalkDestination.MUSIC_FULL
+                                    audioPillExpanded = false
+                                    destination = CoolwalkDestination.HOME_SPLIT
+                                    isMusicFullScreen = true
                                 },
+                                onOpenMediaLibrary = onOpenMediaLibrary,
+                                onBrowseLibraryFolder = onBrowseLibraryFolder,
+                                onNavigateLibraryBack = onNavigateLibraryBack,
+                                onPlayLibraryItem = onPlayLibraryItem,
+                                onPlayQueueItem = onPlayQueueItem,
+                                onSearchAndPlayMusic = onSearchAndPlayMusic,
                                 onPlayPause = onPlayPause,
                                 onNext = onNext,
                                 onPrev = onPrev,
@@ -354,7 +374,13 @@ fun CoolwalkDashboardScreen(
                                         mediaState = mediaState,
                                         libraryState = mediaLibraryState,
                                         isExpanded = true,
-                                        onToggleExpand = { destination = CoolwalkDestination.HOME_SPLIT },
+                                        isKaraokeFullScreen = false,
+                                        showLyrics = musicShowLyrics,
+                                        onShowLyricsChange = { musicShowLyrics = it },
+                                        onToggleExpand = {
+                                            destination = CoolwalkDestination.HOME_SPLIT
+                                            isMusicFullScreen = true
+                                        },
                                         onOpenMediaLibrary = onOpenMediaLibrary,
                                         onBrowseLibraryFolder = onBrowseLibraryFolder,
                                         onNavigateLibraryBack = onNavigateLibraryBack,
@@ -427,6 +453,43 @@ fun CoolwalkDashboardScreen(
                         }
                     }
                 }
+            }
+
+            // True Full-Screen Music / Karaoke overlay above the ENTIRE UI (map, sidebar & bars).
+            // Never unmounts or recreates the underlying MapView (Keep-Alive).
+            AnimatedVisibility(
+                visible = isMusicFullScreen,
+                enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(20f),
+            ) {
+                CoolwalkMediaPlayerCard(
+                    mediaState = mediaState,
+                    libraryState = mediaLibraryState,
+                    isExpanded = true,
+                    isKaraokeFullScreen = true,
+                    showLyrics = musicShowLyrics,
+                    onShowLyricsChange = { musicShowLyrics = it },
+                    onToggleExpand = { isMusicFullScreen = false },
+                    onOpenMediaLibrary = onOpenMediaLibrary,
+                    onBrowseLibraryFolder = onBrowseLibraryFolder,
+                    onNavigateLibraryBack = onNavigateLibraryBack,
+                    onPlayLibraryItem = onPlayLibraryItem,
+                    onPlayQueueItem = onPlayQueueItem,
+                    onSearchAndPlayMusic = onSearchAndPlayMusic,
+                    onPlayPause = onPlayPause,
+                    onNext = onNext,
+                    onPrev = onPrev,
+                    onSeek = onSeek,
+                    onVolumeUp = onVolumeUp,
+                    onVolumeDown = onVolumeDown,
+                    onSetVolume = onSetVolume,
+                    onToggleFavorite = onToggleFavorite,
+                    onUnlockMcuAudio = onUnlockMcuAudio,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
 
             CoolwalkNotificationBannerOverlay(

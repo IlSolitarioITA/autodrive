@@ -120,7 +120,9 @@ fun PhonePhase1Screen(
     ignoringBatteryOptimizations: Boolean = true,
     hasMissingEssentialPermissions: Boolean = false,
     hasBackgroundLocationPermission: Boolean = true,
+    canDrawOverlays: Boolean = true,
     onOpenAppPermissionsSettings: () -> Unit = {},
+    onOpenOverlayPermissionSettings: () -> Unit = {},
     connectionStateFlow: StateFlow<PhoneConnectionState>,
     proxyStateFlow: StateFlow<ProxyServerState>,
     mediaBridgeActiveFlow: StateFlow<Boolean>,
@@ -398,6 +400,7 @@ fun PhonePhase1Screen(
                     val healthItems = remember(
                         hasMissingEssentialPermissions,
                         hasBackgroundLocationPermission,
+                        canDrawOverlays,
                         mediaBridgeActive,
                         ignoringBatteryOptimizations,
                         savedSettings.tomtomApiKey,
@@ -420,6 +423,16 @@ fun PhonePhase1Screen(
                                         title = "Posizione sempre attiva (per avvio a schermo spento)",
                                         subtitle = "Imposta 'Consenti sempre' per GPS e mappa immediata a telefono bloccato",
                                         actionLabel = "Impostazioni",
+                                    ),
+                                )
+                            }
+                            if (!canDrawOverlays) {
+                                add(
+                                    SystemHealthIssue(
+                                        id = "overlay",
+                                        title = "Avvio vocale a schermo bloccato (Appare in alto)",
+                                        subtitle = "Consenti 'Appare in alto' per avviare Jarvis subito anche a telefono bloccato",
+                                        actionLabel = "Abilita",
                                     ),
                                 )
                             }
@@ -1410,6 +1423,16 @@ fun PhonePhase1Screen(
                     ),
                 )
             }
+            if (!canDrawOverlays) {
+                add(
+                    SystemHealthIssue(
+                        "overlay",
+                        "Avvio vocale a schermo bloccato (Appare in alto)",
+                        "Consenti 'Appare in alto' per avviare Jarvis subito anche a telefono bloccato",
+                        "Abilita",
+                    ),
+                )
+            }
             if (!mediaBridgeActive) {
                 add(SystemHealthIssue("notif", "Accesso notifiche disattivato", "Necessario per musica, messaggi e auto-connect BT", "Abilita"))
             }
@@ -1483,6 +1506,7 @@ fun PhonePhase1Screen(
                                         when (issue.id) {
                                             "perms" -> onRequestPermissions()
                                             "bg_location" -> onOpenAppPermissionsSettings()
+                                            "overlay" -> onOpenOverlayPermissionSettings()
                                             "notif" -> onOpenNotificationAccess()
                                             "battery" -> onRequestIgnoreBatteryOptimizations()
                                             "apikeys" -> activeTab = PhoneTab.SETTINGS
