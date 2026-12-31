@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import com.autodrive.headunit.data.HeadunitPreferences
@@ -46,6 +47,8 @@ data class HeadunitMediaUiState(
     val artworkBitmap: Bitmap? = null,
     val palette: AdaptivePalette = AdaptivePalette(),
     val lastSyncedAtMs: Long = 0L,
+    val lastSyncedElapsedMs: Long = 0L,
+    val lyrics: AutoMessage.MediaLyricsState? = null,
 ) {
     val hasActiveTrack: Boolean
         get() = title.isNotBlank() || artist.isNotBlank()
@@ -137,6 +140,7 @@ class HeadunitMediaRepository(
                     }
                     is AutoMessage.VoiceVolumeCommand -> handleVoiceVolumeCommand(message)
                     is AutoMessage.MediaLibraryResponse -> applyIncomingMediaLibrary(message)
+                    is AutoMessage.MediaLyricsState -> applyIncomingMediaLyrics(message)
                     else -> Unit
                 }
             }
@@ -267,7 +271,8 @@ class HeadunitMediaRepository(
             readLocalVolume() to readLocalMaxVolume()
         }
 
-        _mediaState.update {
+        _mediaState.update { current ->
+            val currentLyrics = if (trackChanged) null else current.lyrics
             HeadunitMediaUiState(
                 title = incoming.title,
                 artist = incoming.artist,
@@ -281,7 +286,20 @@ class HeadunitMediaRepository(
                 artworkBitmap = nextBitmap,
                 palette = nextPalette,
                 lastSyncedAtMs = System.currentTimeMillis(),
+                lastSyncedElapsedMs = SystemClock.elapsedRealtime(),
+                lyrics = currentLyrics,
             )
+        }
+    }
+
+    private fun applyIncomingMediaLyrics(incoming: AutoMessage.MediaLyricsState) {
+        _mediaState.update { current ->
+            val expectedKey = "${current.artist}|${current.title}"
+            if (current.title.isBlank() || (incoming.trackKey.isNotBlank() && incoming.trackKey != expectedKey)) {
+                current
+            } else {
+                current.copy(lyrics = incoming)
+            }
         }
     }
 

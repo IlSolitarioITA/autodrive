@@ -94,6 +94,11 @@ class MediaBridgeListener :
     private lateinit var runtime: PhoneRuntime
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSessionManager: MediaSessionManager
+    private lateinit var lyricsRepository: LyricsRepository
+
+    @Volatile
+    private var lastLyricsTrackKey: String = ""
+    private var lyricsFetchJob: Job? = null
 
     private var activeController: MediaController? = null
     private var volumeReceiverRegistered: Boolean = false
@@ -242,6 +247,7 @@ class MediaBridgeListener :
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         mediaSessionManager =
             getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        lyricsRepository = LyricsRepository(applicationContext, runtime.connector)
 
         registerCarBluetoothReceiver()
         observeAllowedPackages()
@@ -1369,8 +1375,33 @@ class MediaBridgeListener :
                 )
 
                 runtime.connector.send(stateMessage)
+
+                val lyricsTrackKey = "$artist|$title"
+                val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+                if (wsConnected && title.isNotBlank() && (lyricsTrackKey != lastLyricsTrackKey || forceIncludeArtwork)) {
+                    lastLyricsTrackKey = lyricsTrackKey
+                    fetchAndSendLyricsAsync(title = title, artist = artist, durationMs = durationMs)
+                }
             } catch (_: Throwable) {
                 // Guard against vendor ArrayMap / RemoteException / Binder errors on Dispatchers.IO.
+            }
+        }
+    }
+
+    private fun fetchAndSendLyricsAsync(title: String, artist: String, durationMs: Long) {
+        lyricsFetchJob?.cancel()
+        lyricsFetchJob = scope.launch(Dispatchers.IO) {
+            try {
+                val lyricsState = lyricsRepository.fetchLyrics(
+                    title = title,
+                    artist = artist,
+                    durationMs = durationMs,
+                )
+                if (runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED) {
+                    runtime.connector.send(lyricsState)
+                }
+            } catch (_: Throwable) {
+                // Never crash MediaBridgeListener on LRCLIB network/parsing issues.
             }
         }
     }

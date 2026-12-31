@@ -627,6 +627,38 @@ object CoolwalkIcons {
         }
     }
 
+    val Lyrics: ImageVector by lazy {
+        vector("Lyrics") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(4f, 6f)
+                horizontalLineTo(16f)
+                verticalLineTo(8f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(4f, 10f)
+                horizontalLineTo(16f)
+                verticalLineTo(12f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(4f, 14f)
+                horizontalLineTo(11f)
+                verticalLineTo(16f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(15f, 14f)
+                verticalLineTo(18.55f)
+                curveTo(14.68f, 18.4f, 14.35f, 18.3f, 14f, 18.3f)
+                curveTo(12.62f, 18.3f, 11.5f, 19.42f, 11.5f, 20.8f)
+                curveTo(11.5f, 22.18f, 12.62f, 23.3f, 14f, 23.3f)
+                curveTo(15.38f, 23.3f, 16.5f, 22.18f, 16.5f, 20.8f)
+                verticalLineTo(16f)
+                horizontalLineTo(20f)
+                verticalLineTo(14f)
+                close()
+            }
+        }
+    }
+
     private fun vector(
         name: String,
         block: ImageVector.Builder.() -> Unit,

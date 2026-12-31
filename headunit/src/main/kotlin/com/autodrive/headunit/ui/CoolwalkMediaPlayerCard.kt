@@ -1,6 +1,7 @@
 package com.autodrive.headunit.ui
 
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
@@ -15,6 +16,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -23,9 +26,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -39,6 +45,8 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -77,18 +85,25 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.palette.graphics.Palette
 import com.autodrive.headunit.media.HeadunitMediaUiState
 import com.autodrive.headunit.media.MediaLibraryUiState
+import com.autodrive.protocol.AutoMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 
 @Composable
@@ -150,18 +165,34 @@ fun CoolwalkMediaPlayerCard(
     )
 
     // Smooth local progress ticker between WebSocket MediaState updates while playing.
-    var livePositionMs by remember(mediaState.positionMs, mediaState.lastSyncedAtMs) {
+    // Runs at 80ms when Lyrics view is open for silky progressive word highlighting.
+    var showLyrics by remember { mutableStateOf(false) }
+    val swipeThresholdPx = with(LocalDensity.current) { 48.dp.toPx() }
+
+    var livePositionMs by remember(mediaState.positionMs, mediaState.lastSyncedElapsedMs, mediaState.lastSyncedAtMs) {
         mutableLongStateOf(mediaState.positionMs)
     }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(mediaState.isPlaying, mediaState.positionMs, mediaState.lastSyncedAtMs, mediaState.durationMs) {
+    LaunchedEffect(
+        mediaState.isPlaying,
+        mediaState.positionMs,
+        mediaState.lastSyncedElapsedMs,
+        mediaState.lastSyncedAtMs,
+        mediaState.durationMs,
+        showLyrics,
+    ) {
         livePositionMs = mediaState.positionMs
+        val tickMs = if (showLyrics) 80L else 500L
         while (mediaState.isPlaying) {
-            delay(500L)
+            delay(tickMs)
             if (!isScrubbing) {
-                val elapsed = (System.currentTimeMillis() - mediaState.lastSyncedAtMs).coerceAtLeast(0L)
+                val elapsed = if (mediaState.lastSyncedElapsedMs > 0L) {
+                    (SystemClock.elapsedRealtime() - mediaState.lastSyncedElapsedMs).coerceAtLeast(0L)
+                } else {
+                    (System.currentTimeMillis() - mediaState.lastSyncedAtMs).coerceAtLeast(0L)
+                }
                 val projected = mediaState.positionMs + elapsed
                 livePositionMs = if (mediaState.durationMs > 0L) {
                     projected.coerceIn(0L, mediaState.durationMs)
@@ -229,69 +260,119 @@ fun CoolwalkMediaPlayerCard(
                     ),
             )
 
-            if (isExpanded) {
-                ExpandedMediaContent(
-                    mediaState = mediaState,
-                    libraryState = libraryState,
-                    accent = accent,
-                    artworkScale = artworkScale,
-                    sliderValue = sliderValue,
-                    displayedPositionMs = displayedPositionMs,
-                    durationMs = durationMs,
-                    onScrubChange = { frac ->
-                        isScrubbing = true
-                        scrubFraction = frac
-                    },
-                    onScrubFinished = {
-                        isScrubbing = false
-                        if (durationMs > 0L) {
-                            onSeek((scrubFraction * durationMs).toLong())
-                        }
-                    },
-                    onToggleExpand = onToggleExpand,
-                    onOpenMediaLibrary = onOpenMediaLibrary,
-                    onBrowseLibraryFolder = onBrowseLibraryFolder,
-                    onNavigateLibraryBack = onNavigateLibraryBack,
-                    onPlayLibraryItem = onPlayLibraryItem,
-                    onPlayQueueItem = onPlayQueueItem,
-                    onSearchAndPlayMusic = onSearchAndPlayMusic,
-                    onPlayPause = onPlayPause,
-                    onNext = onNext,
-                    onPrev = onPrev,
-                    onVolumeUp = onVolumeUp,
-                    onVolumeDown = onVolumeDown,
-                    onSetVolume = onSetVolume,
-                    onToggleFavorite = onToggleFavorite,
-                    onUnlockMcuAudio = onUnlockMcuAudio,
-                )
-            } else {
-                CompactMediaContent(
-                    mediaState = mediaState,
-                    accent = accent,
-                    artworkScale = artworkScale,
-                    sliderValue = sliderValue,
-                    displayedPositionMs = displayedPositionMs,
-                    durationMs = durationMs,
-                    onScrubChange = { frac ->
-                        isScrubbing = true
-                        scrubFraction = frac
-                    },
-                    onScrubFinished = {
-                        isScrubbing = false
-                        if (durationMs > 0L) {
-                            onSeek((scrubFraction * durationMs).toLong())
-                        }
-                    },
-                    onToggleExpand = onToggleExpand,
-                    onPlayPause = onPlayPause,
-                    onNext = onNext,
-                    onPrev = onPrev,
-                    onVolumeUp = onVolumeUp,
-                    onVolumeDown = onVolumeDown,
-                    onSetVolume = onSetVolume,
-                    onToggleFavorite = onToggleFavorite,
-                    onUnlockMcuAudio = onUnlockMcuAudio,
-                )
+            AnimatedContent(
+                targetState = showLyrics,
+                transitionSpec = {
+                    if (targetState) {
+                        (slideInVertically(tween(260)) { it / 3 } + fadeIn(tween(220)))
+                            .togetherWith(slideOutVertically(tween(220)) { -it / 5 } + fadeOut(tween(180)))
+                    } else {
+                        (slideInVertically(tween(260)) { -it / 3 } + fadeIn(tween(220)))
+                            .togetherWith(slideOutVertically(tween(220)) { it / 3 } + fadeOut(tween(180)))
+                    }
+                },
+                label = "mediaLyricsTransition",
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (!showLyrics) {
+                            Modifier.pointerInput(swipeThresholdPx) {
+                                var totalDragY = 0f
+                                detectVerticalDragGestures(
+                                    onDragStart = { totalDragY = 0f },
+                                    onVerticalDrag = { _, dragAmount -> totalDragY += dragAmount },
+                                    onDragEnd = {
+                                        if (totalDragY < -swipeThresholdPx) {
+                                            showLyrics = true
+                                        }
+                                        totalDragY = 0f
+                                    },
+                                    onDragCancel = { totalDragY = 0f },
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) { lyricsOpen ->
+                if (lyricsOpen) {
+                    SyncedLyricsContent(
+                        mediaState = mediaState,
+                        livePositionMs = livePositionMs,
+                        accent = accent,
+                        swipeThresholdPx = swipeThresholdPx,
+                        onClose = { showLyrics = false },
+                        onPrev = onPrev,
+                        onPlayPause = onPlayPause,
+                        onNext = onNext,
+                        onSeek = onSeek,
+                    )
+                } else if (isExpanded) {
+                    ExpandedMediaContent(
+                        mediaState = mediaState,
+                        libraryState = libraryState,
+                        accent = accent,
+                        artworkScale = artworkScale,
+                        sliderValue = sliderValue,
+                        displayedPositionMs = displayedPositionMs,
+                        durationMs = durationMs,
+                        onScrubChange = { frac ->
+                            isScrubbing = true
+                            scrubFraction = frac
+                        },
+                        onScrubFinished = {
+                            isScrubbing = false
+                            if (durationMs > 0L) {
+                                onSeek((scrubFraction * durationMs).toLong())
+                            }
+                        },
+                        onOpenLyrics = { showLyrics = true },
+                        onToggleExpand = onToggleExpand,
+                        onOpenMediaLibrary = onOpenMediaLibrary,
+                        onBrowseLibraryFolder = onBrowseLibraryFolder,
+                        onNavigateLibraryBack = onNavigateLibraryBack,
+                        onPlayLibraryItem = onPlayLibraryItem,
+                        onPlayQueueItem = onPlayQueueItem,
+                        onSearchAndPlayMusic = onSearchAndPlayMusic,
+                        onPlayPause = onPlayPause,
+                        onNext = onNext,
+                        onPrev = onPrev,
+                        onVolumeUp = onVolumeUp,
+                        onVolumeDown = onVolumeDown,
+                        onSetVolume = onSetVolume,
+                        onToggleFavorite = onToggleFavorite,
+                        onUnlockMcuAudio = onUnlockMcuAudio,
+                    )
+                } else {
+                    CompactMediaContent(
+                        mediaState = mediaState,
+                        accent = accent,
+                        artworkScale = artworkScale,
+                        sliderValue = sliderValue,
+                        displayedPositionMs = displayedPositionMs,
+                        durationMs = durationMs,
+                        onScrubChange = { frac ->
+                            isScrubbing = true
+                            scrubFraction = frac
+                        },
+                        onScrubFinished = {
+                            isScrubbing = false
+                            if (durationMs > 0L) {
+                                onSeek((scrubFraction * durationMs).toLong())
+                            }
+                        },
+                        onOpenLyrics = { showLyrics = true },
+                        onToggleExpand = onToggleExpand,
+                        onPlayPause = onPlayPause,
+                        onNext = onNext,
+                        onPrev = onPrev,
+                        onVolumeUp = onVolumeUp,
+                        onVolumeDown = onVolumeDown,
+                        onSetVolume = onSetVolume,
+                        onToggleFavorite = onToggleFavorite,
+                        onUnlockMcuAudio = onUnlockMcuAudio,
+                    )
+                }
             }
         }
     }
@@ -307,6 +388,7 @@ private fun CompactMediaContent(
     durationMs: Long,
     onScrubChange: (Float) -> Unit,
     onScrubFinished: () -> Unit,
+    onOpenLyrics: () -> Unit,
     onToggleExpand: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -351,18 +433,37 @@ private fun CompactMediaContent(
             }
         }
 
-        IconButton(
-            onClick = onToggleExpand,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(36.dp),
+        Row(
+            modifier = Modifier.align(Alignment.TopEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Icon(
-                imageVector = CoolwalkIcons.Fullscreen,
-                contentDescription = "Espandi Player",
-                tint = Color.White.copy(alpha = 0.85f),
-                modifier = Modifier.size(20.dp),
-            )
+            IconButton(
+                onClick = onOpenLyrics,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = CoolwalkIcons.Lyrics,
+                    contentDescription = "Testo brano",
+                    tint = if (mediaState.lyrics?.isSynced == true || !mediaState.lyrics?.plainText.isNullOrBlank()) {
+                        accent
+                    } else {
+                        Color.White.copy(alpha = 0.72f)
+                    },
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            IconButton(
+                onClick = onToggleExpand,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = CoolwalkIcons.Fullscreen,
+                    contentDescription = "Espandi Player",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
 
         Column(
@@ -491,6 +592,7 @@ private fun ExpandedMediaContent(
     durationMs: Long,
     onScrubChange: (Float) -> Unit,
     onScrubFinished: () -> Unit,
+    onOpenLyrics: () -> Unit,
     onToggleExpand: () -> Unit,
     onOpenMediaLibrary: () -> Unit,
     onBrowseLibraryFolder: (mediaId: String, title: String) -> Unit,
@@ -616,6 +718,17 @@ private fun ExpandedMediaContent(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                             )
                         }
+                        IconButton(onClick = onOpenLyrics) {
+                            Icon(
+                                imageVector = CoolwalkIcons.Lyrics,
+                                contentDescription = "Testo brano",
+                                tint = if (mediaState.lyrics?.isSynced == true || !mediaState.lyrics?.plainText.isNullOrBlank()) {
+                                    accent
+                                } else {
+                                    Color.White.copy(alpha = 0.80f)
+                                },
+                            )
+                        }
                         IconButton(onClick = onToggleExpand) {
                             Icon(
                                 imageVector = CoolwalkIcons.SplitScreen,
@@ -687,6 +800,345 @@ private fun ExpandedMediaContent(
                     .fillMaxWidth(0.58f)
                     .padding(16.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun SyncedLyricsContent(
+    mediaState: HeadunitMediaUiState,
+    livePositionMs: Long,
+    accent: Color,
+    swipeThresholdPx: Float,
+    onClose: () -> Unit,
+    onPrev: () -> Unit,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onSeek: (Long) -> Unit,
+) {
+    val lyrics: AutoMessage.MediaLyricsState? = mediaState.lyrics
+    val listState = rememberLazyListState()
+    var lastManualScrollElapsedMs by remember { mutableLongStateOf(0L) }
+
+    // Detect free manual scrolling by the user and pause auto-scroll for 4 seconds.
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start || interaction is DragInteraction.Stop) {
+                lastManualScrollElapsedMs = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
+    val activeIndex = remember(lyrics, livePositionMs) {
+        val lines = lyrics?.lines.orEmpty()
+        if (lines.isEmpty()) {
+            -1
+        } else {
+            var idx = 0
+            for (i in lines.indices) {
+                if (lines[i].timeMs <= livePositionMs) {
+                    idx = i
+                } else {
+                    break
+                }
+            }
+            idx
+        }
+    }
+
+    LaunchedEffect(activeIndex, lyrics?.trackKey) {
+        if (activeIndex >= 0 && lyrics?.isSynced == true) {
+            val sinceManual = SystemClock.elapsedRealtime() - lastManualScrollElapsedMs
+            if (lastManualScrollElapsedMs == 0L || sinceManual >= 4_000L) {
+                runCatching {
+                    listState.animateScrollToItem(
+                        index = (activeIndex - 1).coerceAtLeast(0),
+                        scrollOffset = 0,
+                    )
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // Top swipe-down header + handle
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(swipeThresholdPx) {
+                    var totalDragY = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { totalDragY = 0f },
+                        onVerticalDrag = { _, dragAmount -> totalDragY += dragAmount },
+                        onDragEnd = {
+                            if (totalDragY > swipeThresholdPx) {
+                                onClose()
+                            }
+                            totalDragY = 0f
+                        },
+                        onDragCancel = { totalDragY = 0f },
+                    )
+                },
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(42.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.28f)),
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = mediaState.title.ifBlank { "Testo brano" },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (mediaState.artist.isNotBlank()) {
+                        Text(
+                            text = mediaState.artist,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.68f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onClose,
+                    shape = CoolwalkPalette.PillShape,
+                    color = Color.White.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                ) {
+                    Text(
+                        text = "Chiudi",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+
+        // Main lyrics viewport
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                !mediaState.hasActiveTrack -> {
+                    Text(
+                        text = "Nessun brano in riproduzione",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Color.White.copy(alpha = 0.55f),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                lyrics == null -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = accent,
+                        )
+                        Text(
+                            text = "Ricerca testo sincronizzato...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.72f),
+                        )
+                    }
+                }
+
+                lyrics.isSynced && lyrics.lines.isNotEmpty() -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 72.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        itemsIndexed(
+                            items = lyrics.lines,
+                            key = { index, line -> "${line.timeMs}_$index" },
+                        ) { index, line ->
+                            val isActive = index == activeIndex
+                            val dist = abs(index - activeIndex)
+                            if (isActive) {
+                                val nextLineTimeMs = lyrics.lines.getOrNull(index + 1)?.timeMs
+                                    ?: mediaState.durationMs.takeIf { it > line.timeMs }
+                                    ?: (line.timeMs + 4_000L)
+                                val lineDurationMs = (nextLineTimeMs - line.timeMs).coerceAtLeast(800L)
+                                val lineProgress = ((livePositionMs - line.timeMs).toFloat() / lineDurationMs.toFloat())
+                                    .coerceIn(0f, 1f)
+
+                                val words = remember(line.text) {
+                                    line.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                }
+                                val highlightedCount = if (words.isEmpty()) {
+                                    0
+                                } else {
+                                    ((lineProgress * words.size) + 0.35f).toInt().coerceIn(0, words.size)
+                                }
+
+                                val annotated = buildAnnotatedString {
+                                    words.forEachIndexed { wIdx, word ->
+                                        val wordColor = if (wIdx < highlightedCount) {
+                                            Color.White
+                                        } else {
+                                            Color.White.copy(alpha = 0.42f)
+                                        }
+                                        withStyle(
+                                            SpanStyle(
+                                                color = wordColor,
+                                                fontWeight = FontWeight.Bold,
+                                            ),
+                                        ) {
+                                            append(word)
+                                        }
+                                        if (wIdx < words.lastIndex) append(" ")
+                                    }
+                                }
+
+                                Text(
+                                    text = annotated,
+                                    fontSize = 21.sp,
+                                    lineHeight = 28.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSeek(line.timeMs) }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            } else {
+                                val alpha = when (dist) {
+                                    1 -> 0.35f
+                                    else -> 0.22f
+                                }
+                                Text(
+                                    text = line.text,
+                                    fontSize = if (dist == 1) 16.sp else 15.sp,
+                                    lineHeight = 22.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color.White.copy(alpha = alpha),
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onSeek(line.timeMs) }
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                !lyrics.plainText.isNullOrBlank() -> {
+                    val plainLines = remember(lyrics.plainText) {
+                        lyrics.plainText.orEmpty().lines().map { it.trim() }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        items(plainLines) { plainLine ->
+                            if (plainLine.isEmpty()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            } else {
+                                Text(
+                                    text = plainLine,
+                                    fontSize = 16.sp,
+                                    lineHeight = 23.sp,
+                                    color = Color.White.copy(alpha = 0.86f),
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Text(
+                        text = "Testo non disponibile per questo brano",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Color.White.copy(alpha = 0.58f),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+
+        // Compact bottom mini playback bar
+        Surface(
+            shape = CoolwalkPalette.PillShape,
+            color = Color.White.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onPrev, modifier = Modifier.size(42.dp)) {
+                    Icon(
+                        imageVector = CoolwalkIcons.SkipPrevious,
+                        contentDescription = "Precedente",
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Surface(
+                    onClick = onPlayPause,
+                    shape = CircleShape,
+                    color = accent,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (mediaState.isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
+                            contentDescription = if (mediaState.isPlaying) "Pausa" else "Riproduci",
+                            tint = Color(0xFF0A0D12),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+                IconButton(onClick = onNext, modifier = Modifier.size(42.dp)) {
+                    Icon(
+                        imageVector = CoolwalkIcons.SkipNext,
+                        contentDescription = "Successivo",
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
         }
     }
 }

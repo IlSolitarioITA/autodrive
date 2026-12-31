@@ -3,7 +3,14 @@ package com.autodrive.headunit.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -109,6 +116,7 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.module.http.HttpRequestUtil
 import org.maplibre.android.offline.OfflineManager
+import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
@@ -141,8 +149,8 @@ import kotlin.math.tan
 
 private const val MAP_DAY_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
 private const val MAP_NIGHT_STYLE_URL = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
-private const val DRIVING_ZOOM = 18.3
-private const val DRIVING_TILT = 58.0
+private const val DRIVING_ZOOM = 18.9
+private const val DRIVING_TILT = 60.0
 private const val ESTIMATED_LATENCY_SEC = 0.12 // 120ms GPS -> WebSocket -> render latency compensation
 private const val ROUTE_SOURCE_ID = "autodrive-route-source"
 private const val ROUTE_LAYER_ID = "autodrive-route-layer"
@@ -155,6 +163,7 @@ private const val INCIDENTS_CIRCLE_LAYER_ID = "autodrive-incidents-circle-layer"
 private const val INCIDENTS_LABEL_LAYER_ID = "autodrive-incidents-label-layer"
 private const val CAR_PUCK_SOURCE_ID = "autodrive-car-puck-source"
 private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
+private const val CAR_PUCK_IMAGE_ID = "autodrive_nav_puck"
 private const val GPS_MAX_ACCURACY_METERS = 45f
 private const val FREE_DRIVE_BEARING_FREEZE_MPS = 2.5f // ~9 km/h
 private const val COMPLEMENTARY_POS_TAU_SEC = 0.28 // smooth exponential convergence tau
@@ -388,15 +397,18 @@ fun CoolwalkMapPanel(
     val homePlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.HOME } }
     val workPlace = remember(places) { places.firstOrNull { it.category == PlaceCategory.WORK } }
     val recentTwoPlaces = remember(places) {
-        places
-            .filter { it.category == PlaceCategory.RECENT }
-            .sortedByDescending { it.updatedAtMs }
-            .take(2)
+        deduplicatePlaces(
+            places
+                .filter { it.category == PlaceCategory.RECENT }
+                .sortedByDescending { it.updatedAtMs },
+        ).take(2)
     }
     val quickPlaces = remember(places) {
-        places
-            .filter { it.category != PlaceCategory.HOME && it.category != PlaceCategory.WORK }
-            .take(5)
+        deduplicatePlaces(
+            places
+                .filter { it.category != PlaceCategory.HOME && it.category != PlaceCategory.WORK }
+                .sortedByDescending { it.updatedAtMs },
+        ).take(5)
     }
 
     fun ensureMapLibreProxyClient(host: String) {
@@ -491,10 +503,10 @@ fun CoolwalkMapPanel(
     fun targetDrivingZoom(speedMps: Float): Double {
         val kmh = speedMps * 3.6f
         return when {
-            kmh < 45f -> 18.3
-            kmh < 85f -> 17.6
-            kmh < 115f -> 16.8
-            else -> 16.2
+            kmh < 45f -> 18.9
+            kmh < 85f -> 18.1
+            kmh < 115f -> 17.3
+            else -> 16.6
         }
     }
 
@@ -504,8 +516,8 @@ fun CoolwalkMapPanel(
         }
         val h = (mapViewRef?.height ?: 0).toDouble()
         if (h <= 100.0) return doubleArrayOf(0.0, 0.0, 0.0, 0.0)
-        // Google Maps first-person framing: car puck sits in the lower third, road opens ahead.
-        return doubleArrayOf(0.0, h * 0.42, 0.0, h * 0.10)
+        // Android Auto first-person framing: car puck sits in the lower third, road opens wide ahead.
+        return doubleArrayOf(0.0, (h * 0.44).toInt().toDouble(), 0.0, h * 0.10)
     }
 
     fun animateToDrivingCamera(
@@ -567,11 +579,20 @@ fun CoolwalkMapPanel(
                     mapTilesLoaded = true
                     styleLoadFailed = false
                     nativeTracker.roadLayerIds = extractRenderedRoadLayerIds(style)
-                    if (!isSatellite && nightMode) {
-                        enhanceNightRoadContrast(style)
+                    if (!isSatellite) {
+                        if (nightMode) {
+                            enhanceNightRoadContrast(style)
+                        }
+                        enhanceRoadWidthsForDriving(style)
                     }
                     renderRouteOnStyle(style, activeRoute)
-                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
+                    renderSnappedCarPuck(
+                        style = style,
+                        lat = nativeTracker.lastLat,
+                        lon = nativeTracker.lastLon,
+                        bearingDeg = nativeTracker.cameraBearing,
+                        showSnappedPuck = true,
+                    )
                 }
             }
         }
@@ -713,7 +734,13 @@ fun CoolwalkMapPanel(
                     runCatching {
                         val style = map.style
                         if (style != null && style.isFullyLoaded) {
-                            renderSnappedCarPuck(style, targetLat, targetLon, showSnappedPuck = true)
+                            renderSnappedCarPuck(
+                                style = style,
+                                lat = targetLat,
+                                lon = targetLon,
+                                bearingDeg = nativeTracker.cameraBearing,
+                                showSnappedPuck = true,
+                            )
                         }
                         if (nativeTracker.isTrackingGps) {
                             val mode = nativeTracker.orientationMode
@@ -850,7 +877,13 @@ fun CoolwalkMapPanel(
                     runCatching {
                         val style = map.style
                         if (style != null && style.isFullyLoaded) {
-                            renderSnappedCarPuck(style, curRenderLat, curRenderLon, showSnappedPuck = true)
+                            renderSnappedCarPuck(
+                                style = style,
+                                lat = curRenderLat,
+                                lon = curRenderLon,
+                                bearingDeg = smoothCamBearing,
+                                showSnappedPuck = true,
+                            )
                         }
                         if (nativeTracker.isTrackingGps) {
                             val mode = nativeTracker.orientationMode
@@ -964,7 +997,13 @@ fun CoolwalkMapPanel(
                             map.setStyle(Style.Builder().fromJson(FALLBACK_DARK_STYLE_JSON)) { style ->
                                 if (!isDestroyed && style.isFullyLoaded) {
                                     renderRouteOnStyle(style, nativeTracker.latestActiveRoute)
-                                    renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
+                                    renderSnappedCarPuck(
+                                        style = style,
+                                        lat = nativeTracker.lastLat,
+                                        lon = nativeTracker.lastLon,
+                                        bearingDeg = nativeTracker.cameraBearing,
+                                        showSnappedPuck = true,
+                                    )
                                 }
                             }
                         }
@@ -1007,7 +1046,15 @@ fun CoolwalkMapPanel(
             val style = map.style
             if (style != null && style.isFullyLoaded) {
                 renderRouteOnStyle(style, route)
-                renderSnappedCarPuck(style, nativeTracker.lastLat, nativeTracker.lastLon, showSnappedPuck = true)
+                // Re-anchor puck layer above the newly added route polyline layers.
+                style.removeLayer(CAR_PUCK_LAYER_ID)
+                renderSnappedCarPuck(
+                    style = style,
+                    lat = nativeTracker.lastLat,
+                    lon = nativeTracker.lastLon,
+                    bearingDeg = nativeTracker.cameraBearing,
+                    showSnappedPuck = true,
+                )
             }
         }
         if (route != null) {
@@ -2866,10 +2913,75 @@ private fun snapToRenderedRoad(
     }.getOrNull()
 }
 
+private val androidAutoNavPuckBitmap: Bitmap by lazy {
+    createAndroidAutoNavPuckBitmap()
+}
+
+/**
+ * Generates a sharp 128x128 px Android Auto-style navigation puck bitmap:
+ * soft cyan/blue outer halo + drop-shadowed white disc + bold #1A73E8 directional chevron.
+ */
+private fun createAndroidAutoNavPuckBitmap(): Bitmap {
+    val size = 128
+    val cx = size / 2f
+    val cy = size / 2f
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bitmap)
+
+    // 1. Soft semi-transparent outer blue halo
+    val haloPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        shader = RadialGradient(
+            cx,
+            cy,
+            62f,
+            intArrayOf(
+                AndroidColor.argb(125, 26, 115, 232),
+                AndroidColor.argb(65, 56, 189, 248),
+                AndroidColor.argb(0, 26, 115, 232),
+            ),
+            floatArrayOf(0.45f, 0.78f, 1.0f),
+            Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawCircle(cx, cy, 62f, haloPaint)
+
+    // 2. Subtle drop shadow underneath white circle
+    val shadowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.argb(90, 0, 0, 0)
+        style = AndroidPaint.Style.FILL
+    }
+    canvas.drawCircle(cx, cy + 2.5f, 41f, shadowPaint)
+
+    // 3. Solid white disc
+    val whiteDiscPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        style = AndroidPaint.Style.FILL
+    }
+    canvas.drawCircle(cx, cy, 39.5f, whiteDiscPaint)
+
+    // 4. Crisp Android Auto blue (#1A73E8) directional arrow pointing UP (North = 0 deg)
+    val arrowPath = AndroidPath().apply {
+        moveTo(cx, cy - 26f)          // top tip
+        lineTo(cx + 21f, cy + 20f)    // bottom-right wing
+        lineTo(cx, cy + 10.5f)        // center-bottom notch
+        lineTo(cx - 21f, cy + 20f)    // bottom-left wing
+        close()
+    }
+    val arrowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.parseColor("#1A73E8")
+        style = AndroidPaint.Style.FILL
+        strokeJoin = AndroidPaint.Join.ROUND
+    }
+    canvas.drawPath(arrowPath, arrowPaint)
+
+    return bitmap
+}
+
 private fun renderSnappedCarPuck(
     style: Style,
     lat: Double?,
     lon: Double?,
+    bearingDeg: Float = 0f,
     showSnappedPuck: Boolean,
 ) {
     if (!style.isFullyLoaded) return
@@ -2879,9 +2991,13 @@ private fun renderSnappedCarPuck(
             style.removeSource(CAR_PUCK_SOURCE_ID)
             return
         }
+        val normalizedBearing = ((bearingDeg % 360f) + 360f) % 360f
         val pointJson = """
             {
               "type": "Feature",
+              "properties": {
+                "bearing": $normalizedBearing
+              },
               "geometry": {
                 "type": "Point",
                 "coordinates": [$lon, $lat]
@@ -2893,15 +3009,56 @@ private fun renderSnappedCarPuck(
             existingSource.setGeoJson(pointJson)
         } else {
             style.addSource(GeoJsonSource(CAR_PUCK_SOURCE_ID, pointJson))
-            val puckLayer = CircleLayer(CAR_PUCK_LAYER_ID, CAR_PUCK_SOURCE_ID).withProperties(
-                PropertyFactory.circleColor("#29B6F6"),
-                PropertyFactory.circleRadius(8.5f),
-                PropertyFactory.circleStrokeColor("#FFFFFF"),
-                PropertyFactory.circleStrokeWidth(2.8f),
+        }
+        if (style.getImage(CAR_PUCK_IMAGE_ID) == null) {
+            style.addImage(CAR_PUCK_IMAGE_ID, androidAutoNavPuckBitmap)
+        }
+        if (style.getLayer(CAR_PUCK_LAYER_ID) == null) {
+            val puckLayer = SymbolLayer(CAR_PUCK_LAYER_ID, CAR_PUCK_SOURCE_ID).withProperties(
+                PropertyFactory.iconImage(CAR_PUCK_IMAGE_ID),
+                PropertyFactory.iconSize(0.85f),
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+                PropertyFactory.iconRotate(Expression.get("bearing")),
             )
             style.addLayer(puckLayer)
         }
     }
+}
+
+private fun deduplicatePlaces(places: List<SavedPlace>): List<SavedPlace> {
+    val kept = mutableListOf<SavedPlace>()
+    for (candidate in places) {
+        val candLabel = candidate.label.trim().lowercase(Locale.ITALIAN)
+        val candAddr = candidate.address?.trim()?.lowercase(Locale.ITALIAN).orEmpty()
+        val isDup = kept.any { existing ->
+            val existLabel = existing.label.trim().lowercase(Locale.ITALIAN)
+            val existAddr = existing.address?.trim()?.lowercase(Locale.ITALIAN).orEmpty()
+            val sameLabel = candLabel.isNotEmpty() && candLabel == existLabel
+            val sameAddr = candAddr.isNotEmpty() && candAddr == existAddr
+            val closeBy = if (
+                candidate.lat != null && candidate.lon != null &&
+                existing.lat != null && existing.lon != null
+            ) {
+                val latScale = 111_320.0
+                val lonScale = 111_320.0 * cos(Math.toRadians(candidate.lat!!)).coerceAtLeast(0.01)
+                val distM = hypot(
+                    (candidate.lon!! - existing.lon!!) * lonScale,
+                    (candidate.lat!! - existing.lat!!) * latScale,
+                )
+                distM < 100.0
+            } else {
+                false
+            }
+            sameLabel || sameAddr || closeBy
+        }
+        if (!isDup) {
+            kept.add(candidate)
+        }
+    }
+    return kept
 }
 
 @Composable
@@ -3186,12 +3343,101 @@ private fun MapSavePlaceDialog(
 }
 
 /**
+ * Widens primary, secondary, and residential vector road LineLayers (+35%/+45% via zoom interpolation)
+ * on both Day and Night vector styles so roads look wide and legible like Android Auto.
+ */
+private fun enhanceRoadWidthsForDriving(style: Style) {
+    for (layer in style.layers) {
+        if (layer !is LineLayer) continue
+        val id = layer.id.lowercase(Locale.ROOT)
+        if (id.startsWith("autodrive-") ||
+            id.contains("rail") ||
+            id.contains("ferry") ||
+            id.contains("boundary") ||
+            id.contains("admin") ||
+            id.contains("aeroway") ||
+            id.contains("water")
+        ) {
+            continue
+        }
+        val isRoadLayer = id.contains("road") ||
+            id.contains("street") ||
+            id.contains("highway") ||
+            id.contains("motorway") ||
+            id.contains("trunk") ||
+            id.contains("primary") ||
+            id.contains("secondary") ||
+            id.contains("tertiary") ||
+            id.contains("residential") ||
+            id.contains("service") ||
+            id.contains("link") ||
+            id.contains("tunnel") ||
+            id.contains("bridge") ||
+            id.contains("transport")
+        if (!isRoadLayer) continue
+
+        val isCasing = id.contains("casing") || id.contains("outline")
+        val casingBonus = if (isCasing) 3.5f else 0f
+
+        val widthExpr = when {
+            id.contains("motorway") || id.contains("trunk") || id.contains("highway") -> {
+                Expression.interpolate(
+                    Expression.exponential(1.5f),
+                    Expression.zoom(),
+                    Expression.stop(12, 4.5f + casingBonus),
+                    Expression.stop(15, 11.0f + casingBonus),
+                    Expression.stop(17, 22.0f + casingBonus),
+                    Expression.stop(19, 36.0f + casingBonus),
+                )
+            }
+
+            id.contains("primary") || id.contains("major") -> {
+                Expression.interpolate(
+                    Expression.exponential(1.5f),
+                    Expression.zoom(),
+                    Expression.stop(12, 3.5f + casingBonus),
+                    Expression.stop(15, 9.5f + casingBonus),
+                    Expression.stop(17, 19.0f + casingBonus),
+                    Expression.stop(19, 30.0f + casingBonus),
+                )
+            }
+
+            id.contains("secondary") || id.contains("tertiary") -> {
+                Expression.interpolate(
+                    Expression.exponential(1.5f),
+                    Expression.zoom(),
+                    Expression.stop(12, 2.5f + casingBonus),
+                    Expression.stop(15, 7.5f + casingBonus),
+                    Expression.stop(17, 15.5f + casingBonus),
+                    Expression.stop(19, 25.0f + casingBonus),
+                )
+            }
+
+            else -> {
+                Expression.interpolate(
+                    Expression.exponential(1.5f),
+                    Expression.zoom(),
+                    Expression.stop(12, 1.6f + casingBonus),
+                    Expression.stop(15, 5.5f + casingBonus),
+                    Expression.stop(17, 12.0f + casingBonus),
+                    Expression.stop(19, 20.0f + casingBonus),
+                )
+            }
+        }
+
+        runCatching {
+            layer.setProperties(PropertyFactory.lineWidth(widthExpr))
+        }
+    }
+}
+
+/**
  * Boosts road stroke contrast and label legibility in Night mode so streets remain
  * clearly marked even with ambient daylight in the car cabin.
  */
 private fun enhanceNightRoadContrast(style: Style) {
     for (layer in style.layers) {
-        val id = layer.id.lowercase()
+        val id = layer.id.lowercase(Locale.ROOT)
         when (layer) {
             is LineLayer -> {
                 val isRoadLayer = id.contains("road") ||
@@ -3212,7 +3458,6 @@ private fun enhanceNightRoadContrast(style: Style) {
                         runCatching {
                             layer.setProperties(
                                 PropertyFactory.lineColor("#38BDF8"),
-                                PropertyFactory.lineWidth(3.8f),
                                 PropertyFactory.lineOpacity(0.98f),
                             )
                         }
@@ -3222,7 +3467,6 @@ private fun enhanceNightRoadContrast(style: Style) {
                         runCatching {
                             layer.setProperties(
                                 PropertyFactory.lineColor("#94A3B8"),
-                                PropertyFactory.lineWidth(3.0f),
                                 PropertyFactory.lineOpacity(0.95f),
                             )
                         }
@@ -3232,7 +3476,6 @@ private fun enhanceNightRoadContrast(style: Style) {
                         runCatching {
                             layer.setProperties(
                                 PropertyFactory.lineColor("#6E7B8B"),
-                                PropertyFactory.lineWidth(2.2f),
                                 PropertyFactory.lineOpacity(0.92f),
                             )
                         }

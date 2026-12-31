@@ -524,4 +524,19 @@ sealed interface AutoMessage {
         val signalLevel: Int,
         val networkType: String,
     ) : AutoMessage
+
+    @Serializable
+    @SerialName("media_lyrics_state")
+    data class MediaLyricsState(
+        val trackKey: String,
+        val isSynced: Boolean,
+        val lines: List<LyricLine> = emptyList(),
+        val plainText: String? = null,
+    ) : AutoMessage
 }
+
+@Serializable
+data class LyricLine(
+    val timeMs: Long,
+    val text: String,
+)
