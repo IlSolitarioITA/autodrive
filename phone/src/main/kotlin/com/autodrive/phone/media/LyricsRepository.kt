@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.util.Base64
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.LyricLine
@@ -16,15 +17,22 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.LinkedHashMap
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * Free LRCLIB synced/plain lyrics fetcher & LRC parser on `:phone`.
- * - Routes HTTP calls over `cellularNetwork` when available so it works while connected to
- *   the tablet's offline Wi-Fi Direct network.
- * - Cleans noisy suffixes like "(Official Video)", "[Lyrics]", "(feat. ...)" before querying.
- * - Keeps an in-memory LRU cache of the last 30 tracks keyed by `"$artist|$title"`.
+ * Multi-provider Metrolist-style lyrics engine on `:phone` (100% free, no API keys):
+ * 1. Aggressive YouTube Music / Metrolist metadata normalization ("- Topic", "VEVO", "Official",
+ *    primary artist extraction, noise brackets & repeated artist prefix removal).
+ * 2. Cascade pipeline over `cellularNetwork` (6s timeout per provider):
+ *    a) LRCLIB `/api/get` (full artist, then primaryArtist fallback)
+ *    b) LRCLIB `/api/search` ranked by title/artist similarity & duration within +-8s
+ *    c) KuGou synced LRC fallback (`/search` -> `/download` Base64 LRC)
+ *    d) Final plain-text fallback (LRCLIB `plainLyrics` or `api.lyrics.ovh`)
+ * 3. In-memory LRU cache (last 30 tracks) — NEVER caches empty or network-failed results.
  */
 class LyricsRepository(
     context: Context,
@@ -51,8 +59,9 @@ class LyricsRepository(
             lruCache[trackKey]?.let { return@withContext it }
         }
 
-        val cleanTitle = cleanTrackText(title)
-        val cleanArtist = cleanTrackText(artist)
+        val cleanArtist = cleanArtistName(artist)
+        val primaryArtist = extractPrimaryArtist(cleanArtist)
+        val cleanTitle = cleanTrackTitle(title, cleanArtist, primaryArtist)
         if (cleanTitle.isBlank()) {
             return@withContext AutoMessage.MediaLyricsState(
                 trackKey = trackKey,
@@ -63,67 +72,205 @@ class LyricsRepository(
         }
 
         val client = buildCellularHttpClient()
-        var syncedRaw: String? = null
-        var plainRaw: String? = null
+        val durationSec = (durationMs / 1_000L).takeIf { it > 0L }
 
-        // 1. Primary exact lookup: /api/get?artist_name=...&track_name=...&duration=...
-        if (cleanArtist.isNotBlank()) {
-            val encodedArtist = URLEncoder.encode(cleanArtist, "UTF-8")
-            val encodedTitle = URLEncoder.encode(cleanTitle, "UTF-8")
-            val durationSec = (durationMs / 1_000L).takeIf { it > 0L }
-            val getUrl = buildString {
-                append(LRCLIB_GET_URL)
-                append("?artist_name=").append(encodedArtist)
-                append("&track_name=").append(encodedTitle)
-                if (durationSec != null) {
-                    append("&duration=").append(durationSec)
+        var syncedLines: List<LyricLine> = emptyList()
+        var plainFallback: String? = null
+
+        // Provider 1: LRCLIB /api/get (try full cleaned artist, then primaryArtist if different)
+        val artistAttempts = buildList {
+            if (cleanArtist.isNotBlank()) add(cleanArtist)
+            if (primaryArtist.isNotBlank() && !primaryArtist.equals(cleanArtist, ignoreCase = true)) {
+                add(primaryArtist)
+            }
+        }
+        for (artistAttempt in artistAttempts) {
+            val (synced, plain) = queryLrcLibGet(client, artistAttempt, cleanTitle, durationSec)
+            if (!synced.isNullOrBlank()) {
+                val parsed = parseLrc(synced)
+                if (parsed.isNotEmpty()) {
+                    syncedLines = parsed
+                    if (plainFallback.isNullOrBlank()) plainFallback = plain
+                    break
                 }
             }
-            val obj = executeGetJsonObject(client, getUrl)
-            if (obj != null) {
-                syncedRaw = obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                plainRaw = obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            if (plainFallback.isNullOrBlank() && !plain.isNullOrBlank()) {
+                plainFallback = plain
             }
         }
 
-        // 2. Fallback search: /api/search?q={artist} {title}
-        if (syncedRaw.isNullOrBlank() && plainRaw.isNullOrBlank()) {
-            val q = listOf(cleanArtist, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
-            val searchUrl = "$LRCLIB_SEARCH_URL?q=${URLEncoder.encode(q, "UTF-8")}"
-            val arr = executeGetJsonArray(client, searchUrl)
-            if (arr != null && arr.length() > 0) {
-                var firstPlain: String? = null
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    val plain = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    if (!synced.isNullOrBlank()) {
-                        syncedRaw = synced
-                        if (plainRaw.isNullOrBlank()) plainRaw = plain
-                        break
-                    }
-                    if (firstPlain == null && !plain.isNullOrBlank()) {
-                        firstPlain = plain
-                    }
+        // Provider 2: LRCLIB /api/search with similarity + duration (+-8s) ranking
+        if (syncedLines.isEmpty()) {
+            val (synced, plain) = queryLrcLibSearch(client, primaryArtist, cleanTitle, durationSec)
+            if (!synced.isNullOrBlank()) {
+                val parsed = parseLrc(synced)
+                if (parsed.isNotEmpty()) {
+                    syncedLines = parsed
                 }
-                if (syncedRaw.isNullOrBlank() && plainRaw.isNullOrBlank()) {
-                    plainRaw = firstPlain
+            }
+            if (plainFallback.isNullOrBlank() && !plain.isNullOrBlank()) {
+                plainFallback = plain
+            }
+        }
+
+        // Provider 3: KuGou free synced LRC fallback (like Metrolist)
+        if (syncedLines.isEmpty()) {
+            val kugouLrc = queryKuGouSyncedLrc(client, primaryArtist, cleanTitle, durationMs)
+            if (!kugouLrc.isNullOrBlank()) {
+                val parsed = parseLrc(kugouLrc)
+                if (parsed.isNotEmpty()) {
+                    syncedLines = parsed
                 }
             }
         }
 
-        val parsedLines = syncedRaw?.let { parseLrc(it) }.orEmpty()
+        // Provider 4: Final plain-text fallback via api.lyrics.ovh if still nothing
+        if (syncedLines.isEmpty() && plainFallback.isNullOrBlank() && primaryArtist.isNotBlank()) {
+            plainFallback = queryLyricsOvhPlain(client, primaryArtist, cleanTitle)
+        }
+
         val result = AutoMessage.MediaLyricsState(
             trackKey = trackKey,
-            isSynced = parsedLines.isNotEmpty(),
-            lines = parsedLines,
-            plainText = plainRaw?.trim()?.takeIf { it.isNotEmpty() },
+            isSynced = syncedLines.isNotEmpty(),
+            lines = syncedLines,
+            plainText = plainFallback?.trim()?.takeIf { it.isNotEmpty() },
         )
 
-        synchronized(cacheLock) {
-            lruCache[trackKey] = result
+        // NEVER cache empty or network-failed results so future retries or updated duration succeed.
+        if (result.isSynced || !result.plainText.isNullOrBlank()) {
+            synchronized(cacheLock) {
+                lruCache[trackKey] = result
+            }
         }
         result
+    }
+
+    private fun queryLrcLibGet(
+        client: OkHttpClient,
+        artist: String,
+        title: String,
+        durationSec: Long?,
+    ): Pair<String?, String?> {
+        val encodedArtist = URLEncoder.encode(artist, "UTF-8")
+        val encodedTitle = URLEncoder.encode(title, "UTF-8")
+        val url = buildString {
+            append(LRCLIB_GET_URL)
+            append("?artist_name=").append(encodedArtist)
+            append("&track_name=").append(encodedTitle)
+            if (durationSec != null) {
+                append("&duration=").append(durationSec)
+            }
+        }
+        val obj = executeGetJsonObject(client, url) ?: return null to null
+        val synced = obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+        val plain = obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+        return synced to plain
+    }
+
+    private fun queryLrcLibSearch(
+        client: OkHttpClient,
+        primaryArtist: String,
+        cleanTitle: String,
+        durationSec: Long?,
+    ): Pair<String?, String?> {
+        val query = listOf(primaryArtist, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
+        val url = "$LRCLIB_SEARCH_URL?q=${URLEncoder.encode(query, "UTF-8")}"
+        val arr = executeGetJsonArray(client, url) ?: return null to null
+        if (arr.length() == 0) return null to null
+
+        val normTitle = normalizeForMatch(cleanTitle)
+        val normArtist = normalizeForMatch(primaryArtist)
+
+        var bestSynced: String? = null
+        var bestSyncedScore = -1.0
+        var bestPlain: String? = null
+        var bestPlainScore = -1.0
+
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val synced = item.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+            val plain = item.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            if (synced == null && plain == null) continue
+
+            val candTitle = normalizeForMatch(item.optString("trackName"))
+            val candArtist = normalizeForMatch(item.optString("artistName"))
+            val candDur = item.optDouble("duration", -1.0)
+
+            var score = 0.0
+            if (candTitle == normTitle) score += 50.0
+            else if (candTitle.contains(normTitle) || normTitle.contains(candTitle)) score += 30.0
+
+            if (normArtist.isNotBlank()) {
+                if (candArtist == normArtist) score += 35.0
+                else if (candArtist.contains(normArtist) || normArtist.contains(candArtist)) score += 22.0
+            }
+
+            if (durationSec != null && candDur > 0.0) {
+                val diffSec = abs(candDur - durationSec.toDouble())
+                if (diffSec <= DURATION_TOLERANCE_SEC) {
+                    score += 25.0 - diffSec * 2.0
+                } else {
+                    score -= 15.0
+                }
+            }
+
+            if (synced != null && score > bestSyncedScore) {
+                bestSyncedScore = score
+                bestSynced = synced
+            }
+            if (plain != null && score > bestPlainScore) {
+                bestPlainScore = score
+                bestPlain = plain
+            }
+        }
+
+        return bestSynced to bestPlain
+    }
+
+    private fun queryKuGouSyncedLrc(
+        client: OkHttpClient,
+        primaryArtist: String,
+        cleanTitle: String,
+        durationMs: Long,
+    ): String? {
+        val keyword = listOf(primaryArtist, cleanTitle).filter { it.isNotBlank() }.joinToString(" ")
+        val encodedKeyword = URLEncoder.encode(keyword, "UTF-8")
+        val searchUrl = buildString {
+            append(KUGOU_SEARCH_URL)
+            append("?ver=1&man=yes&client=pc&keyword=").append(encodedKeyword)
+            if (durationMs > 0L) {
+                append("&duration=").append(durationMs)
+            }
+        }
+        val searchObj = executeGetJsonObject(client, searchUrl) ?: return null
+        val candidates = searchObj.optJSONArray("candidates") ?: return null
+        if (candidates.length() == 0) return null
+
+        val best = candidates.optJSONObject(0) ?: return null
+        val id = best.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val accessKey = best.optString("accesskey").takeIf { it.isNotBlank() } ?: return null
+
+        val downloadUrl =
+            "$KUGOU_DOWNLOAD_URL?ver=1&client=pc&id=${URLEncoder.encode(id, "UTF-8")}&accesskey=${URLEncoder.encode(accessKey, "UTF-8")}&fmt=lrc&charset=utf8"
+        val dlObj = executeGetJsonObject(client, downloadUrl) ?: return null
+        val contentBase64 = dlObj.optString("content").takeIf { it.isNotBlank() } ?: return null
+
+        return runCatching {
+            val decoded = Base64.decode(contentBase64, Base64.DEFAULT)
+            String(decoded, Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun queryLyricsOvhPlain(
+        client: OkHttpClient,
+        primaryArtist: String,
+        cleanTitle: String,
+    ): String? {
+        val encArtist = URLEncoder.encode(primaryArtist, "UTF-8").replace("+", "%20")
+        val encTitle = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20")
+        val url = "$LYRICS_OVH_URL/$encArtist/$encTitle"
+        val obj = executeGetJsonObject(client, url) ?: return null
+        return obj.optString("lyrics").takeIf { it.isNotBlank() && it != "null" }
     }
 
     private fun executeGetJsonObject(client: OkHttpClient, url: String): JSONObject? {
@@ -159,9 +306,9 @@ class LyricsRepository(
     private fun buildCellularHttpClient(): OkHttpClient {
         val cellularNetwork = resolveCellularNetwork()
         val builder = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(PROVIDER_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(PROVIDER_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(PROVIDER_TIMEOUT_SEC + 2L, TimeUnit.SECONDS)
         if (cellularNetwork != null) {
             builder.socketFactory(cellularNetwork.socketFactory)
             builder.dns(
@@ -190,22 +337,71 @@ class LyricsRepository(
     companion object {
         private const val LRCLIB_GET_URL = "https://lrclib.net/api/get"
         private const val LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
+        private const val KUGOU_SEARCH_URL = "https://lyrics.kugou.com/search"
+        private const val KUGOU_DOWNLOAD_URL = "https://lyrics.kugou.com/download"
+        private const val LYRICS_OVH_URL = "https://api.lyrics.ovh/v1"
         private const val USER_AGENT = "AutoDriveApp/1.0"
+        private const val PROVIDER_TIMEOUT_SEC = 6L
+        private const val DURATION_TOLERANCE_SEC = 8.0
         private const val MAX_CACHE_ENTRIES = 30
 
-        private val NOISE_BRACKET_REGEX = Regex(
-            """[\(\[]\s*(?:official(?:\s+music|\s+lyric|\s+audio)?\s*(?:video|audio|visualizer)?|lyrics?|audio|video|visualizer|explicit|clean|radio\s+edit|remastered(?:\s+\d{4})?|feat\.?[^\)\]]*|ft\.?[^\)\]]*|with\s+[^\)\]]*)\s*[\)\]]""",
+        private val ARTIST_NOISE_REGEX = Regex(
+            """(?:\s*-\s*topic|\bvevo\b|\bofficial\b|\bmusic\s+channel\b)$""",
             RegexOption.IGNORE_CASE,
         )
-        private val TRAILING_FEAT_REGEX = Regex("""\s+(?:feat\.?|ft\.?)\s+.*$""", RegexOption.IGNORE_CASE)
+        private val PRIMARY_ARTIST_SPLIT_REGEX = Regex(
+            """\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|·|•|;|/)\s*""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val NOISE_PAREN_REGEX = Regex(
+            """\(\s*(?:official(?:\s+music|\s+lyric|\s+audio)?\s*(?:video|audio|visualizer)?|lyrics?|audio|video|visualizer|explicit|clean|radio\s+edit|remastered(?:\s+\d{4})?|feat\.?[^\)]*|ft\.?[^\)]*|prod\.?[^\)]*|with\s+[^\)]*)\s*\)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SQUARE_BRACKET_REGEX = Regex("""\[[^\]]*]""")
+        private val TRAILING_FEAT_REGEX = Regex("""\s+(?:feat\.?|ft\.?|prod\.?)\s+.*$""", RegexOption.IGNORE_CASE)
         private val LRC_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
 
-        fun cleanTrackText(raw: String): String {
+        fun cleanArtistName(raw: String): String {
             return raw
-                .replace(NOISE_BRACKET_REGEX, " ")
-                .replace(TRAILING_FEAT_REGEX, " ")
-                .replace(Regex("""\s+-\s*$"""), "")
+                .trim()
+                .replace(ARTIST_NOISE_REGEX, "")
                 .replace(Regex("""\s+"""), " ")
+                .trim()
+        }
+
+        fun extractPrimaryArtist(cleanArtist: String): String {
+            if (cleanArtist.isBlank()) return ""
+            return cleanArtist
+                .split(PRIMARY_ARTIST_SPLIT_REGEX)
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+        }
+
+        fun cleanTrackTitle(rawTitle: String, cleanArtist: String, primaryArtist: String): String {
+            var title = rawTitle
+                .replace(NOISE_PAREN_REGEX, " ")
+                .replace(SQUARE_BRACKET_REGEX, " ")
+                .replace(TRAILING_FEAT_REGEX, " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+
+            // Remove repeated "Artist - " prefix if present at the start of YouTube Music titles.
+            for (prefixArtist in listOf(cleanArtist, primaryArtist)) {
+                if (prefixArtist.length >= 2) {
+                    val prefixRegex = Regex("""^${Regex.escape(prefixArtist)}\s*[-–—:]\s+""", RegexOption.IGNORE_CASE)
+                    title = title.replace(prefixRegex, "").trim()
+                }
+            }
+            return title.replace(Regex("""\s+-\s*$"""), "").trim()
+        }
+
+        private fun normalizeForMatch(raw: String): String {
+            val decomposed = Normalizer.normalize(raw.lowercase(Locale.ITALIAN), Normalizer.Form.NFD)
+            return decomposed
+                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
                 .trim()
         }
 

@@ -64,10 +64,12 @@ object DiagnosticLogger {
     }
 
     fun logInfo(category: String, message: String) {
-        writeLocalEntry(category, message, null)
+        // Info/status logs go to Logcat ONLY (never persisted to unified error log files).
+        Log.d("AutoDrive-$category", message)
     }
 
     fun logError(category: String, message: String, throwable: Throwable? = null) {
+        Log.e("AutoDrive-$category", message, throwable)
         writeLocalEntry(category, message, throwable)
     }
 

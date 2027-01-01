@@ -76,15 +76,19 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -696,18 +700,40 @@ private fun ExpandedMediaContent(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(28.dp),
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
+                .padding(horizontal = 32.dp, vertical = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ArtworkBox(
-                mediaState = mediaState,
-                accent = accent,
+            // Album cover with soft Palette-tinted radial glow / shadow behind it
+            Box(
                 modifier = Modifier
                     .fillMaxHeight(0.84f)
                     .aspectRatio(1f)
-                    .scale(artworkScale),
-            )
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    accent.copy(alpha = 0.42f),
+                                    accent.copy(alpha = 0.14f),
+                                    Color.Transparent,
+                                ),
+                                center = center,
+                                radius = size.maxDimension * 0.72f,
+                            ),
+                            radius = size.maxDimension * 0.72f,
+                        )
+                    }
+                    .padding(10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                ArtworkBox(
+                    mediaState = mediaState,
+                    accent = accent,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .scale(artworkScale),
+                )
+            }
 
             Column(
                 modifier = Modifier
@@ -715,41 +741,15 @@ private fun ExpandedMediaContent(
                     .fillMaxHeight(),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
+                // Dedicated well-spaced top action chips row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = mediaState.title.ifBlank { "Nessun brano in riproduzione" },
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = mediaState.artist.ifBlank { "Collega il telefono e avvia la musica" },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White.copy(alpha = 0.80f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (mediaState.album.isNotBlank()) {
-                            Text(
-                                text = mediaState.album,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.58f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Surface(
                             onClick = onUnlockMcuAudio,
@@ -758,7 +758,7 @@ private fun ExpandedMediaContent(
                             border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -766,7 +766,7 @@ private fun ExpandedMediaContent(
                                     imageVector = CoolwalkIcons.BluetoothAudio,
                                     contentDescription = "Sblocca Audio BT",
                                     tint = accent,
-                                    modifier = Modifier.size(15.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
                                 Text(
                                     text = "Audio BT",
@@ -824,17 +824,57 @@ private fun ExpandedMediaContent(
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onToggleExpand,
-                            modifier = Modifier.size(if (isKaraokeFullScreen) 56.dp else 44.dp),
-                        ) {
+                    }
+                    Surface(
+                        onClick = onToggleExpand,
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                        modifier = Modifier.size(if (isKaraokeFullScreen) 56.dp else 44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = CoolwalkIcons.SplitScreen,
                                 contentDescription = if (isKaraokeFullScreen) "Riduci a Split" else "Schermo intero",
-                                tint = Color.White.copy(alpha = 0.90f),
+                                tint = Color.White.copy(alpha = 0.92f),
                                 modifier = Modifier.size(24.dp),
                             )
                         }
+                    }
+                }
+
+                // Prominent track metadata block (29.sp bold title + crisp artist/album)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = mediaState.title.ifBlank { "Nessun brano in riproduzione" },
+                        fontSize = 29.sp,
+                        lineHeight = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = mediaState.artist.ifBlank { "Collega il telefono e avvia la musica" },
+                        fontSize = 18.sp,
+                        lineHeight = 23.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.84f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (mediaState.album.isNotBlank()) {
+                        Text(
+                            text = mediaState.album,
+                            fontSize = 14.sp,
+                            lineHeight = 18.sp,
+                            color = Color.White.copy(alpha = 0.56f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
 
@@ -1331,7 +1371,21 @@ private fun SyncedLyricsContent(
                     val usableTextWidthPx = (viewportWidthPx - lineHorizontalPadPx * 2).coerceAtLeast(100)
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0.0f to Color.Transparent,
+                                        0.10f to Color.Black,
+                                        0.90f to Color.Black,
+                                        1.0f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            },
                         contentPadding = PaddingValues(vertical = if (isFullScreen) 96.dp else 64.dp),
                         verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 20.dp else 12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1429,7 +1483,21 @@ private fun SyncedLyricsContent(
                         lyrics.plainText.orEmpty().lines().map { it.trim() }
                     }
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0.0f to Color.Transparent,
+                                        0.10f to Color.Black,
+                                        0.90f to Color.Black,
+                                        1.0f to Color.Transparent,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            },
                         contentPadding = PaddingValues(vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 12.dp else 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1462,74 +1530,75 @@ private fun SyncedLyricsContent(
             }
         }
 
-        // Bottom compact bar (with subtle seekbar in Full-Screen Karaoke + Prev/PlayPause/Next)
-        Column(
+        // Unified compact semi-transparent bottom dock (slim WavyMusicSeekBar + 56.dp controls in Full-Screen)
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = Color.White.copy(alpha = 0.08f),
+            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (isFullScreen && durationMs > 0L) {
-                Slider(
-                    value = sliderValue.coerceIn(0f, 1f),
-                    onValueChange = onScrubChange,
-                    onValueChangeFinished = onScrubFinished,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = accent,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.20f),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        horizontal = if (isFullScreen) 20.dp else 14.dp,
+                        vertical = if (isFullScreen) 6.dp else 5.dp,
                     ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(28.dp),
-                )
-            }
-            Surface(
-                shape = CoolwalkPalette.PillShape,
-                color = Color.White.copy(alpha = 0.08f),
-                border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
-                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (isFullScreen && durationMs > 0L) {
+                    WavyMusicSeekBar(
+                        progress = sliderValue,
+                        isPlaying = mediaState.isPlaying,
+                        enabled = true,
+                        accentColor = accent,
+                        onScrubChange = onScrubChange,
+                        onScrubFinished = onScrubFinished,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(24.dp),
+                    )
+                }
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
                         onClick = onPrev,
-                        modifier = Modifier.size(if (isFullScreen) 52.dp else 42.dp),
+                        modifier = Modifier.size(if (isFullScreen) 56.dp else 42.dp),
                     ) {
                         Icon(
                             imageVector = CoolwalkIcons.SkipPrevious,
                             contentDescription = "Precedente",
                             tint = Color.White,
-                            modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
+                            modifier = Modifier.size(if (isFullScreen) 30.dp else 24.dp),
                         )
                     }
                     Surface(
                         onClick = onPlayPause,
                         shape = CircleShape,
                         color = accent,
-                        modifier = Modifier.size(if (isFullScreen) 54.dp else 44.dp),
+                        modifier = Modifier.size(if (isFullScreen) 56.dp else 44.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = if (mediaState.isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
                                 contentDescription = if (mediaState.isPlaying) "Pausa" else "Riproduci",
                                 tint = Color(0xFF0A0D12),
-                                modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
+                                modifier = Modifier.size(if (isFullScreen) 30.dp else 24.dp),
                             )
                         }
                     }
                     IconButton(
                         onClick = onNext,
-                        modifier = Modifier.size(if (isFullScreen) 52.dp else 42.dp),
+                        modifier = Modifier.size(if (isFullScreen) 56.dp else 42.dp),
                     ) {
                         Icon(
                             imageVector = CoolwalkIcons.SkipNext,
                             contentDescription = "Successivo",
                             tint = Color.White,
-                            modifier = Modifier.size(if (isFullScreen) 28.dp else 24.dp),
+                            modifier = Modifier.size(if (isFullScreen) 30.dp else 24.dp),
                         )
                     }
                 }
@@ -2009,27 +2078,20 @@ private fun ProgressSection(
 ) {
     val canSeek = durationMs > 0L
     Column(modifier = Modifier.fillMaxWidth()) {
-        Slider(
-            value = sliderValue.coerceIn(0f, 1f),
-            onValueChange = { fraction ->
+        WavyMusicSeekBar(
+            progress = sliderValue.coerceIn(0f, 1f),
+            isPlaying = isPlaying,
+            enabled = canSeek,
+            accentColor = if (canSeek) accent else Color.White.copy(alpha = 0.25f),
+            onScrubChange = { fraction ->
                 if (canSeek) onScrubChange(fraction.coerceIn(0f, 1f))
             },
-            onValueChangeFinished = {
+            onScrubFinished = {
                 if (canSeek) onScrubFinished()
             },
-            enabled = canSeek,
-            valueRange = 0f..1f,
-            colors = SliderDefaults.colors(
-                thumbColor = if (canSeek) accent else Color.White.copy(alpha = 0.25f),
-                activeTrackColor = if (canSeek) accent else Color.White.copy(alpha = 0.25f),
-                inactiveTrackColor = Color.White.copy(alpha = 0.18f),
-                disabledThumbColor = Color.White.copy(alpha = 0.22f),
-                disabledActiveTrackColor = Color.White.copy(alpha = 0.22f),
-                disabledInactiveTrackColor = Color.White.copy(alpha = 0.12f),
-            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp),
+                .height(34.dp),
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2049,8 +2111,14 @@ private fun ProgressSection(
     }
 }
 
+/**
+ * Android 14/15-style dynamic wavy/squiggly music seekbar:
+ * - Animated sine wave (amplitude 3.5.dp, wavelength ~26.dp, continuous phase) when playing.
+ * - Smoothly flattens to 0.dp straight line when paused.
+ * - Translucent remaining track (alpha 0.28f) and luminous thumb (14.dp -> 18.dp while dragging).
+ */
 @Composable
-private fun WaveformSeekBar(
+private fun WavyMusicSeekBar(
     progress: Float,
     isPlaying: Boolean,
     enabled: Boolean,
@@ -2060,30 +2128,28 @@ private fun WaveformSeekBar(
     modifier: Modifier = Modifier,
 ) {
     val clampedProgress = progress.coerceIn(0f, 1f)
-    val amplitudeFactor by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = tween(durationMillis = 420),
-        label = "waveformAmplitude",
+    var isDragging by remember { mutableStateOf(false) }
+
+    val animatedAmplitudeDp by animateFloatAsState(
+        targetValue = if (isPlaying) 3.5f else 0f,
+        animationSpec = tween(durationMillis = 380),
+        label = "wavySeekAmplitude",
+    )
+    val thumbDiameterDp by animateFloatAsState(
+        targetValue = if (isDragging) 18f else 14f,
+        animationSpec = tween(durationMillis = 160),
+        label = "wavyThumbSize",
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "waveformSeek")
-    val primaryPhase by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "wavyMusicSeek")
+    val wavePhase by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2f * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_150, easing = LinearEasing),
+            animation = tween(durationMillis = 1_100, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "primaryPhase",
-    )
-    val rhythmModPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_850, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "rhythmModPhase",
+        label = "wavyPhase",
     )
 
     Canvas(
@@ -2101,6 +2167,7 @@ private fun WaveformSeekBar(
                 if (!enabled) return@pointerInput
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
+                        isDragging = true
                         val width = size.width.toFloat().coerceAtLeast(1f)
                         onScrubChange((offset.x / width).coerceIn(0f, 1f))
                     },
@@ -2109,73 +2176,82 @@ private fun WaveformSeekBar(
                         val width = size.width.toFloat().coerceAtLeast(1f)
                         onScrubChange((change.position.x / width).coerceIn(0f, 1f))
                     },
-                    onDragEnd = { onScrubFinished() },
-                    onDragCancel = { onScrubFinished() },
+                    onDragEnd = {
+                        isDragging = false
+                        onScrubFinished()
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        onScrubFinished()
+                    },
                 )
             },
     ) {
-        val thumbRadius = 7.dp.toPx()
-        val trackStart = thumbRadius
-        val trackEnd = (size.width - thumbRadius).coerceAtLeast(trackStart)
+        val thumbRadius = (thumbDiameterDp / 2f).dp.toPx()
+        val maxThumbRadius = 9.dp.toPx()
+        val trackStart = maxThumbRadius
+        val trackEnd = (size.width - maxThumbRadius).coerceAtLeast(trackStart)
         val trackWidth = (trackEnd - trackStart).coerceAtLeast(1f)
         val centerY = size.height / 2f
         val activeX = trackStart + trackWidth * clampedProgress
 
-        // Inactive (remaining) thin semi-transparent track
+        // Remaining portion: thin translucent straight line (alpha = 0.28f)
         drawLine(
-            color = Color.White.copy(alpha = 0.22f),
+            color = Color.White.copy(alpha = 0.28f),
             start = Offset(activeX, centerY),
             end = Offset(trackEnd, centerY),
             strokeWidth = 3.dp.toPx(),
             cap = StrokeCap.Round,
         )
 
-        // Active (played) multi-harmonic dynamic sine wave
+        // Played portion: smooth flowing sine wave (wavelength ~26.dp, amplitude 3.5.dp -> 0.dp)
         val activeLength = (activeX - trackStart).coerceAtLeast(0f)
         if (activeLength > 1f) {
-            val maxAmp = (size.height * 0.34f) * amplitudeFactor
-            val rhythmPulse = 0.72f + 0.28f * sin(rhythmModPhase).toFloat()
-            val effectiveAmp = maxAmp * rhythmPulse
-            val stepPx = 3f
-            val path = Path()
+            val ampPx = animatedAmplitudeDp.dp.toPx()
+            val waveLenPx = 26.dp.toPx().coerceAtLeast(12f)
+            val angularFreq = (2f * PI.toFloat()) / waveLenPx
 
-            var x = 0f
-            var first = true
-            while (x <= activeLength) {
-                val edgeTaper = (
-                    (x / 18f).coerceIn(0f, 1f) *
-                        ((activeLength - x) / 18f).coerceIn(0f, 1f)
-                    )
-                val h1 = sin(x * 0.095f - primaryPhase).toFloat()
-                val h2 = sin(x * 0.19f + primaryPhase * 1.45f).toFloat()
-                val h3 = sin(x * 0.048f - rhythmModPhase * 2.0f).toFloat()
-                val combined = 0.58f * h1 + 0.28f * h2 + 0.14f * h3
-                val y = centerY + combined * effectiveAmp * edgeTaper
-
-                if (first) {
-                    path.moveTo(trackStart + x, y)
-                    first = false
-                } else {
-                    path.lineTo(trackStart + x, y)
-                }
-                x += stepPx
-            }
-            path.lineTo(activeX, centerY)
-
-            drawPath(
-                path = path,
-                color = accentColor,
-                style = Stroke(
-                    width = 3.4.dp.toPx(),
+            if (ampPx < 0.2f) {
+                drawLine(
+                    color = accentColor,
+                    start = Offset(trackStart, centerY),
+                    end = Offset(activeX, centerY),
+                    strokeWidth = 3.6.dp.toPx(),
                     cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
-                ),
-            )
+                )
+            } else {
+                val path = Path()
+                val stepPx = 2.5f
+                var x = 0f
+                var first = true
+                while (x <= activeLength) {
+                    val edgeTaper = ((x / 16f).coerceIn(0f, 1f) * ((activeLength - x) / 16f).coerceIn(0f, 1f))
+                    val y = centerY + sin(x * angularFreq - wavePhase) * ampPx * edgeTaper
+                    if (first) {
+                        path.moveTo(trackStart + x, y)
+                        first = false
+                    } else {
+                        path.lineTo(trackStart + x, y)
+                    }
+                    x += stepPx
+                }
+                path.lineTo(activeX, centerY)
+
+                drawPath(
+                    path = path,
+                    color = accentColor,
+                    style = Stroke(
+                        width = 3.6.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                    ),
+                )
+            }
         }
 
-        // Glowing thumb at current playback position
+        // Luminous circular thumb (14.dp resting -> 18.dp while dragging)
         drawCircle(
-            color = accentColor.copy(alpha = 0.28f),
+            color = accentColor.copy(alpha = if (isDragging) 0.42f else 0.28f),
             radius = thumbRadius * 1.55f,
             center = Offset(activeX, centerY),
         )
@@ -2196,11 +2272,11 @@ private fun TransportRow(
     onPrev: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
-    onUnlockMcuAudio: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onUnlockMcuAudio: () -> Unit,
     large: Boolean = false,
 ) {
     val playSize = if (large) 72.dp else 62.dp
-    val sideSize = if (large) 60.dp else 56.dp
+    val sideSize = if (large) 56.dp else 52.dp
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2227,7 +2303,7 @@ private fun TransportRow(
                 imageVector = CoolwalkIcons.SkipPrevious,
                 contentDescription = "Precedente",
                 tint = Color.White,
-                modifier = Modifier.size(32.dp),
+                modifier = Modifier.size(if (large) 34.dp else 30.dp),
             )
         }
 
@@ -2242,7 +2318,7 @@ private fun TransportRow(
                     imageVector = if (isPlaying) CoolwalkIcons.Pause else CoolwalkIcons.Play,
                     contentDescription = if (isPlaying) "Pausa" else "Play",
                     tint = Color(0xFF0A0D12),
-                    modifier = Modifier.size(34.dp),
+                    modifier = Modifier.size(if (large) 36.dp else 32.dp),
                 )
             }
         }
@@ -2255,19 +2331,7 @@ private fun TransportRow(
                 imageVector = CoolwalkIcons.SkipNext,
                 contentDescription = "Successivo",
                 tint = Color.White,
-                modifier = Modifier.size(32.dp),
-            )
-        }
-
-        IconButton(
-            onClick = onUnlockMcuAudio,
-            modifier = Modifier.size(sideSize),
-        ) {
-            Icon(
-                imageVector = CoolwalkIcons.BluetoothAudio,
-                contentDescription = "Sblocca Audio Bluetooth MCU",
-                tint = CoolwalkPalette.AccentCyan,
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(if (large) 34.dp else 30.dp),
             )
         }
     }
@@ -2335,7 +2399,6 @@ private fun VolumeControlBar(
                 isDragging = false
             },
             valueRange = 0f..safeMax.toFloat(),
-            steps = (safeMax - 1).coerceAtLeast(0),
             colors = SliderDefaults.colors(
                 thumbColor = accent,
                 activeTrackColor = accent,

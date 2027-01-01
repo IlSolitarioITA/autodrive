@@ -241,12 +241,17 @@ class OpenWakeWordManager(
         stopListeningInternal()
         val canDrawOverlays = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
         if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
-            val msg = if (!canDrawOverlays) {
-                "Serve 'Appare in alto' per avviare Jarvis a schermo bloccato"
+            if (!canDrawOverlays) {
+                DiagnosticLogger.logError(
+                    "OPENWAKEWORD",
+                    "Serve 'Appare in alto' per avviare Jarvis a schermo bloccato",
+                )
             } else {
-                "Microfono sospeso dal sistema: avvio bootstrap microfono in corso"
+                DiagnosticLogger.logInfo(
+                    "OPENWAKEWORD",
+                    "Microfono sospeso dal sistema: avvio bootstrap microfono in corso",
+                )
             }
-            DiagnosticLogger.logInfo("OPENWAKEWORD", msg)
         }
         if (latestEnabled && latestConnected) {
             _statusText.value = if (!canDrawOverlays) {

@@ -81,10 +81,12 @@ object DiagnosticLogger {
     }
 
     fun logInfo(category: String, message: String) {
-        writeEntry(category, message, null)
+        // Info/status logs go to Logcat ONLY (never persisted or transmitted via DiagnosticLogBatch).
+        Log.d("AutoDrive-$category", message)
     }
 
     fun logError(category: String, message: String, throwable: Throwable? = null) {
+        Log.e("AutoDrive-$category", message, throwable)
         writeEntry(category, message, throwable)
     }
 
