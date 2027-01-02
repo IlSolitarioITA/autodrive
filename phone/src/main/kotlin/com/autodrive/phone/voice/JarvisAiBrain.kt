@@ -46,8 +46,8 @@ data class JarvisAiAction(
  * 3-Level Hybrid Voice Brain for Jarvis on `:phone`:
  * - Level 1 (0 ms Local Fast-Path, always priority): short unambiguous commands (volume, pause/stop/resume,
  *   next/prev track, stop navigation, open/close karaoke) with zero network latency.
- * - Level 2 (Gemini 2.5 Flash over cellular 4G/5G): natural language understanding, ASR error correction
- *   for Italian/international artists & places, and concise in-car Q&A (`ANSWER_TTS`).
+ * - Level 2 (Gemini 3.5 Flash primary, 3.6 Flash fallback over cellular 4G/5G): natural language understanding,
+ *   ASR error correction for Italian/international artists & places, and concise in-car Q&A (`ANSWER_TTS`).
  * - Level 3 (Automatic Offline Fallback): extended local Italian parser whenever the Gemini API key is
  *   missing, offline, or times out.
  */
@@ -76,7 +76,7 @@ class JarvisAiBrain(
         // Level 1: 0 ms Local Fast-Path (always priority)
         parseFastPathLocal(norm)?.let { return it }
 
-        // Level 2: Gemini 2.5 Flash Mini-AI (only if API key configured)
+        // Level 2: Gemini 3.5 Flash Mini-AI (with 3.6 Flash fallback on 404/429/5xx, only if API key configured)
         val apiKey = runCatching { preferences.settings.first().geminiApiKey.trim() }.getOrDefault("")
         if (apiKey.isNotBlank()) {
             queryGeminiFlash(trimmed, apiKey)?.let { action ->
@@ -173,15 +173,14 @@ class JarvisAiBrain(
     }
 
     /**
-     * Level 2: Gemini 2.5 Flash over cellular 4G/5G with strict JSON response schema.
+     * Level 2: Gemini 3.5 Flash over cellular 4G/5G with strict JSON response schema.
+     * Automatically falls back to Gemini 3.6 Flash on HTTP 404, 429, or 5xx.
      */
     private suspend fun queryGeminiFlash(rawTranscript: String, apiKey: String): JarvisAiAction? {
         val (cellularNet, releaseCallback) = acquireCellularNetwork()
         try {
             val client = buildCellularHttpClient(cellularNet)
             val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$encodedKey"
-
             val payload = JSONObject().apply {
                 put(
                     "systemInstruction",
@@ -206,26 +205,42 @@ class JarvisAiBrain(
                         .put("maxOutputTokens", 256),
                 )
             }
+            val requestBodyJson = payload.toString()
 
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "AutoDriveApp/1.0")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
+            val models = listOf(PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL)
+            var responseBody: String? = null
 
-            val responseBody = client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errSnippet = runCatching { response.body?.string()?.take(200) }.getOrNull().orEmpty()
-                    DiagnosticLogger.logError(
-                        "JARVIS_AI",
-                        "Gemini HTTP ${response.code}: $errSnippet",
-                    )
+            for ((index, model) in models.withIndex()) {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$encodedKey"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "AutoDriveApp/1.0")
+                    .post(requestBodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                val (code, bodyOrErr) = client.newCall(request).execute().use { response ->
+                    val text = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+                    response.code to text
+                }
+
+                if (code in 200..299) {
+                    responseBody = bodyOrErr
+                    break
+                }
+
+                val errSnippet = bodyOrErr.take(200)
+                val shouldFallback = index == 0 && (code == 404 || code == 429 || code in 500..599)
+                DiagnosticLogger.logError(
+                    "JARVIS_AI",
+                    "Gemini ($model) HTTP $code${if (shouldFallback) " -> fallback su $FALLBACK_GEMINI_MODEL" else ""}: $errSnippet",
+                )
+                if (!shouldFallback) {
                     return null
                 }
-                response.body?.string().orEmpty()
             }
 
-            val root = JSONObject(responseBody)
+            val validBody = responseBody ?: return null
+            val root = JSONObject(validBody)
             val candidates = root.optJSONArray("candidates")
             if (candidates == null || candidates.length() == 0) {
                 DiagnosticLogger.logError("JARVIS_AI", "Risposta Gemini senza candidates")
@@ -234,7 +249,7 @@ class JarvisAiBrain(
             val parts = candidates.getJSONObject(0)
                 .optJSONObject("content")
                 ?.optJSONArray("parts")
-            val rawJsonText = parts?.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
+            val rawJsonText = extractJsonPartText(parts)
             if (rawJsonText.isBlank()) {
                 DiagnosticLogger.logError("JARVIS_AI", "Testo JSON vuoto da Gemini")
                 return null
@@ -252,6 +267,18 @@ class JarvisAiBrain(
         } finally {
             releaseCallback()
         }
+    }
+
+    private fun extractJsonPartText(parts: JSONArray?): String {
+        if (parts == null || parts.length() == 0) return ""
+        // Prefer non-thought text parts for Gemini 3 compatibility.
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "").trim()
+            if (text.isNotBlank()) return text
+        }
+        return parts.optJSONObject(0)?.optString("text", "")?.trim().orEmpty()
     }
 
     /**
@@ -656,6 +683,8 @@ class JarvisAiBrain(
         const val INTENT_SEARCH_POI = "SEARCH_POI"
         const val INTENT_ANSWER_TTS = "ANSWER_TTS"
 
+        private const val PRIMARY_GEMINI_MODEL = "gemini-3.5-flash"
+        private const val FALLBACK_GEMINI_MODEL = "gemini-3.6-flash"
         private const val CONNECT_TIMEOUT_SEC: Long = 4L
         private const val READ_TIMEOUT_SEC: Long = 6L
 
