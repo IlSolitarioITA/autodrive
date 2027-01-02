@@ -52,7 +52,21 @@ data class HeadunitOtaState(
     val bytesReceived: Long = 0L,
     val progress: Float = 0f,
     val statusMessage: String = "",
-)
+    val phoneVersionName: String = "",
+    val phoneVersionCode: Long = 0L,
+    val remoteVersionName: String = "",
+    val remoteVersionCode: Long = 0L,
+    val isPhoneUpToDate: Boolean = true,
+    val bannerDismissed: Boolean = false,
+) {
+    val hasAvailableUpdate: Boolean
+        get() = readyUpdate != null || offer != null
+
+    val availableVersionName: String
+        get() = readyUpdate?.versionName
+            ?: offer?.versionName
+            ?: remoteVersionName
+}
 
 class OtaManagerHeadunit(
     context: Context,
@@ -84,18 +98,32 @@ class OtaManagerHeadunit(
 
     fun acceptOffer() {
         val currentState = _state.value
+        if (!currentState.isPhoneUpToDate) {
+            val targetVer = currentState.remoteVersionName.ifBlank { currentState.availableVersionName }
+            _state.update {
+                it.copy(
+                    statusMessage = "Aggiorna prima AutoDrive sullo smartphone (v$targetVer) per sbloccare l'aggiornamento sul tablet",
+                )
+            }
+            return
+        }
+
         val ready = currentState.readyUpdate
-        if (ready != null && currentState.status == HeadunitOtaStatus.READY_TO_INSTALL) {
-            if (!appContext.packageManager.canRequestPackageInstalls()) {
-                openUnknownSourcesSettings()
-                _state.update {
-                    it.copy(
-                        statusMessage = "Abilita 'Installa app sconosciute' per AutoDrive e ripremi Installa ora.",
-                    )
+        if (ready != null) {
+            if (currentState.status == HeadunitOtaStatus.READY_TO_INSTALL && incomingApkFile.exists()) {
+                if (!appContext.packageManager.canRequestPackageInstalls()) {
+                    openUnknownSourcesSettings()
+                    _state.update {
+                        it.copy(
+                            statusMessage = "Abilita 'Installa app sconosciute' per AutoDrive e ripremi Installa ora.",
+                        )
+                    }
+                    return
                 }
+                launchNativeFileProviderInstaller(ready.versionName)
                 return
             }
-            launchNativeFileProviderInstaller(ready.versionName)
+            startLocalHttpDownloadAndInstall(ready)
             return
         }
 
@@ -120,6 +148,7 @@ class OtaManagerHeadunit(
                     status = HeadunitOtaStatus.RECEIVING,
                     bytesReceived = 0L,
                     progress = 0f,
+                    bannerDismissed = false,
                     statusMessage = "Ricezione aggiornamento v${offer.versionName} dal telefono...",
                 )
             }
@@ -130,18 +159,64 @@ class OtaManagerHeadunit(
     private fun handleUpdateReady(update: AutoMessage.OtaUpdateReady) {
         val currentVersionCode = readLocalVersionCode()
         if (update.versionCode <= currentVersionCode) {
+            _state.value = HeadunitOtaState(
+                phoneVersionName = update.phoneVersionName,
+                phoneVersionCode = update.phoneVersionCode,
+                remoteVersionName = update.remoteVersionName,
+                remoteVersionCode = update.remoteVersionCode,
+                isPhoneUpToDate = update.isPhoneUpToDate,
+            )
+            return
+        }
+
+        val targetRemoteName = update.remoteVersionName.ifBlank { update.versionName }
+        val message = if (!update.isPhoneUpToDate) {
+            "Aggiorna prima AutoDrive sullo smartphone (v$targetRemoteName) per sbloccare l'aggiornamento sul tablet"
+        } else {
+            "Nuova versione v${update.versionName} pronta per il download dal telefono"
+        }
+
+        _state.update { prev ->
+            val keepReady = prev.status == HeadunitOtaStatus.READY_TO_INSTALL &&
+                prev.readyUpdate?.versionCode == update.versionCode &&
+                incomingApkFile.exists()
+            prev.copy(
+                status = if (keepReady && update.isPhoneUpToDate) HeadunitOtaStatus.READY_TO_INSTALL else HeadunitOtaStatus.OFFER_AVAILABLE,
+                readyUpdate = update,
+                phoneVersionName = update.phoneVersionName,
+                phoneVersionCode = update.phoneVersionCode,
+                remoteVersionName = targetRemoteName,
+                remoteVersionCode = update.remoteVersionCode.takeIf { it > 0L } ?: update.versionCode,
+                isPhoneUpToDate = update.isPhoneUpToDate,
+                bannerDismissed = false,
+                statusMessage = message,
+            )
+        }
+    }
+
+    private fun startLocalHttpDownloadAndInstall(update: AutoMessage.OtaUpdateReady) {
+        if (!appContext.packageManager.canRequestPackageInstalls()) {
+            openUnknownSourcesSettings()
+            _state.update {
+                it.copy(
+                    statusMessage = "Abilita 'Installa app sconosciute' per AutoDrive e ripremi Scarica e installa.",
+                )
+            }
             return
         }
         if (localDownloadJob?.isActive == true) return
 
         localDownloadJob = scope.launch {
-            _state.value = HeadunitOtaState(
-                status = HeadunitOtaStatus.RECEIVING,
-                readyUpdate = update,
-                bytesReceived = 0L,
-                progress = 0f,
-                statusMessage = "Download v${update.versionName} dal telefono via Wi-Fi Direct...",
-            )
+            _state.update { prev ->
+                prev.copy(
+                    status = HeadunitOtaStatus.RECEIVING,
+                    readyUpdate = update,
+                    bytesReceived = 0L,
+                    progress = 0f,
+                    bannerDismissed = false,
+                    statusMessage = "Download v${update.versionName} dal telefono via Wi-Fi Direct...",
+                )
+            }
 
             val directClient = OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
@@ -151,6 +226,7 @@ class OtaManagerHeadunit(
 
             try {
                 val tempFile = File(otaDir, "incoming-headunit-update.apk.part")
+                tempFile.parentFile?.mkdirs()
                 val req = Request.Builder().url(update.localUrl).build()
                 directClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -212,9 +288,10 @@ class OtaManagerHeadunit(
                     it.copy(
                         status = HeadunitOtaStatus.READY_TO_INSTALL,
                         progress = 1f,
-                        statusMessage = "Nuovo aggiornamento v${update.versionName} pronto — Installa ora",
+                        statusMessage = "Nuovo aggiornamento v${update.versionName} pronto — Avvio installer...",
                     )
                 }
+                launchNativeFileProviderInstaller(update.versionName)
             } catch (t: Throwable) {
                 _state.update {
                     it.copy(
@@ -271,14 +348,12 @@ class OtaManagerHeadunit(
     }
 
     fun declineOffer() {
-        scope.launch {
-            server.send(AutoMessage.OtaRequest(accept = false))
-            _state.value = HeadunitOtaState()
-        }
+        // Hide the popup banner while keeping the update permanently accessible in Impostazioni -> Aggiornamenti.
+        _state.update { it.copy(bannerDismissed = true) }
     }
 
     fun dismissBanner() {
-        _state.value = HeadunitOtaState()
+        _state.update { it.copy(bannerDismissed = true) }
     }
 
     fun onInstallPendingUserConfirmation() {
@@ -315,12 +390,24 @@ class OtaManagerHeadunit(
         if (offer.versionCode <= currentVersionCode) {
             return
         }
+        val targetRemoteName = offer.remoteVersionName.ifBlank { offer.versionName }
+        val message = if (!offer.isPhoneUpToDate) {
+            "Aggiorna prima AutoDrive sullo smartphone (v$targetRemoteName) per sbloccare l'aggiornamento sul tablet"
+        } else {
+            "Aggiornamento AutoDrive disponibile (v${offer.versionName})"
+        }
         _state.value = HeadunitOtaState(
             status = HeadunitOtaStatus.OFFER_AVAILABLE,
             offer = offer,
             bytesReceived = 0L,
             progress = 0f,
-            statusMessage = "Aggiornamento AutoDrive disponibile (v${offer.versionName})",
+            phoneVersionName = offer.phoneVersionName,
+            phoneVersionCode = offer.phoneVersionCode,
+            remoteVersionName = targetRemoteName,
+            remoteVersionCode = offer.remoteVersionCode.takeIf { it > 0L } ?: offer.versionCode,
+            isPhoneUpToDate = offer.isPhoneUpToDate,
+            bannerDismissed = false,
+            statusMessage = message,
         )
     }
 

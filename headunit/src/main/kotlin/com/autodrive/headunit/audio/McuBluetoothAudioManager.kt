@@ -391,9 +391,8 @@ class McuBluetoothAudioManager(
         }
 
         if (returnToActivity != null) {
-            // Check at 1200ms, 2200ms and 3200ms after launching BT Music; if AutoDrive is not
-            // in foreground yet, force MainActivity back to front.
-            val checkOffsetsMs = listOf(1_200L, 1_000L, 1_000L)
+            // Bring AutoDrive back to foreground cleanly at 600ms (with follow-up checks if MCU holds focus).
+            val checkOffsetsMs = listOf(600L, 1_000L, 1_000L)
             for (waitMs in checkOffsetsMs) {
                 delay(waitMs)
                 if (!HeadunitCoreService.isMainActivityResumed) {

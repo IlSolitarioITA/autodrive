@@ -73,7 +73,9 @@ import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.SavedPlace
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -103,6 +105,10 @@ fun CoolwalkDashboardScreen(
     weatherStateFlow: StateFlow<AutoMessage.WeatherUpdate?> = MutableStateFlow(null),
     tripStatsFlow: StateFlow<AutoMessage.TripStatsUpdate?> = MutableStateFlow(null),
     phoneDeviceStatusFlow: StateFlow<AutoMessage.PhoneDeviceStatus?> = MutableStateFlow(null),
+    audioRouteStateFlow: StateFlow<AutoMessage.AudioRouteState> = MutableStateFlow(
+        AutoMessage.AudioRouteState(isCarAudioActive = true),
+    ),
+    voiceKaraokeEventsFlow: SharedFlow<Boolean> = MutableSharedFlow(),
     mapThemeMode: MapThemePreference,
     volumeControlTarget: VolumeControlTarget,
     voiceMicSource: VoiceMicSource,
@@ -185,12 +191,28 @@ fun CoolwalkDashboardScreen(
     val weather by weatherStateFlow.collectAsState()
     val tripStats by tripStatsFlow.collectAsState()
     val phoneDeviceStatus by phoneDeviceStatusFlow.collectAsState()
+    val audioRouteState by audioRouteStateFlow.collectAsState()
 
     var destination by remember { mutableStateOf(CoolwalkDestination.HOME_SPLIT) }
     var lastQuickApp by remember { mutableStateOf(CoolwalkDestination.MAPS_FULL) }
     var audioPillExpanded by remember { mutableStateOf(false) }
     var isMusicFullScreen by remember { mutableStateOf(false) }
     var musicShowLyrics by remember { mutableStateOf(false) }
+
+    LaunchedEffect(voiceKaraokeEventsFlow) {
+        voiceKaraokeEventsFlow.collect { enable ->
+            if (enable) {
+                audioPillExpanded = false
+                destination = CoolwalkDestination.HOME_SPLIT
+                musicShowLyrics = true
+                isMusicFullScreen = true
+            } else {
+                isMusicFullScreen = false
+                musicShowLyrics = false
+                destination = CoolwalkDestination.HOME_SPLIT
+            }
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -323,6 +345,7 @@ fun CoolwalkDashboardScreen(
                                 libraryState = mediaLibraryState,
                                 isExpanded = false,
                                 isKaraokeFullScreen = false,
+                                isCarAudioActive = audioRouteState.isCarAudioActive,
                                 showLyrics = musicShowLyrics,
                                 onShowLyricsChange = { musicShowLyrics = it },
                                 onToggleExpand = {
@@ -375,6 +398,7 @@ fun CoolwalkDashboardScreen(
                                         libraryState = mediaLibraryState,
                                         isExpanded = true,
                                         isKaraokeFullScreen = false,
+                                        isCarAudioActive = audioRouteState.isCarAudioActive,
                                         showLyrics = musicShowLyrics,
                                         onShowLyricsChange = { musicShowLyrics = it },
                                         onToggleExpand = {
@@ -444,6 +468,8 @@ fun CoolwalkDashboardScreen(
                                             overlayPermissionGranted = navState.overlayPermissionGranted,
                                             onRequestOverlayPermission = onRequestOverlayPermission,
                                             onRequestPermissions = onRequestPermissions,
+                                            otaState = otaState,
+                                            onAcceptOta = onAcceptOta,
                                         )
                                     }
                                 }
@@ -470,6 +496,7 @@ fun CoolwalkDashboardScreen(
                     libraryState = mediaLibraryState,
                     isExpanded = true,
                     isKaraokeFullScreen = true,
+                    isCarAudioActive = audioRouteState.isCarAudioActive,
                     showLyrics = musicShowLyrics,
                     onShowLyricsChange = { musicShowLyrics = it },
                     onToggleExpand = { isMusicFullScreen = false },

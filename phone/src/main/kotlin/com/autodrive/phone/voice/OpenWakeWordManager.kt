@@ -98,8 +98,14 @@ class OpenWakeWordManager(
     @Volatile
     private var suspendedBySystemSilence: Boolean = false
 
+    @Volatile
+    private var bootstrapAttemptInProgress: Boolean = false
+
     private val _isSuspendedBySystem = MutableStateFlow(false)
     val isSuspendedBySystem: StateFlow<Boolean> = _isSuspendedBySystem.asStateFlow()
+
+    private val _micVerifiedActive = MutableStateFlow(false)
+    val micVerifiedActive: StateFlow<Boolean> = _micVerifiedActive.asStateFlow()
 
     @Volatile
     private var latestConnected: Boolean = false
@@ -229,10 +235,30 @@ class OpenWakeWordManager(
         }
     }
 
+    fun markBootstrapStarted() {
+        bootstrapAttemptInProgress = true
+        _micVerifiedActive.value = false
+    }
+
+    fun onBootstrapFinished() {
+        if (bootstrapAttemptInProgress) {
+            bootstrapAttemptInProgress = false
+            if (!_micVerifiedActive.value && suspendedBySystemSilence) {
+                if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
+                    DiagnosticLogger.logError(
+                        "OPENWAKEWORD",
+                        "Microfono bloccato dal Keyguard a schermo spento",
+                    )
+                }
+            }
+        }
+    }
+
     private fun handleSystemSilencedMicrophone() {
         if (suspendedBySystemSilence) return
         suspendedBySystemSilence = true
         _isSuspendedBySystem.value = true
+        _micVerifiedActive.value = false
         pausedForOtherApp = false
         restartJob?.cancel()
         restartJob = null
@@ -241,13 +267,16 @@ class OpenWakeWordManager(
         stopListeningInternal()
         val canDrawOverlays = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
         if (systemSilenceLoggedOnce.compareAndSet(false, true)) {
-            if (!canDrawOverlays) {
-                DiagnosticLogger.logError(
+            when {
+                !canDrawOverlays -> DiagnosticLogger.logError(
                     "OPENWAKEWORD",
                     "Serve 'Appare in alto' per avviare Jarvis a schermo bloccato",
                 )
-            } else {
-                DiagnosticLogger.logInfo(
+                bootstrapAttemptInProgress -> DiagnosticLogger.logError(
+                    "OPENWAKEWORD",
+                    "Microfono bloccato dal Keyguard a schermo spento",
+                )
+                else -> DiagnosticLogger.logInfo(
                     "OPENWAKEWORD",
                     "Microfono sospeso dal sistema: avvio bootstrap microfono in corso",
                 )
@@ -380,6 +409,7 @@ class OpenWakeWordManager(
         var consecutiveZeroFrames = 0
 
         try {
+            _micVerifiedActive.value = false
             recorder.startRecording()
             _statusText.value = "Attiva in ascolto"
 
@@ -415,6 +445,20 @@ class OpenWakeWordManager(
                     }
                 } else {
                     consecutiveZeroFrames = 0
+                    if (!_micVerifiedActive.value) {
+                        val silencedNow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            runCatching {
+                                audioManager.activeRecordingConfigurations.any { cfg ->
+                                    cfg.clientAudioSessionId == sessionId && cfg.isClientSilenced
+                                }
+                            }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                        if (!silencedNow) {
+                            _micVerifiedActive.value = true
+                        }
+                    }
                 }
 
                 // Build overlapped PCM float buffer (raw 16-bit scale expected by openWakeWord melspectrogram.onnx).
@@ -496,6 +540,7 @@ class OpenWakeWordManager(
                 DiagnosticLogger.logError("OPENWAKEWORD", "Errore loop rilevamento OpenWakeWord", t)
             }
         } finally {
+            _micVerifiedActive.value = false
             activeAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
             runCatching { ns?.release() }
             runCatching {

@@ -14,6 +14,7 @@ import com.autodrive.protocol.LaneGuidanceState
 import com.autodrive.protocol.LaneInfo
 import com.autodrive.protocol.NavAction
 import com.autodrive.protocol.NetworkConfig
+import com.autodrive.protocol.RoadSignPoint
 import com.autodrive.protocol.SavedPlace
 import com.autodrive.protocol.TrafficSegment as ProtocolTrafficSegment
 import kotlinx.coroutines.CompletableDeferred
@@ -143,6 +144,7 @@ data class NavigationUiState(
     val isSearchingAlongRoutePoi: Boolean = false,
     val alongRoutePois: List<AlongRoutePoi> = emptyList(),
     val alongRoutePoiCategory: String? = null,
+    val roadSigns: List<RoadSignPoint> = emptyList(),
 )
 
 class GoogleMapsLauncher(
@@ -161,7 +163,11 @@ class GoogleMapsLauncher(
     @Volatile
     private var lastRerouteMs: Long = 0L
     @Volatile
-    private var consecutiveOffRouteFixes: Int = 0
+    private var offRouteSinceMs: Long = 0L
+    @Volatile
+    private var wrongWaySinceMs: Long = 0L
+    @Volatile
+    private var lastRoutePolyIndex: Int = 0
     @Volatile
     private var latestBearingDegrees: Float? = null
     @Volatile
@@ -242,6 +248,10 @@ class GoogleMapsLauncher(
                         handleIncomingSpeedCameraAlert(message)
                     }
 
+                    is AutoMessage.RoadSignsUpdate -> {
+                        _state.update { it.copy(roadSigns = message.signs) }
+                    }
+
                     is AutoMessage.DirectRoutePush -> {
                         val parsed = parseRouteJson(
                             body = message.rawRouteJson,
@@ -255,7 +265,9 @@ class GoogleMapsLauncher(
                             parsed
                         }
                         if (route != null) {
-                            consecutiveOffRouteFixes = 0
+                            offRouteSinceMs = 0L
+                            wrongWaySinceMs = 0L
+                            lastRoutePolyIndex = 0
                             spokenStepThresholds.clear()
                             _state.update {
                                 it.copy(
@@ -269,6 +281,10 @@ class GoogleMapsLauncher(
                                 )
                             }
                         }
+                    }
+
+                    is AutoMessage.VoiceStopNavigationCommand -> {
+                        stopNavigationAndReturn()
                     }
 
                     else -> Unit
@@ -597,7 +613,9 @@ class GoogleMapsLauncher(
     fun stopNavigationAndReturn() {
         searchJob?.cancel()
         routeJob?.cancel()
-        consecutiveOffRouteFixes = 0
+        offRouteSinceMs = 0L
+        wrongWaySinceMs = 0L
+        lastRoutePolyIndex = 0
         spokenStepThresholds.clear()
         QuickReturnOverlayService.hide(appContext)
         _state.update {
@@ -646,7 +664,9 @@ class GoogleMapsLauncher(
             )
             val primary = routes.firstOrNull()
             if (primary != null) {
-                consecutiveOffRouteFixes = 0
+                offRouteSinceMs = 0L
+                wrongWaySinceMs = 0L
+                lastRoutePolyIndex = 0
                 spokenStepThresholds.clear()
                 _state.update {
                     it.copy(
@@ -683,38 +703,70 @@ class GoogleMapsLauncher(
             return
         }
 
-        // Check off-route distance (> 35m for 2 consecutive fixes triggers heading-aware reroute).
-        val offRouteMeters = minDistanceToPolylineMeters(lat, lon, route.geometry)
-        val now = System.currentTimeMillis()
-        if (offRouteMeters > OFF_ROUTE_THRESHOLD_METERS) {
-            consecutiveOffRouteFixes++
-            if (consecutiveOffRouteFixes >= OFF_ROUTE_CONSECUTIVE_FIXES &&
-                !_state.value.isRouting &&
-                now - lastRerouteMs > REROUTE_COOLDOWN_MS
-            ) {
-                consecutiveOffRouteFixes = 0
-                lastRerouteMs = now
-                spokenStepThresholds.clear()
-                sendNavigationTts("Ricalcolo percorso", priority = true)
-                _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo percorso nella tua direzione...") }
-                calculateRouteTo(
-                    destLabel = route.destinationLabel,
-                    destLat = route.destinationLat,
-                    destLon = route.destinationLon,
-                    headingDegrees = latestBearingDegrees,
-                )
-                return
-            }
-        } else {
-            consecutiveOffRouteFixes = 0
+        // Check off-route distance (> 45m sustained for 3s) OR persistent opposite direction (>= 135 deg for 3s).
+        val (offRouteMeters, closestPolyIdx, segBearingDeg) = findClosestRoutePointAndBearing(
+            lat = lat,
+            lon = lon,
+            geometry = route.geometry,
+            searchStartIdx = (lastRoutePolyIndex - 4).coerceAtLeast(0),
+        )
+        if (offRouteMeters <= OFF_ROUTE_THRESHOLD_METERS && closestPolyIdx >= lastRoutePolyIndex) {
+            lastRoutePolyIndex = closestPolyIdx
         }
 
-        // Advance current maneuver step and update remaining distance/duration.
+        val now = System.currentTimeMillis()
+        val isFarOffRoute = offRouteMeters > OFF_ROUTE_THRESHOLD_METERS
+        if (isFarOffRoute) {
+            if (offRouteSinceMs == 0L) offRouteSinceMs = now
+        } else {
+            offRouteSinceMs = 0L
+        }
+
+        val vehBearing = latestBearingDegrees
+        val isWrongWay = !isFarOffRoute &&
+            latestSpeedMps >= WRONG_WAY_MIN_SPEED_MPS &&
+            vehBearing != null &&
+            segBearingDeg != null &&
+            angularDiffDegrees(vehBearing.toDouble(), segBearingDeg) >= WRONG_WAY_ANGLE_DEG
+        if (isWrongWay) {
+            if (wrongWaySinceMs == 0L) wrongWaySinceMs = now
+        } else {
+            wrongWaySinceMs = 0L
+        }
+
+        val sustainedOffRoute = offRouteSinceMs > 0L && (now - offRouteSinceMs) >= OFF_ROUTE_SUSTAINED_MS
+        val sustainedWrongWay = wrongWaySinceMs > 0L && (now - wrongWaySinceMs) >= OFF_ROUTE_SUSTAINED_MS
+        if ((sustainedOffRoute || sustainedWrongWay) &&
+            !_state.value.isRouting &&
+            now - lastRerouteMs > REROUTE_COOLDOWN_MS
+        ) {
+            offRouteSinceMs = 0L
+            wrongWaySinceMs = 0L
+            lastRoutePolyIndex = 0
+            lastRerouteMs = now
+            spokenStepThresholds.clear()
+            sendNavigationTts("Ricalcolo del percorso", priority = true)
+            _state.update { it.copy(isRouting = true, lastActionStatus = "Ricalcolo del percorso...") }
+            calculateRouteTo(
+                destLabel = route.destinationLabel,
+                destLat = route.destinationLat,
+                destLon = route.destinationLon,
+                headingDegrees = latestBearingDegrees,
+            )
+            return
+        }
+
+        // Advance current maneuver step monotonically (by proximity < 30m OR if car passed the step along the polyline).
         var stepIdx = route.currentStepIndex.coerceIn(0, (route.steps.size - 1).coerceAtLeast(0))
         while (stepIdx < route.steps.size - 1) {
             val step = route.steps[stepIdx]
             val distToManeuver = haversineMeters(lat, lon, step.maneuverLat, step.maneuverLon)
-            if (distToManeuver < STEP_ADVANCE_THRESHOLD_METERS) {
+            val stepPolyIdx = findClosestPolylineIndex(step.maneuverLat, step.maneuverLon, route.geometry)
+            val passedAlongPolyline = offRouteMeters <= OFF_ROUTE_THRESHOLD_METERS &&
+                stepPolyIdx >= 0 &&
+                closestPolyIdx > stepPolyIdx + 2 &&
+                distToManeuver > STEP_ADVANCE_THRESHOLD_METERS
+            if (distToManeuver < STEP_ADVANCE_THRESHOLD_METERS || passedAlongPolyline) {
                 stepIdx++
             } else {
                 break
@@ -1651,17 +1703,88 @@ class GoogleMapsLauncher(
         }
     }
 
+    private fun findClosestRoutePointAndBearing(
+        lat: Double,
+        lon: Double,
+        geometry: List<Pair<Double, Double>>,
+        searchStartIdx: Int,
+    ): Triple<Double, Int, Double?> {
+        if (geometry.size < 2) return Triple(Double.MAX_VALUE, 0, null)
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * kotlin.math.cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+
+        var bestDist = Double.MAX_VALUE
+        var bestIdx = 0
+        var bestBearing: Double? = null
+
+        val start = searchStartIdx.coerceIn(0, geometry.lastIndex - 1)
+        for (pass in 0..1) {
+            val fromIdx = if (pass == 0) start else 0
+            val toIdx = if (pass == 0) geometry.lastIndex - 1 else start
+            for (i in fromIdx..toIdx) {
+                val (aLat, aLon) = geometry[i]
+                val (bLat, bLon) = geometry[i + 1]
+                val ax = (aLon - lon) * lonScale
+                val ay = (aLat - lat) * latScale
+                val bx = (bLon - lon) * lonScale
+                val by = (bLat - lat) * latScale
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq > 1e-4) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+                val dist = kotlin.math.hypot(ax + t * dx, ay + t * dy)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    bestIdx = if (t > 0.5) i + 1 else i
+                    bestBearing = if (lenSq > 1e-4) {
+                        ((Math.toDegrees(kotlin.math.atan2(dx, dy)) + 360.0) % 360.0)
+                    } else null
+                }
+            }
+            if (bestDist <= OFF_ROUTE_THRESHOLD_METERS) break
+        }
+        return Triple(bestDist, bestIdx, bestBearing)
+    }
+
+    private fun findClosestPolylineIndex(
+        lat: Double,
+        lon: Double,
+        geometry: List<Pair<Double, Double>>,
+    ): Int {
+        if (geometry.isEmpty()) return -1
+        var bestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * kotlin.math.cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+        for (i in geometry.indices) {
+            val (pLat, pLon) = geometry[i]
+            val d = kotlin.math.hypot((pLon - lon) * lonScale, (pLat - lat) * latScale)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun angularDiffDegrees(a: Double, b: Double): Double {
+        val diff = kotlin.math.abs(a - b) % 360.0
+        return if (diff > 180.0) 360.0 - diff else diff
+    }
+
     companion object {
         const val GOOGLE_MAPS_PACKAGE: String = "com.google.android.apps.maps"
         private const val DEFAULT_START_LAT: Double = 45.4642
         private const val DEFAULT_START_LON: Double = 9.1900
-        private const val OFF_ROUTE_THRESHOLD_METERS: Double = 35.0
-        private const val OFF_ROUTE_CONSECUTIVE_FIXES: Int = 2
+        private const val OFF_ROUTE_THRESHOLD_METERS: Double = 45.0
+        private const val OFF_ROUTE_SUSTAINED_MS: Long = 3_000L
+        private const val WRONG_WAY_ANGLE_DEG: Double = 135.0
+        private const val WRONG_WAY_MIN_SPEED_MPS: Float = 3.0f
         private const val STEP_ADVANCE_THRESHOLD_METERS: Double = 30.0
         private const val ARRIVAL_THRESHOLD_METERS: Double = 35.0
         private const val INCIDENT_ALERT_DISTANCE_METERS: Double = 500.0
         private const val LANE_GUIDANCE_MAX_DISTANCE_METERS: Double = 600.0
-        private const val REROUTE_COOLDOWN_MS: Long = 8_000L
+        private const val REROUTE_COOLDOWN_MS: Long = 9_000L
         private const val SPEED_CAMERA_TTS_COOLDOWN_MS: Long = 60_000L
         private const val SPEED_CAMERA_BANNER_TIMEOUT_MS: Long = 5_000L
         private const val SPEED_UI_THROTTLE_MS: Long = 160L

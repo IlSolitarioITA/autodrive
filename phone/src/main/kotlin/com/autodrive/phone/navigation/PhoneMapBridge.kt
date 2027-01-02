@@ -63,75 +63,168 @@ class PhoneMapBridge(
         }
     }
 
+    private data class CandidatePlace(
+        val name: String,
+        val subtitle: String,
+        val lat: Double,
+        val lon: Double,
+        val relevanceRank: Int,
+        val distanceMeters: Double,
+    )
+
     private suspend fun handleSearchQuery(request: AutoMessage.SearchQuery) {
         val cleanQuery = request.query.trim()
-        val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
-        val bias = if (request.biasLat != null && request.biasLon != null) {
-            "&lat=${request.biasLat}&lon=${request.biasLon}"
-        } else {
-            ""
-        }
-
-        // 1. Primary: Photon (limit=6, lang=it, mandatory User-Agent: AutoDriveApp/1.0)
-        val photonUrl = "https://photon.komoot.io/api/?q=$encoded&limit=6&lang=it$bias"
-        val photonResult = runCatching { executeCellularGet(photonUrl) }
-
-        val photonHasResults = photonResult.getOrNull()?.let { body ->
-            runCatching {
-                (JSONObject(body).optJSONArray("features")?.length() ?: 0) > 0
-            }.getOrDefault(false)
-        } ?: false
-
-        if (photonHasResults) {
-            connector.send(
-                AutoMessage.SearchResponse(
-                    requestId = request.requestId,
-                    rawJson = photonResult.getOrThrow(),
-                    error = null,
-                ),
-            )
+        if (cleanQuery.isBlank()) {
+            connector.send(AutoMessage.SearchResponse(requestId = request.requestId, rawJson = "{\"features\":[]}", error = null))
             return
         }
 
-        // 2. Automatic fallback: Nominatim if Photon failed or returned 0 results
-        val nominatimUrl = "https://nominatim.openstreetmap.org/search?format=json&limit=6&q=$encoded"
-        val nominatimResult = runCatching {
-            val rawArray = executeCellularGet(nominatimUrl)
-            convertNominatimToPhotonGeoJson(rawArray)
-        }
-
-        val response = nominatimResult.fold(
-            onSuccess = { geoJson ->
-                AutoMessage.SearchResponse(
-                    requestId = request.requestId,
-                    rawJson = geoJson,
-                    error = null,
-                )
-            },
-            onFailure = { nomErr ->
-                val photonErrMsg = photonResult.exceptionOrNull()?.message
-                val combinedErr = when {
-                    !photonErrMsg.isNullOrBlank() && !nomErr.message.isNullOrBlank() ->
-                        "Errore rete ricerca (Photon: $photonErrMsg / Nominatim: ${nomErr.message})"
-                    !nomErr.message.isNullOrBlank() ->
-                        "Errore rete ricerca: ${nomErr.message}"
-                    !photonErrMsg.isNullOrBlank() ->
-                        "Errore rete ricerca: $photonErrMsg"
-                    else -> "Errore rete durante la ricerca"
-                }
-                AutoMessage.SearchResponse(
-                    requestId = request.requestId,
-                    rawJson = "",
-                    error = combinedErr,
-                )
-            },
+        val (geoJson, errorMsg) = searchPlacesAsGeoJson(
+            cleanQuery = cleanQuery,
+            biasLat = request.biasLat,
+            biasLon = request.biasLon,
+            limit = 8,
         )
-        connector.send(response)
+
+        connector.send(
+            AutoMessage.SearchResponse(
+                requestId = request.requestId,
+                rawJson = geoJson.orEmpty(),
+                error = if (geoJson.isNullOrBlank()) (errorMsg ?: "Errore rete durante la ricerca") else null,
+            ),
+        )
     }
 
-    private fun convertNominatimToPhotonGeoJson(nominatimBody: String): String {
+    /**
+     * Unified place search engine:
+     * 1. Primary (when TomTom API key is set): TomTom Fuzzy Search API v2 (shops, POIs, addresses, house numbers).
+     * 2. Fallback 1: Photon (User-Agent: AutoDriveApp/1.0 + lat/lon bias).
+     * 3. Fallback 2: Nominatim.
+     * Deduplicates results by normalized name+address or proximity < 50m and sorts by relevance/distance.
+     */
+    private suspend fun searchPlacesAsGeoJson(
+        cleanQuery: String,
+        biasLat: Double?,
+        biasLon: Double?,
+        limit: Int = 8,
+    ): Pair<String?, String?> {
+        val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+        val tomtomKey = runCatching { preferences.settings.first().tomtomApiKey.trim() }.getOrDefault("")
+        var lastError: String? = null
+
+        // 1. Primary: TomTom Fuzzy Search API v2
+        if (tomtomKey.isNotBlank()) {
+            val encodedKey = URLEncoder.encode(tomtomKey, "UTF-8")
+            val biasParam = if (biasLat != null && biasLon != null) "&lat=$biasLat&lon=$biasLon" else ""
+            val tomtomUrl = "https://api.tomtom.com/search/2/search/$encoded.json" +
+                "?key=$encodedKey&language=it-IT&countrySet=IT$biasParam&limit=$limit&typeahead=true"
+            val tomtomCandidates = runCatching {
+                val raw = executeCellularGet(tomtomUrl)
+                parseTomTomFuzzySearchCandidates(raw, biasLat, biasLon)
+            }.onFailure { lastError = "TomTom: ${it.message}" }.getOrNull()
+
+            if (!tomtomCandidates.isNullOrEmpty()) {
+                return candidatesToPhotonGeoJson(deduplicateAndRankCandidates(tomtomCandidates, limit)) to null
+            }
+        }
+
+        // 2. Fallback 1: Photon (with User-Agent + lat/lon bias)
+        val photonBias = if (biasLat != null && biasLon != null) "&lat=$biasLat&lon=$biasLon" else ""
+        val photonUrl = "https://photon.komoot.io/api/?q=$encoded&limit=$limit&lang=it$photonBias"
+        val photonCandidates = runCatching {
+            val raw = executeCellularGet(photonUrl)
+            parsePhotonCandidates(raw, biasLat, biasLon)
+        }.onFailure { lastError = "Photon: ${it.message}" }.getOrNull()
+
+        if (!photonCandidates.isNullOrEmpty()) {
+            return candidatesToPhotonGeoJson(deduplicateAndRankCandidates(photonCandidates, limit)) to null
+        }
+
+        // 3. Fallback 2: Nominatim
+        val nominatimUrl = "https://nominatim.openstreetmap.org/search?format=json&limit=$limit&q=$encoded"
+        val nominatimCandidates = runCatching {
+            val raw = executeCellularGet(nominatimUrl)
+            parseNominatimCandidates(raw, biasLat, biasLon)
+        }.onFailure { lastError = "Nominatim: ${it.message}" }.getOrNull()
+
+        if (!nominatimCandidates.isNullOrEmpty()) {
+            return candidatesToPhotonGeoJson(deduplicateAndRankCandidates(nominatimCandidates, limit)) to null
+        }
+
+        return null to lastError
+    }
+
+    private fun parseTomTomFuzzySearchCandidates(
+        rawJson: String,
+        biasLat: Double?,
+        biasLon: Double?,
+    ): List<CandidatePlace> {
+        val results = JSONObject(rawJson).optJSONArray("results") ?: return emptyList()
+        val out = mutableListOf<CandidatePlace>()
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val pos = item.optJSONObject("position") ?: continue
+            val lat = pos.optDouble("lat", Double.NaN)
+            val lon = pos.optDouble("lon", Double.NaN)
+            if (lat.isNaN() || lon.isNaN()) continue
+
+            val poiName = item.optJSONObject("poi")?.optString("name", "").orEmpty().trim()
+            val addrObj = item.optJSONObject("address")
+            val freeform = addrObj?.optString("freeformAddress", "").orEmpty().trim()
+            val municipality = addrObj?.optString("municipality", "").orEmpty().trim()
+            val name = poiName.ifBlank { freeform.substringBefore(',').trim() }.ifBlank { municipality }
+            if (name.isBlank()) continue
+            val subtitle = if (poiName.isNotBlank()) {
+                freeform.ifBlank { municipality }
+            } else {
+                freeform.substringAfter(',', "").trim().ifBlank { municipality }
+            }
+            val dist = item.optDouble("dist", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 }
+                ?: approxDistMeters(biasLat, biasLon, lat, lon)
+            out.add(CandidatePlace(name, subtitle, lat, lon, relevanceRank = i, distanceMeters = dist))
+        }
+        return out
+    }
+
+    private fun parsePhotonCandidates(
+        rawJson: String,
+        biasLat: Double?,
+        biasLon: Double?,
+    ): List<CandidatePlace> {
+        val features = JSONObject(rawJson).optJSONArray("features") ?: return emptyList()
+        val out = mutableListOf<CandidatePlace>()
+        for (i in 0 until features.length()) {
+            val feat = features.optJSONObject(i) ?: continue
+            val coords = feat.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
+            if (coords.length() < 2) continue
+            val lon = coords.optDouble(0, Double.NaN)
+            val lat = coords.optDouble(1, Double.NaN)
+            if (lat.isNaN() || lon.isNaN()) continue
+            val props = feat.optJSONObject("properties") ?: JSONObject()
+            val name = props.optString("name", "").trim()
+                .ifBlank { props.optString("street", "").trim() }
+                .ifBlank { props.optString("city", "").trim() }
+            if (name.isBlank()) continue
+            val subtitleParts = listOf(
+                props.optString("street", "").trim(),
+                props.optString("housenumber", "").trim(),
+                props.optString("city", "").trim(),
+                props.optString("state", "").trim(),
+            ).filter { it.isNotBlank() && !it.equals(name, ignoreCase = true) }.distinct()
+            val subtitle = subtitleParts.joinToString(", ")
+            val dist = approxDistMeters(biasLat, biasLon, lat, lon)
+            out.add(CandidatePlace(name, subtitle, lat, lon, relevanceRank = i, distanceMeters = dist))
+        }
+        return out
+    }
+
+    private fun parseNominatimCandidates(
+        nominatimBody: String,
+        biasLat: Double?,
+        biasLon: Double?,
+    ): List<CandidatePlace> {
         val arr = JSONArray(nominatimBody)
-        val features = JSONArray()
+        val out = mutableListOf<CandidatePlace>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val lat = item.optString("lat").toDoubleOrNull() ?: continue
@@ -139,17 +232,49 @@ class PhoneMapBridge(
             val displayName = item.optString("display_name", "").trim()
             val name = item.optString("name", "").trim()
                 .ifBlank { displayName.substringBefore(',').trim() }
+            if (name.isBlank()) continue
             val subtitle = displayName.substringAfter(',', "").trim()
+            val dist = approxDistMeters(biasLat, biasLon, lat, lon)
+            out.add(CandidatePlace(name, subtitle, lat, lon, relevanceRank = i, distanceMeters = dist))
+        }
+        return out
+    }
 
+    private fun deduplicateAndRankCandidates(
+        candidates: List<CandidatePlace>,
+        limit: Int,
+    ): List<CandidatePlace> {
+        val kept = mutableListOf<CandidatePlace>()
+        for (cand in candidates) {
+            val candKey = "${cand.name.lowercase(Locale.ITALIAN)}|${cand.subtitle.lowercase(Locale.ITALIAN)}"
+            val isDup = kept.any { ex ->
+                val exKey = "${ex.name.lowercase(Locale.ITALIAN)}|${ex.subtitle.lowercase(Locale.ITALIAN)}"
+                val sameText = candKey == exKey
+                val closeBy = approxDistMeters(cand.lat, cand.lon, ex.lat, ex.lon) < 50.0 &&
+                    cand.name.equals(ex.name, ignoreCase = true)
+                sameText || closeBy
+            }
+            if (!isDup) kept.add(cand)
+        }
+        // Keep provider relevance primary, breaking ties / close matches by distance.
+        return kept.sortedWith(
+            compareBy<CandidatePlace> { it.relevanceRank / 2 }
+                .thenBy { it.distanceMeters },
+        ).take(limit)
+    }
+
+    private fun candidatesToPhotonGeoJson(candidates: List<CandidatePlace>): String {
+        val features = JSONArray()
+        for (c in candidates) {
             val props = JSONObject().apply {
-                put("name", name)
-                if (subtitle.isNotBlank()) {
-                    put("city", subtitle)
+                put("name", c.name)
+                if (c.subtitle.isNotBlank()) {
+                    put("city", c.subtitle)
                 }
             }
             val geom = JSONObject().apply {
                 put("type", "Point")
-                put("coordinates", JSONArray().put(lon).put(lat))
+                put("coordinates", JSONArray().put(c.lon).put(c.lat))
             }
             features.put(
                 JSONObject().apply {
@@ -162,26 +287,24 @@ class PhoneMapBridge(
         return JSONObject().put("features", features).toString()
     }
 
+    private fun approxDistMeters(lat1: Double?, lon1: Double?, lat2: Double, lon2: Double): Double {
+        if (lat1 == null || lon1 == null) return 0.0
+        val latScale = 111_320.0
+        val lonScale = 111_320.0 * cos(Math.toRadians(lat1)).coerceAtLeast(0.01)
+        return hypot((lon2 - lon1) * lonScale, (lat2 - lat1) * latScale)
+    }
+
     private suspend fun handleVoiceNavigateDestination(request: AutoMessage.VoiceNavigateDestination) {
         val cleanQuery = request.query.trim()
         if (cleanQuery.isEmpty()) return
 
-        val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
-        val bias = if (request.fromLat != null && request.fromLon != null) {
-            "&lat=${request.fromLat}&lon=${request.fromLon}"
-        } else {
-            ""
-        }
-
-        // 1. Geocode via Photon -> automatic Nominatim fallback on cellular 4G/5G.
-        val geoJson = runCatching {
-            val body = executeCellularGet("https://photon.komoot.io/api/?q=$encoded&limit=3&lang=it$bias")
-            val count = JSONObject(body).optJSONArray("features")?.length() ?: 0
-            if (count > 0) body else null
-        }.getOrNull() ?: runCatching {
-            val rawArray = executeCellularGet("https://nominatim.openstreetmap.org/search?format=json&limit=3&q=$encoded")
-            convertNominatimToPhotonGeoJson(rawArray)
-        }.getOrNull()
+        // 1. Geocode via unified TomTom Fuzzy Search -> Photon -> Nominatim pipeline on cellular 4G/5G.
+        val (geoJson, _) = searchPlacesAsGeoJson(
+            cleanQuery = cleanQuery,
+            biasLat = request.fromLat,
+            biasLon = request.fromLon,
+            limit = 4,
+        )
 
         val bestPlace = geoJson?.let { extractTopGeocodedPlace(it, cleanQuery) }
         if (bestPlace == null) {
@@ -219,6 +342,138 @@ class PhoneMapBridge(
             ),
         )
         ttsManager.speak("Avvio la navigazione verso $placeLabel", priority = true)
+    }
+
+    suspend fun startDirectVoiceNavigation(
+        destination: String,
+        fromLat: Double?,
+        fromLon: Double?,
+        headingDegrees: Float?,
+    ) {
+        handleVoiceNavigateDestination(
+            AutoMessage.VoiceNavigateDestination(
+                query = destination,
+                fromLat = fromLat,
+                fromLon = fromLon,
+                headingDegrees = headingDegrees,
+            ),
+        )
+    }
+
+    /**
+     * Geocodes the top matching place using the unified search engine (TomTom Fuzzy Search -> Photon -> Nominatim).
+     * Returns Triple(placeName, lat, lon) or null.
+     */
+    suspend fun geocodeTopPlace(
+        query: String,
+        biasLat: Double?,
+        biasLon: Double?,
+    ): Triple<String, Double, Double>? {
+        val clean = query.trim()
+        if (clean.isBlank()) return null
+        val (geoJson, _) = searchPlacesAsGeoJson(
+            cleanQuery = clean,
+            biasLat = biasLat,
+            biasLon = biasLon,
+            limit = 5,
+        )
+        if (geoJson.isNullOrBlank()) return null
+        return extractTopGeocodedPlace(geoJson, clean)
+    }
+
+    /**
+     * Voice assistant distance & ETA query ("Quanto manca a Cosenza?", "Quanto dista Rossano?").
+     * Computes the route purely in memory (TomTom Routing API v1 with live traffic, fallback OSRM)
+     * WITHOUT sending any route to `:headunit` and WITHOUT interrupting active navigation.
+     */
+    suspend fun handleDistanceInfoQuery(
+        destination: String,
+        currentLat: Double?,
+        currentLon: Double?,
+        currentHeading: Float?,
+    ) {
+        val cleanDest = destination.trim()
+        if (cleanDest.isBlank()) return
+        if (currentLat == null || currentLon == null || !currentLat.isFinite() || !currentLon.isFinite()) {
+            ttsManager.speak("Posizione GPS non ancora disponibile per calcolare la distanza.", priority = true)
+            return
+        }
+
+        val place = geocodeTopPlace(cleanDest, currentLat, currentLon)
+        if (place == null) {
+            ttsManager.speak("Non ho trovato $cleanDest.", priority = true)
+            return
+        }
+        val (placeLabel, destLat, destLon) = place
+
+        val routeJson = computeRouteJson(
+            fromLat = currentLat,
+            fromLon = currentLon,
+            toLat = destLat,
+            toLon = destLon,
+            headingDegrees = currentHeading,
+        )
+        if (routeJson.isNullOrBlank()) {
+            ttsManager.speak("Non riesco a calcolare la distanza per $placeLabel.", priority = true)
+            return
+        }
+
+        val summary = extractRouteDistanceAndDuration(routeJson)
+        if (summary == null) {
+            ttsManager.speak("Non riesco a leggere il percorso per $placeLabel.", priority = true)
+            return
+        }
+
+        val (distanceMeters, durationSeconds) = summary
+        val distText = formatItalianDistance(distanceMeters)
+        val durText = formatItalianDuration(durationSeconds)
+        ttsManager.speak("$placeLabel dista $distText, circa $durText con il traffico attuale.", priority = true)
+    }
+
+    private fun extractRouteDistanceAndDuration(routeJson: String): Pair<Double, Double>? {
+        return runCatching {
+            val root = JSONObject(routeJson)
+            if (root.optString("provider") == "tomtom") {
+                val routes = root.optJSONObject("routing")?.optJSONArray("routes") ?: return null
+                if (routes.length() == 0) return null
+                val summary = routes.getJSONObject(0).optJSONObject("summary") ?: return null
+                val dist = summary.optDouble("lengthInMeters", Double.NaN)
+                val dur = summary.optDouble("travelTimeInSeconds", Double.NaN)
+                if (dist.isNaN() || dur.isNaN()) null else (dist to dur)
+            } else {
+                val routes = root.optJSONArray("routes") ?: return null
+                if (routes.length() == 0) return null
+                val first = routes.getJSONObject(0)
+                val dist = first.optDouble("distance", Double.NaN)
+                val dur = first.optDouble("duration", Double.NaN)
+                if (dist.isNaN() || dur.isNaN()) null else (dist to dur)
+            }
+        }.getOrNull()
+    }
+
+    private fun formatItalianDistance(meters: Double): String {
+        return if (meters >= 1_000.0) {
+            val km = (meters / 1_000.0).roundToInt().coerceAtLeast(1)
+            if (km == 1) "1 chilometro" else "$km chilometri"
+        } else {
+            val rounded = ((meters / 50.0).roundToInt() * 50).coerceAtLeast(50)
+            "$rounded metri"
+        }
+    }
+
+    private fun formatItalianDuration(seconds: Double): String {
+        val totalMin = (seconds / 60.0).roundToInt().coerceAtLeast(1)
+        val hours = totalMin / 60
+        val mins = totalMin % 60
+        return when {
+            hours == 0 -> if (mins == 1) "1 minuto" else "$mins minuti"
+            mins == 0 -> if (hours == 1) "1 ora" else "$hours ore"
+            else -> {
+                val hLabel = if (hours == 1) "1 ora" else "$hours ore"
+                val mLabel = if (mins == 1) "1 minuto" else "$mins minuti"
+                "$hLabel e $mLabel"
+            }
+        }
     }
 
     private fun extractTopGeocodedPlace(

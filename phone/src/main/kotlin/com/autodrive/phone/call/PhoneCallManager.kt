@@ -282,7 +282,7 @@ class PhoneCallManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun handleVoiceCallContact(rawContactName: String) {
+    fun handleVoiceCallContact(rawContactName: String) {
         val query = rawContactName.trim()
         if (query.isEmpty()) return
 

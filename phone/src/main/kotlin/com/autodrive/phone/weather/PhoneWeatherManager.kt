@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.autodrive.phone.audio.PhoneTtsManager
 import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.DualNetworkConnector
 import com.autodrive.phone.network.WsClientStatus
@@ -53,6 +54,12 @@ class PhoneWeatherManager(
     private var lastFetchMs: Long = 0L
 
     @Volatile
+    private var lastKnownLat: Double = Double.NaN
+
+    @Volatile
+    private var lastKnownLon: Double = Double.NaN
+
+    @Volatile
     private var lastFetchLat: Double = Double.NaN
 
     @Volatile
@@ -78,8 +85,10 @@ class PhoneWeatherManager(
     }
 
     fun onLocationFix(lat: Double, lon: Double) {
-        if (connector.state.value.wsStatus != WsClientStatus.CONNECTED) return
         if (!lat.isFinite() || !lon.isFinite()) return
+        lastKnownLat = lat
+        lastKnownLon = lon
+        if (connector.state.value.wsStatus != WsClientStatus.CONNECTED) return
 
         val now = System.currentTimeMillis()
         val elapsed = now - lastFetchMs
@@ -199,10 +208,139 @@ class PhoneWeatherManager(
         }.getOrNull()
     }
 
-    private fun buildOutboundHttpClient(cellularNetwork: Network?): OkHttpClient {
+    /**
+     * Voice assistant weather query ("Che tempo fa?" / "Meteo a Milano").
+     * Uses current GPS fix if [city] is null/blank, otherwise geocodes [city] via [geocodeCity].
+     * Queries Open-Meteo over cellular 4G/5G and speaks a natural Italian forecast via [ttsManager].
+     */
+    suspend fun handleWeatherQuery(
+        city: String?,
+        geocodeCity: suspend (query: String, biasLat: Double?, biasLon: Double?) -> Triple<String, Double, Double>?,
+        ttsManager: PhoneTtsManager,
+    ) {
+        val cleanCity = city?.trim().orEmpty()
+        val biasLat = lastKnownLat.takeIf { it.isFinite() }
+        val biasLon = lastKnownLon.takeIf { it.isFinite() }
+
+        val targetPlace: Triple<String, Double, Double> = if (cleanCity.isNotBlank()) {
+            val geocoded = runCatching { geocodeCity(cleanCity, biasLat, biasLon) }.getOrNull()
+            if (geocoded == null) {
+                ttsManager.speak("Non ho trovato la località $cleanCity.", priority = true)
+                return
+            }
+            geocoded
+        } else {
+            if (biasLat == null || biasLon == null) {
+                ttsManager.speak("Posizione GPS non ancora disponibile per il meteo.", priority = true)
+                return
+            }
+            Triple("qui", biasLat, biasLon)
+        }
+
+        val (placeLabel, lat, lon) = targetPlace
+        val (cellularNet, releaseCallback) = acquireCellularNetwork()
+        try {
+            val client = buildOutboundHttpClient(cellularNet, readTimeoutSec = 10L)
+            val latStr = String.format(Locale.US, "%.4f", lat)
+            val lonStr = String.format(Locale.US, "%.4f", lon)
+            val url = "https://api.open-meteo.com/v1/forecast" +
+                "?latitude=$latStr&longitude=$lonStr" +
+                "&current=temperature_2m,weather_code" +
+                "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                "&timezone=auto&forecast_days=1"
+
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "AutoDriveApp/1.0")
+                .build()
+
+            val bodyStr = client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Open-Meteo HTTP ${response.code}")
+                }
+                response.body?.string().orEmpty()
+            }
+
+            val root = JSONObject(bodyStr)
+            val current = root.optJSONObject("current")
+                ?: throw IllegalStateException("Risposta Open-Meteo incompleta")
+            val tempC = current.getDouble("temperature_2m").roundToInt()
+            val wmoCode = current.optInt("weather_code", 0)
+            val conditionIt = describeWmoCodeItalian(wmoCode)
+
+            val daily = root.optJSONObject("daily")
+            val maxArr = daily?.optJSONArray("temperature_2m_max")
+            val minArr = daily?.optJSONArray("temperature_2m_min")
+            val precipArr = daily?.optJSONArray("precipitation_probability_max")
+            val maxC = if (maxArr != null && maxArr.length() > 0 && !maxArr.isNull(0)) {
+                maxArr.getDouble(0).roundToInt()
+            } else {
+                null
+            }
+            val minC = if (minArr != null && minArr.length() > 0 && !minArr.isNull(0)) {
+                minArr.getDouble(0).roundToInt()
+            } else {
+                null
+            }
+            val precipProb = if (precipArr != null && precipArr.length() > 0 && !precipArr.isNull(0)) {
+                precipArr.optInt(0, -1).takeIf { it >= 0 }
+            } else {
+                null
+            }
+
+            val placePhrase = if (placeLabel.equals("qui", ignoreCase = true)) {
+                "Qui ci sono"
+            } else {
+                "A $placeLabel ci sono"
+            }
+            val dailyPart = if (maxC != null && minC != null) {
+                ". Massima $maxC gradi, minima $minC gradi"
+            } else {
+                ""
+            }
+            val rainPart = if (precipProb != null && precipProb >= 25) {
+                ", probabilità di pioggia $precipProb percento"
+            } else {
+                ""
+            }
+
+            val spoken = "$placePhrase $tempC gradi, $conditionIt$dailyPart$rainPart."
+            ttsManager.speak(spoken, priority = true)
+        } catch (t: Throwable) {
+            DiagnosticLogger.logError("WEATHER", "Errore richiesta vocale meteo", t)
+            ttsManager.speak("Impossibile recuperare le previsioni meteo in questo momento.", priority = true)
+        } finally {
+            releaseCallback()
+        }
+    }
+
+    private fun describeWmoCodeItalian(code: Int): String = when (code) {
+        0 -> "cielo sereno"
+        1 -> "prevalentemente sereno"
+        2 -> "parzialmente nuvoloso"
+        3 -> "cielo coperto"
+        45, 48 -> "nebbia"
+        51, 53, 55 -> "pioviggine"
+        56, 57 -> "pioviggine gelata"
+        61 -> "pioggia debole"
+        63 -> "pioggia moderata"
+        65 -> "pioggia forte"
+        66, 67 -> "pioggia gelata"
+        71, 73, 75, 77 -> "neve"
+        80, 81, 82 -> "rovesci di pioggia"
+        85, 86 -> "rovesci di neve"
+        95 -> "temporale"
+        96, 99 -> "temporale con grandine"
+        else -> "tempo variabile"
+    }
+
+    private fun buildOutboundHttpClient(
+        cellularNetwork: Network?,
+        readTimeoutSec: Long = 15L,
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
         if (cellularNetwork != null) {
             builder.socketFactory(cellularNetwork.socketFactory)
             builder.dns(

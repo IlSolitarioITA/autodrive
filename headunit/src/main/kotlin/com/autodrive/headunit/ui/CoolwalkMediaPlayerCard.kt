@@ -138,6 +138,7 @@ fun CoolwalkMediaPlayerCard(
     libraryState: MediaLibraryUiState = MediaLibraryUiState(),
     isExpanded: Boolean,
     isKaraokeFullScreen: Boolean = false,
+    isCarAudioActive: Boolean = true,
     showLyrics: Boolean? = null,
     onShowLyricsChange: ((Boolean) -> Unit)? = null,
     onToggleExpand: () -> Unit,
@@ -395,6 +396,7 @@ fun CoolwalkMediaPlayerCard(
                         mediaState = mediaState,
                         libraryState = libraryState,
                         isKaraokeFullScreen = isKaraokeFullScreen,
+                        isCarAudioActive = isCarAudioActive,
                         accent = accent,
                         artworkScale = artworkScale,
                         sliderValue = sliderValue,
@@ -430,6 +432,7 @@ fun CoolwalkMediaPlayerCard(
                 } else {
                     CompactMediaContent(
                         mediaState = mediaState,
+                        isCarAudioActive = isCarAudioActive,
                         accent = accent,
                         artworkScale = artworkScale,
                         sliderValue = sliderValue,
@@ -465,6 +468,7 @@ fun CoolwalkMediaPlayerCard(
 @Composable
 private fun CompactMediaContent(
     mediaState: HeadunitMediaUiState,
+    isCarAudioActive: Boolean = true,
     accent: Color,
     artworkScale: Float,
     sliderValue: Float,
@@ -488,12 +492,15 @@ private fun CompactMediaContent(
             .fillMaxSize()
             .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
-        // Discreet one-tap "Audio BT" MCU unlock pill on the split card
+        // Discreet one-tap "Audio BT" MCU unlock pill (highlighted in amber if audio was hijacked by another BT device)
         Surface(
             onClick = onUnlockMcuAudio,
             shape = CoolwalkPalette.PillShape,
-            color = Color.White.copy(alpha = 0.08f),
-            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+            color = if (isCarAudioActive) Color.White.copy(alpha = 0.08f) else Color(0xFF45280B),
+            border = BorderStroke(
+                1.dp,
+                if (isCarAudioActive) CoolwalkPalette.GlassBorderColor else Color(0xFFF59E0B),
+            ),
             modifier = Modifier.align(Alignment.TopStart),
         ) {
             Row(
@@ -504,15 +511,16 @@ private fun CompactMediaContent(
                 Icon(
                     imageVector = CoolwalkIcons.BluetoothAudio,
                     contentDescription = "Sblocca Audio BT",
-                    tint = accent,
+                    tint = if (isCarAudioActive) accent else Color(0xFFFBBF24),
                     modifier = Modifier.size(14.dp),
                 )
                 Text(
-                    text = "Audio BT",
+                    text = if (isCarAudioActive) "Audio BT" else "Audio su altro BT — Tocca per ripristinare",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color.White.copy(alpha = 0.9f),
+                    color = if (isCarAudioActive) Color.White.copy(alpha = 0.9f) else Color(0xFFFDE68A),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -670,6 +678,7 @@ private fun ExpandedMediaContent(
     mediaState: HeadunitMediaUiState,
     libraryState: MediaLibraryUiState,
     isKaraokeFullScreen: Boolean = false,
+    isCarAudioActive: Boolean = true,
     accent: Color,
     artworkScale: Float,
     sliderValue: Float,
@@ -754,8 +763,11 @@ private fun ExpandedMediaContent(
                         Surface(
                             onClick = onUnlockMcuAudio,
                             shape = CoolwalkPalette.PillShape,
-                            color = Color.White.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, CoolwalkPalette.GlassBorderColor),
+                            color = if (isCarAudioActive) Color.White.copy(alpha = 0.08f) else Color(0xFF45280B),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCarAudioActive) CoolwalkPalette.GlassBorderColor else Color(0xFFF59E0B),
+                            ),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -765,15 +777,16 @@ private fun ExpandedMediaContent(
                                 Icon(
                                     imageVector = CoolwalkIcons.BluetoothAudio,
                                     contentDescription = "Sblocca Audio BT",
-                                    tint = accent,
+                                    tint = if (isCarAudioActive) accent else Color(0xFFFBBF24),
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = "Audio BT",
+                                    text = if (isCarAudioActive) "Audio BT" else "Audio su altro BT — Tocca per ripristinare",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = Color.White,
+                                    color = if (isCarAudioActive) Color.White else Color(0xFFFDE68A),
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }

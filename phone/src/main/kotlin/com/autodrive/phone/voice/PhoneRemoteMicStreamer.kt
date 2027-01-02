@@ -2,9 +2,11 @@ package com.autodrive.phone.voice
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -41,6 +43,13 @@ import java.nio.ByteOrder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class VoiceExecutionOutcome(
+    val handledByPhone: Boolean,
+    val shouldResumeMusic: Boolean,
+    val forwardTextToHeadunit: String? = null,
+    val confirmationText: String? = null,
+)
 
 /**
  * Smartphone microphone & speech bridge for `:headunit`.
@@ -82,8 +91,33 @@ class PhoneRemoteMicStreamer(
     @Volatile
     var onAfterSpeechFinish: (() -> Unit)? = null
 
+    @Volatile
+    var onWeatherQuery: ((city: String?) -> Unit)? = null
+
+    @Volatile
+    var onDistanceInfoQuery: ((destination: String) -> Unit)? = null
+
+    @Volatile
+    var onResolveAndExecuteVoice: (suspend (rawTranscript: String) -> VoiceExecutionOutcome)? = null
+
+    @Volatile
+    private var retriedViaBootstrapThisSession: Boolean = false
+
+    @Volatile
+    private var onBootstrapSpeechFinished: (() -> Unit)? = null
+
     fun triggerSpeechRecognitionFromWakeWord() {
+        retriedViaBootstrapThisSession = false
         startNativeSpeechRecognition()
+    }
+
+    /**
+     * Called by [VoiceWakeBootstrapActivity] when retrying SpeechRecognizer from a foreground
+     * transparent Activity on a locked screen so Android grants microphone focus for the full utterance.
+     */
+    fun startSpeechFromForegroundBootstrap(onFinished: () -> Unit) {
+        onBootstrapSpeechFinished = onFinished
+        startNativeSpeechRecognition(isBootstrapRetry = true)
     }
 
     init {
@@ -232,7 +266,10 @@ class PhoneRemoteMicStreamer(
         }
     }
 
-    private fun startNativeSpeechRecognition() {
+    private fun startNativeSpeechRecognition(isBootstrapRetry: Boolean = false) {
+        if (!isBootstrapRetry) {
+            retriedViaBootstrapThisSession = false
+        }
         if (!hasRecordAudioPermission()) {
             scope.launch {
                 connector.send(
@@ -347,6 +384,8 @@ class PhoneRemoteMicStreamer(
 
                     override fun onResults(results: Bundle?) {
                         if (voiceSessionFinished.get()) return
+                        voiceWatchdogJob?.cancel()
+                        voiceWatchdogJob = null
                         val best = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
@@ -354,21 +393,70 @@ class PhoneRemoteMicStreamer(
                             .orEmpty()
                             .ifBlank { lastPartial }
 
-                        val shouldResume = dispatchLocalPhoneVoiceAction(best)
-
                         scope.launch {
+                            val resolver = onResolveAndExecuteVoice
+                            val outcome = if (resolver != null && best.isNotBlank()) {
+                                runCatching { resolver(best) }.getOrElse {
+                                    VoiceExecutionOutcome(
+                                        handledByPhone = false,
+                                        shouldResumeMusic = dispatchLocalPhoneVoiceAction(best),
+                                    )
+                                }
+                            } else {
+                                VoiceExecutionOutcome(
+                                    handledByPhone = false,
+                                    shouldResumeMusic = dispatchLocalPhoneVoiceAction(best),
+                                )
+                            }
+
                             connector.send(
                                 AutoMessage.VoiceTranscript(
-                                    text = best,
+                                    text = outcome.forwardTextToHeadunit ?: best,
                                     isFinal = true,
+                                    handledByPhone = outcome.handledByPhone,
+                                    confirmationText = outcome.confirmationText,
                                 ),
                             )
+                            finishVoiceSession(shouldResumeMusic = outcome.shouldResumeMusic)
                         }
-                        finishVoiceSession(shouldResumeMusic = shouldResume)
                     }
 
                     override fun onError(error: Int) {
                         if (voiceSessionFinished.get()) return
+
+                        // Lockscreen fallback: if SpeechRecognizer fails with ERROR_AUDIO or
+                        // ERROR_INSUFFICIENT_PERMISSIONS while the screen is locked and overlay
+                        // permission is granted, retry ONCE via VoiceWakeBootstrapActivity so the
+                        // Activity holds foreground focus for the full utterance.
+                        if ((error == SpeechRecognizer.ERROR_AUDIO ||
+                                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) &&
+                            !retriedViaBootstrapThisSession &&
+                            isDeviceLocked() &&
+                            Settings.canDrawOverlays(appContext)
+                        ) {
+                            retriedViaBootstrapThisSession = true
+                            DiagnosticLogger.logError(
+                                "SPEECH",
+                                "Retry SpeechRecognizer via VoiceWakeBootstrapActivity a schermo bloccato (code=$error)",
+                            )
+                            voiceWatchdogJob?.cancel()
+                            voiceWatchdogJob = null
+                            destroySpeechRecognizerOnMain()
+                            runCatching {
+                                val intent = Intent(appContext, VoiceWakeBootstrapActivity::class.java).apply {
+                                    addFlags(
+                                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+                                    )
+                                    putExtra(VoiceWakeBootstrapActivity.EXTRA_START_SPEECH, true)
+                                }
+                                appContext.startActivity(intent)
+                            }.onFailure {
+                                finishVoiceSession(shouldResumeMusic = true)
+                            }
+                            return
+                        }
 
                         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
                             error == SpeechRecognizer.ERROR_CLIENT ||
@@ -382,22 +470,39 @@ class PhoneRemoteMicStreamer(
                         }
 
                         val fallbackText = lastPartial.trim()
-                        val shouldResume = if (fallbackText.isNotBlank()) {
-                            dispatchLocalPhoneVoiceAction(fallbackText)
-                        } else {
-                            true
-                        }
                         val errMsg = if (fallbackText.isBlank()) mapSpeechError(error) else null
+                        voiceWatchdogJob?.cancel()
+                        voiceWatchdogJob = null
                         scope.launch {
+                            val outcome = if (fallbackText.isNotBlank()) {
+                                val resolver = onResolveAndExecuteVoice
+                                if (resolver != null) {
+                                    runCatching { resolver(fallbackText) }.getOrElse {
+                                        VoiceExecutionOutcome(
+                                            handledByPhone = false,
+                                            shouldResumeMusic = dispatchLocalPhoneVoiceAction(fallbackText),
+                                        )
+                                    }
+                                } else {
+                                    VoiceExecutionOutcome(
+                                        handledByPhone = false,
+                                        shouldResumeMusic = dispatchLocalPhoneVoiceAction(fallbackText),
+                                    )
+                                }
+                            } else {
+                                VoiceExecutionOutcome(handledByPhone = false, shouldResumeMusic = true)
+                            }
                             connector.send(
                                 AutoMessage.VoiceTranscript(
-                                    text = fallbackText,
+                                    text = outcome.forwardTextToHeadunit ?: fallbackText,
                                     isFinal = true,
                                     error = errMsg,
+                                    handledByPhone = outcome.handledByPhone,
+                                    confirmationText = outcome.confirmationText,
                                 ),
                             )
+                            finishVoiceSession(shouldResumeMusic = outcome.shouldResumeMusic)
                         }
-                        finishVoiceSession(shouldResumeMusic = shouldResume)
                     }
                 },
             )
@@ -449,6 +554,8 @@ class PhoneRemoteMicStreamer(
         scope.launch(Dispatchers.Main) {
             destroySpeechRecognizerOnMain()
         }
+        onBootstrapSpeechFinished?.invoke()
+        onBootstrapSpeechFinished = null
         abandonTransientDuckFocus()
 
         scope.launch {
@@ -472,6 +579,34 @@ class PhoneRemoteMicStreamer(
         // 1. Volume commands -> send VoiceVolumeCommand to :headunit, resume music normally.
         parseItalianVolumeCommand(norm)?.let { volumeCmd ->
             scope.launch { connector.send(volumeCmd) }
+            return true
+        }
+
+        // 1b. Stop Navigation commands ("ferma navigazione", "stop navigazione", "interrompi navigazione", "annulla percorso", "chiudi navigazione")
+        if (isStopNavigationCommand(norm)) {
+            scope.launch {
+                connector.send(AutoMessage.VoiceStopNavigationCommand(timestamp = System.currentTimeMillis()))
+            }
+            return true
+        }
+
+        // 1c. Karaoke mode ON/OFF commands ("modalita karaoke", "apri karaoke", "testi a schermo intero", "chiudi karaoke", ...)
+        parseKaraokeCommand(norm)?.let { enableKaraoke ->
+            scope.launch {
+                connector.send(AutoMessage.VoiceKaraokeCommand(enable = enableKaraoke))
+            }
+            return true
+        }
+
+        // 1d. Weather query ("che tempo fa", "meteo", "previsioni", "piove" + optional city)
+        extractWeatherQueryCity(norm)?.let { cityOpt ->
+            onWeatherQuery?.invoke(cityOpt.takeIf { it.isNotBlank() })
+            return true
+        }
+
+        // 1e. Distance & ETA info without starting navigation ("quanto manca a ...", "quanto dista ...", "quanto tempo ci vuole per ...")
+        extractDistanceInfoDestination(norm)?.let { dest ->
+            onDistanceInfoQuery?.invoke(dest)
             return true
         }
 
@@ -521,6 +656,107 @@ class PhoneRemoteMicStreamer(
         }
 
         return true
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return runCatching { km?.isKeyguardLocked == true }.getOrDefault(false)
+    }
+
+    private fun isStopNavigationCommand(norm: String): Boolean {
+        return norm.contains("ferma navigazione") ||
+            norm.contains("ferma la navigazione") ||
+            norm.contains("ferma navigatore") ||
+            norm.contains("ferma il navigatore") ||
+            norm.contains("stop navigazione") ||
+            norm.contains("stop navigatore") ||
+            norm.contains("interrompi navigazione") ||
+            norm.contains("interrompi la navigazione") ||
+            norm.contains("annulla percorso") ||
+            norm.contains("annulla il percorso") ||
+            norm.contains("annulla navigazione") ||
+            norm.contains("annulla la navigazione") ||
+            norm.contains("chiudi navigazione") ||
+            norm.contains("chiudi la navigazione") ||
+            norm.contains("chiudi navigatore") ||
+            norm.contains("rimuovi destinazione")
+    }
+
+    private fun parseKaraokeCommand(norm: String): Boolean? {
+        if (norm.contains("chiudi karaoke") ||
+            norm.contains("chiudi il karaoke") ||
+            norm.contains("esci da karaoke") ||
+            norm.contains("esci dal karaoke") ||
+            norm.contains("disattiva karaoke") ||
+            norm.contains("disattiva il karaoke") ||
+            norm.contains("stop karaoke") ||
+            norm.contains("chiudi i testi") ||
+            norm.contains("chiudi testi")
+        ) {
+            return false
+        }
+        if (norm == "karaoke" ||
+            norm.contains("modalita karaoke") ||
+            norm.contains("apri karaoke") ||
+            norm.contains("apri il karaoke") ||
+            norm.contains("avvia karaoke") ||
+            norm.contains("avvia il karaoke") ||
+            norm.contains("metti karaoke") ||
+            norm.contains("metti il karaoke") ||
+            norm.contains("attiva karaoke") ||
+            norm.contains("attiva il karaoke") ||
+            norm.contains("testi a schermo intero") ||
+            norm.contains("testo a schermo intero")
+        ) {
+            return true
+        }
+        return null
+    }
+
+    /**
+     * Returns non-null String when the utterance is a weather question:
+     * - empty string "" means "current GPS location"
+     * - non-empty string means the requested city name.
+     */
+    private fun extractWeatherQueryCity(norm: String): String? {
+        val weatherPatterns = listOf(
+            Regex("""(?:che tempo fa|com e il tempo|come e il tempo|meteo|previsioni(?: del tempo)?|piove)\s+(?:oggi\s+)?(?:a|ad|in|su|nel|nella|nello)\s+(.+)"""),
+            Regex("""(?:che tempo fa|com e il tempo|come e il tempo|meteo|previsioni(?: del tempo)?|piove)\b"""),
+        )
+        val cityMatch = weatherPatterns[0].find(norm)
+        if (cityMatch != null) {
+            val rawCity = cityMatch.groupValues[1]
+                .replace(Regex("""\b(oggi|adesso|ora|qui|fuori|stasera|domani)\b"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            return rawCity
+        }
+        if (weatherPatterns[1].containsMatchIn(norm)) {
+            return ""
+        }
+        return null
+    }
+
+    private fun extractDistanceInfoDestination(norm: String): String? {
+        val patterns = listOf(
+            Regex("""quanto\s+manca\s+(?:per\s+arrivare\s+)?(?:a|ad|al|alla|allo|per)\s+(.+)"""),
+            Regex("""quanto\s+dista\s+(?:da\s+qui\s+)?(.+)"""),
+            Regex("""quanti\s+(?:chilometri|km)\s+(?:ci\s+sono\s+|mancano\s+)?(?:per|a|ad|fino\s+a|da\s+qui\s+a)\s+(.+)"""),
+            Regex("""quanto\s+tempo\s+(?:ci\s+vuole|serve|impiego|ci\s+metto)\s+(?:per\s+arrivare\s+|per\s+andare\s+)?(?:a|ad|per)\s+(.+)"""),
+            Regex("""distanza\s+(?:per|da\s+qui\s+a|fino\s+a|a|ad)\s+(.+)"""),
+        )
+        for (regex in patterns) {
+            val match = regex.find(norm)
+            if (match != null) {
+                val dest = match.groupValues[1]
+                    .replace(Regex("""^(?:arrivare\s+a\s+|andare\s+a\s+|il\s+|la\s+|lo\s+|l\s+)"""), "")
+                    .trim()
+                if (dest.length >= 2) {
+                    return dest
+                }
+            }
+        }
+        return null
     }
 
     private fun isSkipNextCommand(norm: String): Boolean {

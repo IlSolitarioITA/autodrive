@@ -101,6 +101,7 @@ import com.autodrive.protocol.AlongRoutePoi
 import com.autodrive.protocol.AutoMessage
 import com.autodrive.protocol.LaneInfo
 import com.autodrive.protocol.PlaceCategory
+import com.autodrive.protocol.RoadSignPoint
 import com.autodrive.protocol.SavedPlace
 import com.autodrive.protocol.TrafficSegment as ProtocolTrafficSegment
 import kotlinx.coroutines.Dispatchers
@@ -164,6 +165,11 @@ private const val INCIDENTS_LABEL_LAYER_ID = "autodrive-incidents-label-layer"
 private const val CAR_PUCK_SOURCE_ID = "autodrive-car-puck-source"
 private const val CAR_PUCK_LAYER_ID = "autodrive-car-puck-layer"
 private const val CAR_PUCK_IMAGE_ID = "autodrive_nav_puck"
+private const val ROAD_SIGNS_SOURCE_ID = "autodrive-road-signs-source"
+private const val ROAD_SIGNS_LAYER_ID = "autodrive-road-signs-layer"
+private const val SIGN_IMG_TRAFFIC_LIGHT = "autodrive_sign_traffic_light"
+private const val SIGN_IMG_STOP = "autodrive_sign_stop"
+private const val SIGN_IMG_LEVEL_CROSSING = "autodrive_sign_level_crossing"
 private const val GPS_MAX_ACCURACY_METERS = 45f
 private const val FREE_DRIVE_BEARING_FREEZE_MPS = 2.5f // ~9 km/h
 private const val COMPLEMENTARY_POS_TAU_SEC = 0.28 // smooth exponential convergence tau
@@ -583,9 +589,10 @@ fun CoolwalkMapPanel(
                         if (nightMode) {
                             enhanceNightRoadContrast(style)
                         }
-                        enhanceRoadWidthsForDriving(style)
+                        enhanceRoadWidthsForDriving(style, nightMode)
                     }
                     renderRouteOnStyle(style, activeRoute)
+                    renderRoadSignsOnStyle(style, navState.roadSigns, isSatellite)
                     renderSnappedCarPuck(
                         style = style,
                         lat = nativeTracker.lastLat,
@@ -1033,6 +1040,21 @@ fun CoolwalkMapPanel(
         val map = mapRef
         if (map != null && proxyHost.isNotBlank() && (styleLoadFailed || !mapTilesLoaded)) {
             applyMapStyle(map, effectiveNightMode, satelliteMode, nativeTracker.latestActiveRoute)
+        }
+    }
+
+    // Update road signs (Traffic Lights, STOP, Level Crossings) whenever phone sends a new batch or mode changes.
+    LaunchedEffect(mapRef, navState.roadSigns, satelliteMode) {
+        val map = mapRef ?: return@LaunchedEffect
+        if (!isMapSafe()) return@LaunchedEffect
+        val signs = navState.roadSigns
+        val isSat = satelliteMode
+        mainHandler.post {
+            if (!isMapSafe()) return@post
+            val style = map.style
+            if (style != null && style.isFullyLoaded) {
+                renderRoadSignsOnStyle(style, signs, isSat)
+            }
         }
     }
 
@@ -3342,91 +3364,366 @@ private fun MapSavePlaceDialog(
     )
 }
 
+private val roadSignTrafficLightBitmap: Bitmap by lazy { createTrafficLightBitmap() }
+private val roadSignStopBitmap: Bitmap by lazy { createStopSignBitmap() }
+private val roadSignLevelCrossingBitmap: Bitmap by lazy { createLevelCrossingBitmap() }
+
+private fun createTrafficLightBitmap(): Bitmap {
+    val size = 64
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = AndroidCanvas(bmp)
+    val border = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        style = AndroidPaint.Style.FILL
+    }
+    c.drawRoundRect(15f, 4f, 49f, 60f, 10f, 10f, border)
+    val body = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.parseColor("#181C24")
+        style = AndroidPaint.Style.FILL
+    }
+    c.drawRoundRect(18f, 7f, 46f, 57f, 8f, 8f, body)
+    val red = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#EF4444") }
+    val yellow = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#FBBF24") }
+    val green = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#22C55E") }
+    c.drawCircle(32f, 17f, 6.2f, red)
+    c.drawCircle(32f, 32f, 6.2f, yellow)
+    c.drawCircle(32f, 47f, 6.2f, green)
+    return bmp
+}
+
+private fun createStopSignBitmap(): Bitmap {
+    val size = 64
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = AndroidCanvas(bmp)
+    val cx = size / 2f
+    val cy = size / 2f
+
+    fun octagon(r: Float): AndroidPath {
+        val p = AndroidPath()
+        for (i in 0 until 8) {
+            val angle = Math.toRadians(22.5 + i * 45.0)
+            val x = cx + (r * cos(angle)).toFloat()
+            val y = cy + (r * sin(angle)).toFloat()
+            if (i == 0) p.moveTo(x, y) else p.lineTo(x, y)
+        }
+        p.close()
+        return p
+    }
+    val whitePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        style = AndroidPaint.Style.FILL
+    }
+    val redPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.parseColor("#DC2626")
+        style = AndroidPaint.Style.FILL
+    }
+    val textPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        textSize = 15.5f
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        textAlign = AndroidPaint.Align.CENTER
+    }
+    c.drawPath(octagon(29f), whitePaint)
+    c.drawPath(octagon(25.5f), redPaint)
+    val fm = textPaint.fontMetrics
+    val baseline = cy - (fm.ascent + fm.descent) / 2f
+    c.drawText("STOP", cx, baseline, textPaint)
+    return bmp
+}
+
+private fun createLevelCrossingBitmap(): Bitmap {
+    val size = 64
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = AndroidCanvas(bmp)
+    val bgStroke = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        style = AndroidPaint.Style.STROKE
+        strokeWidth = 14f
+        strokeCap = AndroidPaint.Cap.ROUND
+    }
+    val redStroke = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.parseColor("#DC2626")
+        style = AndroidPaint.Style.STROKE
+        strokeWidth = 8.5f
+        strokeCap = AndroidPaint.Cap.ROUND
+    }
+    val innerWhite = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        style = AndroidPaint.Style.STROKE
+        strokeWidth = 3.2f
+        strokeCap = AndroidPaint.Cap.ROUND
+    }
+    c.drawLine(12f, 12f, 52f, 52f, bgStroke)
+    c.drawLine(52f, 12f, 12f, 52f, bgStroke)
+    c.drawLine(12f, 12f, 52f, 52f, redStroke)
+    c.drawLine(52f, 12f, 12f, 52f, redStroke)
+    c.drawLine(24f, 24f, 40f, 40f, innerWhite)
+    c.drawLine(40f, 24f, 24f, 40f, innerWhite)
+    return bmp
+}
+
+private fun renderRoadSignsOnStyle(
+    style: Style,
+    signs: List<RoadSignPoint>,
+    isSatellite: Boolean,
+) {
+    if (!style.isFullyLoaded) return
+    runCatching {
+        if (isSatellite || signs.isEmpty()) {
+            style.removeLayer(ROAD_SIGNS_LAYER_ID)
+            style.removeSource(ROAD_SIGNS_SOURCE_ID)
+            return
+        }
+        if (style.getImage(SIGN_IMG_TRAFFIC_LIGHT) == null) {
+            style.addImage(SIGN_IMG_TRAFFIC_LIGHT, roadSignTrafficLightBitmap)
+        }
+        if (style.getImage(SIGN_IMG_STOP) == null) {
+            style.addImage(SIGN_IMG_STOP, roadSignStopBitmap)
+        }
+        if (style.getImage(SIGN_IMG_LEVEL_CROSSING) == null) {
+            style.addImage(SIGN_IMG_LEVEL_CROSSING, roadSignLevelCrossingBitmap)
+        }
+
+        val featuresJson = buildString {
+            append("{\"type\":\"FeatureCollection\",\"features\":[")
+            var first = true
+            for (s in signs) {
+                val iconId = when (s.type) {
+                    "TRAFFIC_LIGHT" -> SIGN_IMG_TRAFFIC_LIGHT
+                    "STOP" -> SIGN_IMG_STOP
+                    "LEVEL_CROSSING" -> SIGN_IMG_LEVEL_CROSSING
+                    else -> continue
+                }
+                if (!first) append(',')
+                first = false
+                append("{\"type\":\"Feature\",\"properties\":{\"icon\":\"")
+                append(iconId)
+                append("\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
+                append(s.lon)
+                append(',')
+                append(s.lat)
+                append("]}}")
+            }
+            append("]}")
+        }
+
+        val existingSource = style.getSourceAs<GeoJsonSource>(ROAD_SIGNS_SOURCE_ID)
+        if (existingSource != null) {
+            existingSource.setGeoJson(featuresJson)
+        } else {
+            style.addSource(GeoJsonSource(ROAD_SIGNS_SOURCE_ID, featuresJson))
+        }
+
+        if (style.getLayer(ROAD_SIGNS_LAYER_ID) == null) {
+            val layer = SymbolLayer(ROAD_SIGNS_LAYER_ID, ROAD_SIGNS_SOURCE_ID).apply {
+                minZoom = 15.2f
+                setProperties(
+                    PropertyFactory.iconImage(Expression.get("icon")),
+                    PropertyFactory.iconSize(0.52f),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconIgnorePlacement(true),
+                )
+            }
+            if (style.getLayer(CAR_PUCK_LAYER_ID) != null) {
+                style.addLayerBelow(layer, CAR_PUCK_LAYER_ID)
+            } else {
+                style.addLayer(layer)
+            }
+        }
+    }
+}
+
 /**
- * Widens primary, secondary, and residential vector road LineLayers (+35%/+45% via zoom interpolation)
- * on both Day and Night vector styles so roads look wide and legible like Android Auto.
+ * Widens and clarifies ALL vector road layers (including tertiary, minor, residential, service,
+ * unclassified), adds subtle dashed carriageway centerlines on primary/secondary/tertiary roads
+ * at zoom >= 15.5, and ensures POI/place SymbolLayers remain visible and crisp in Day & Night.
  */
-private fun enhanceRoadWidthsForDriving(style: Style) {
-    for (layer in style.layers) {
-        if (layer !is LineLayer) continue
+private fun enhanceRoadWidthsForDriving(style: Style, nightMode: Boolean) {
+    val centerlineSpecs = mutableListOf<Triple<String, LineLayer, String>>()
+
+    for (layer in style.layers.toList()) {
         val id = layer.id.lowercase(Locale.ROOT)
-        if (id.startsWith("autodrive-") ||
-            id.contains("rail") ||
-            id.contains("ferry") ||
-            id.contains("boundary") ||
-            id.contains("admin") ||
-            id.contains("aeroway") ||
-            id.contains("water")
-        ) {
-            continue
+        if (id.startsWith("autodrive-")) continue
+
+        when (layer) {
+            is LineLayer -> {
+                val srcLayer = runCatching { layer.sourceLayer.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+                if (id.contains("rail") ||
+                    id.contains("ferry") ||
+                    id.contains("boundary") ||
+                    id.contains("admin") ||
+                    id.contains("aeroway") ||
+                    id.contains("water")
+                ) {
+                    continue
+                }
+                val isRoadLayer = id.contains("road") ||
+                    srcLayer.contains("transportation") ||
+                    srcLayer.contains("road") ||
+                    id.contains("street") ||
+                    id.contains("highway") ||
+                    id.contains("motorway") ||
+                    id.contains("trunk") ||
+                    id.contains("primary") ||
+                    id.contains("secondary") ||
+                    id.contains("tertiary") ||
+                    id.contains("minor") ||
+                    id.contains("residential") ||
+                    id.contains("service") ||
+                    id.contains("unclassified") ||
+                    id.contains("path") ||
+                    id.contains("link") ||
+                    id.contains("tunnel") ||
+                    id.contains("bridge") ||
+                    id.contains("transport")
+                if (!isRoadLayer) continue
+
+                val isCasing = id.contains("casing") || id.contains("outline")
+                val casingBonus = if (isCasing) 4.0f else 0f
+                val isMotorwayOrTrunk = id.contains("motorway") || id.contains("trunk") || id.contains("highway")
+                val isPrimary = id.contains("primary") || id.contains("major")
+                val isSecondaryOrTertiary = id.contains("secondary") || id.contains("tertiary")
+                val isMinorOrResidential = id.contains("minor") ||
+                    id.contains("residential") ||
+                    id.contains("service") ||
+                    id.contains("unclassified") ||
+                    id.contains("path")
+
+                // Lower overly restrictive minZoom so tertiary/residential roads are always visible.
+                runCatching {
+                    val targetMinZoom = when {
+                        isMotorwayOrTrunk || isPrimary || isSecondaryOrTertiary -> 12.0f
+                        isMinorOrResidential -> 13.5f
+                        else -> 13.0f
+                    }
+                    if (layer.minZoom > targetMinZoom) {
+                        layer.minZoom = targetMinZoom
+                    }
+                }
+
+                val widthExpr = when {
+                    isMotorwayOrTrunk -> {
+                        Expression.interpolate(
+                            Expression.exponential(1.5f),
+                            Expression.zoom(),
+                            Expression.stop(12, 4.5f + casingBonus),
+                            Expression.stop(15, 11.0f + casingBonus),
+                            Expression.stop(17, 22.0f + casingBonus),
+                            Expression.stop(19, 36.0f + casingBonus),
+                        )
+                    }
+
+                    isPrimary -> {
+                        Expression.interpolate(
+                            Expression.exponential(1.5f),
+                            Expression.zoom(),
+                            Expression.stop(12, 3.5f + casingBonus),
+                            Expression.stop(15, 9.5f + casingBonus),
+                            Expression.stop(17, 19.0f + casingBonus),
+                            Expression.stop(19, 30.0f + casingBonus),
+                        )
+                    }
+
+                    isSecondaryOrTertiary -> {
+                        Expression.interpolate(
+                            Expression.exponential(1.5f),
+                            Expression.zoom(),
+                            Expression.stop(12, 2.5f + casingBonus),
+                            Expression.stop(15, 7.5f + casingBonus),
+                            Expression.stop(17, 15.5f + casingBonus),
+                            Expression.stop(19, 25.0f + casingBonus),
+                        )
+                    }
+
+                    else -> {
+                        Expression.interpolate(
+                            Expression.exponential(1.5f),
+                            Expression.zoom(),
+                            Expression.stop(12, 1.8f + casingBonus),
+                            Expression.stop(15, 5.8f + casingBonus),
+                            Expression.stop(17, 12.5f + casingBonus),
+                            Expression.stop(19, 20.5f + casingBonus),
+                        )
+                    }
+                }
+
+                runCatching {
+                    layer.setProperties(
+                        PropertyFactory.visibility(Property.VISIBLE),
+                        PropertyFactory.lineWidth(widthExpr),
+                    )
+                    if (isCasing) {
+                        layer.setProperties(
+                            PropertyFactory.lineColor(if (nightMode) "#111827" else "#64748B"),
+                            PropertyFactory.lineOpacity(if (nightMode) 0.95f else 0.85f),
+                        )
+                    } else if (!nightMode && isMinorOrResidential) {
+                        layer.setProperties(
+                            PropertyFactory.lineColor("#F8FAFC"),
+                            PropertyFactory.lineOpacity(0.96f),
+                        )
+                    }
+                }
+
+                // Queue dashed centerline overlay for primary, secondary & tertiary non-casing road layers.
+                if (!isCasing && (isPrimary || isSecondaryOrTertiary) &&
+                    !id.contains("link") && !id.contains("tunnel")
+                ) {
+                    val srcId = runCatching { layer.sourceId }.getOrNull().orEmpty()
+                    if (srcId.isNotBlank()) {
+                        centerlineSpecs.add(Triple(layer.id, layer, srcId))
+                    }
+                }
+            }
+
+            is SymbolLayer -> {
+                val isPoiOrPlace = id.contains("poi") ||
+                    id.contains("place") ||
+                    id.contains("label") ||
+                    id.contains("shop") ||
+                    id.contains("amenity") ||
+                    id.contains("road") ||
+                    id.contains("name")
+                if (!isPoiOrPlace) continue
+
+                runCatching {
+                    if ((id.contains("poi") || id.contains("shop") || id.contains("amenity")) && layer.minZoom > 14.5f) {
+                        layer.minZoom = 14.5f
+                    }
+                    layer.setProperties(
+                        PropertyFactory.visibility(Property.VISIBLE),
+                        PropertyFactory.textAllowOverlap(false),
+                        PropertyFactory.textHaloWidth(1.8f),
+                        PropertyFactory.textColor(if (nightMode) "#F8FAFC" else "#0F172A"),
+                        PropertyFactory.textHaloColor(if (nightMode) "#0B0E14" else "#FFFFFF"),
+                    )
+                }
+            }
         }
-        val isRoadLayer = id.contains("road") ||
-            id.contains("street") ||
-            id.contains("highway") ||
-            id.contains("motorway") ||
-            id.contains("trunk") ||
-            id.contains("primary") ||
-            id.contains("secondary") ||
-            id.contains("tertiary") ||
-            id.contains("residential") ||
-            id.contains("service") ||
-            id.contains("link") ||
-            id.contains("tunnel") ||
-            id.contains("bridge") ||
-            id.contains("transport")
-        if (!isRoadLayer) continue
+    }
 
-        val isCasing = id.contains("casing") || id.contains("outline")
-        val casingBonus = if (isCasing) 3.5f else 0f
-
-        val widthExpr = when {
-            id.contains("motorway") || id.contains("trunk") || id.contains("highway") -> {
-                Expression.interpolate(
-                    Expression.exponential(1.5f),
-                    Expression.zoom(),
-                    Expression.stop(12, 4.5f + casingBonus),
-                    Expression.stop(15, 11.0f + casingBonus),
-                    Expression.stop(17, 22.0f + casingBonus),
-                    Expression.stop(19, 36.0f + casingBonus),
-                )
-            }
-
-            id.contains("primary") || id.contains("major") -> {
-                Expression.interpolate(
-                    Expression.exponential(1.5f),
-                    Expression.zoom(),
-                    Expression.stop(12, 3.5f + casingBonus),
-                    Expression.stop(15, 9.5f + casingBonus),
-                    Expression.stop(17, 19.0f + casingBonus),
-                    Expression.stop(19, 30.0f + casingBonus),
-                )
-            }
-
-            id.contains("secondary") || id.contains("tertiary") -> {
-                Expression.interpolate(
-                    Expression.exponential(1.5f),
-                    Expression.zoom(),
-                    Expression.stop(12, 2.5f + casingBonus),
-                    Expression.stop(15, 7.5f + casingBonus),
-                    Expression.stop(17, 15.5f + casingBonus),
-                    Expression.stop(19, 25.0f + casingBonus),
-                )
-            }
-
-            else -> {
-                Expression.interpolate(
-                    Expression.exponential(1.5f),
-                    Expression.zoom(),
-                    Expression.stop(12, 1.6f + casingBonus),
-                    Expression.stop(15, 5.5f + casingBonus),
-                    Expression.stop(17, 12.0f + casingBonus),
-                    Expression.stop(19, 20.0f + casingBonus),
-                )
-            }
-        }
-
+    // Add lightweight dashed carriageway centerline on primary/secondary/tertiary roads (zoom >= 15.5).
+    for ((baseLayerId, baseLayer, srcId) in centerlineSpecs.take(12)) {
+        val centerId = "autodrive-centerline-$baseLayerId"
+        if (style.getLayer(centerId) != null) continue
         runCatching {
-            layer.setProperties(PropertyFactory.lineWidth(widthExpr))
+            val centerLayer = LineLayer(centerId, srcId).apply {
+                val sl = baseLayer.sourceLayer
+                if (!sl.isNullOrBlank()) {
+                    sourceLayer = sl
+                }
+                baseLayer.filter?.let { setFilter(it) }
+                minZoom = 15.5f
+                setProperties(
+                    PropertyFactory.visibility(Property.VISIBLE),
+                    PropertyFactory.lineColor(if (nightMode) "#E2E8F0" else "#94A3B8"),
+                    PropertyFactory.lineOpacity(if (nightMode) 0.52f else 0.60f),
+                    PropertyFactory.lineWidth(1.25f),
+                    PropertyFactory.lineDasharray(arrayOf(2.0f, 2.5f)),
+                    PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+                )
+            }
+            style.addLayerAbove(centerLayer, baseLayerId)
         }
     }
 }
@@ -3438,9 +3735,13 @@ private fun enhanceRoadWidthsForDriving(style: Style) {
 private fun enhanceNightRoadContrast(style: Style) {
     for (layer in style.layers) {
         val id = layer.id.lowercase(Locale.ROOT)
+        if (id.startsWith("autodrive-")) continue
         when (layer) {
             is LineLayer -> {
+                val srcLayer = runCatching { layer.sourceLayer.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
                 val isRoadLayer = id.contains("road") ||
+                    srcLayer.contains("transportation") ||
+                    srcLayer.contains("road") ||
                     id.contains("street") ||
                     id.contains("highway") ||
                     id.contains("motorway") ||
@@ -3448,10 +3749,15 @@ private fun enhanceNightRoadContrast(style: Style) {
                     id.contains("primary") ||
                     id.contains("secondary") ||
                     id.contains("tertiary") ||
+                    id.contains("minor") ||
+                    id.contains("residential") ||
+                    id.contains("service") ||
+                    id.contains("unclassified") ||
                     id.contains("link") ||
                     id.contains("tunnel") ||
                     id.contains("bridge")
                 if (!isRoadLayer) continue
+                if (id.contains("casing") || id.contains("outline")) continue
 
                 when {
                     id.contains("motorway") || id.contains("trunk") || id.contains("highway") -> {
@@ -3466,8 +3772,17 @@ private fun enhanceNightRoadContrast(style: Style) {
                     id.contains("primary") || id.contains("major") -> {
                         runCatching {
                             layer.setProperties(
+                                PropertyFactory.lineColor("#CBD5E1"),
+                                PropertyFactory.lineOpacity(0.96f),
+                            )
+                        }
+                    }
+
+                    id.contains("secondary") || id.contains("tertiary") -> {
+                        runCatching {
+                            layer.setProperties(
                                 PropertyFactory.lineColor("#94A3B8"),
-                                PropertyFactory.lineOpacity(0.95f),
+                                PropertyFactory.lineOpacity(0.94f),
                             )
                         }
                     }
@@ -3475,7 +3790,7 @@ private fun enhanceNightRoadContrast(style: Style) {
                     else -> {
                         runCatching {
                             layer.setProperties(
-                                PropertyFactory.lineColor("#6E7B8B"),
+                                PropertyFactory.lineColor("#64748B"),
                                 PropertyFactory.lineOpacity(0.92f),
                             )
                         }
@@ -3484,10 +3799,10 @@ private fun enhanceNightRoadContrast(style: Style) {
             }
 
             is SymbolLayer -> {
-                if (id.contains("road") || id.contains("label") || id.contains("place") || id.contains("name")) {
+                if (id.contains("road") || id.contains("label") || id.contains("place") || id.contains("name") || id.contains("poi")) {
                     runCatching {
                         layer.setProperties(
-                            PropertyFactory.textSize(15f),
+                            PropertyFactory.textSize(14.5f),
                             PropertyFactory.textColor("#FFFFFF"),
                             PropertyFactory.textHaloColor("#0B0E14"),
                             PropertyFactory.textHaloWidth(2.0f),

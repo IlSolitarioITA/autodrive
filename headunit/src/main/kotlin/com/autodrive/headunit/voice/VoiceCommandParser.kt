@@ -140,13 +140,79 @@ object VoiceCommandParser {
         // 1. Navigation stop commands (check before generic media/nav commands)
         if (text.contains("rimuovi destinazione") ||
             text.contains("annulla navigazione") ||
+            text.contains("annulla la navigazione") ||
+            text.contains("annulla percorso") ||
+            text.contains("annulla il percorso") ||
+            text.contains("ferma navigazione") ||
+            text.contains("ferma la navigazione") ||
             text.contains("ferma navigatore") ||
-            text.contains("interrompi navigazione")
+            text.contains("ferma il navigatore") ||
+            text.contains("stop navigazione") ||
+            text.contains("stop navigatore") ||
+            text.contains("interrompi navigazione") ||
+            text.contains("interrompi la navigazione") ||
+            text.contains("chiudi navigazione") ||
+            text.contains("chiudi la navigazione") ||
+            text.contains("chiudi navigatore")
         ) {
             return VoiceIntent.Navigation(
                 command = AutoMessage.NavCommand(action = NavAction.STOP_NAVIGATION),
                 spokenConfirmation = "Navigazione annullata",
             )
+        }
+
+        // 1b. Karaoke mode ON/OFF (handled by :phone via VoiceKaraokeCommand -> :headunit UI)
+        if (text.contains("chiudi karaoke") ||
+            text.contains("chiudi il karaoke") ||
+            text.contains("esci da karaoke") ||
+            text.contains("esci dal karaoke") ||
+            text.contains("disattiva karaoke") ||
+            text.contains("disattiva il karaoke") ||
+            text.contains("stop karaoke") ||
+            text.contains("chiudi i testi") ||
+            text.contains("chiudi testi")
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Karaoke chiuso")
+        }
+        if (text == "karaoke" ||
+            text.contains("modalita karaoke") ||
+            text.contains("apri karaoke") ||
+            text.contains("apri il karaoke") ||
+            text.contains("avvia karaoke") ||
+            text.contains("avvia il karaoke") ||
+            text.contains("metti karaoke") ||
+            text.contains("metti il karaoke") ||
+            text.contains("attiva karaoke") ||
+            text.contains("attiva il karaoke") ||
+            text.contains("testi a schermo intero") ||
+            text.contains("testo a schermo intero")
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Modalità Karaoke attivata")
+        }
+
+        // 1c. Weather queries (handled by :phone via Open-Meteo + PhoneTtsManager)
+        if (text.contains("che tempo fa") ||
+            text.contains("com e il tempo") ||
+            text.contains("come e il tempo") ||
+            text.contains("meteo") ||
+            text.contains("previsioni") ||
+            Regex("""\bpiove\b""").containsMatchIn(text)
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Controllo il meteo...")
+        }
+
+        // 1d. Distance & ETA queries without starting navigation (handled by :phone via TomTom/OSRM + PhoneTtsManager)
+        if (text.contains("quanto manca") ||
+            text.contains("quanto dista") ||
+            text.contains("quanti chilometri") ||
+            text.contains("quanti km") ||
+            text.contains("quanto tempo ci vuole") ||
+            text.contains("quanto tempo serve") ||
+            text.contains("quanto tempo impiego") ||
+            text.contains("quanto tempo ci metto") ||
+            Regex("""\bdistanza\s+(?:per|da\s+qui\s+a|fino\s+a|a|ad)\b""").containsMatchIn(text)
+        ) {
+            return VoiceIntent.VolumeHandledByPhone(spokenConfirmation = "Calcolo distanza e tempo...")
         }
 
         // 2. Navigation favorite shortcuts (HOME / WORK)

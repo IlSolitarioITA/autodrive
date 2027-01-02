@@ -38,7 +38,7 @@ fun CoolwalkOtaBannerOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val visible = otaState.status != HeadunitOtaStatus.IDLE
+    val visible = otaState.status != HeadunitOtaStatus.IDLE && !otaState.bannerDismissed
 
     Box(
         modifier = modifier
@@ -78,8 +78,12 @@ fun CoolwalkOtaBannerOverlay(
                                 }
 
                                 HeadunitOtaStatus.OFFER_AVAILABLE -> {
-                                    val ver = otaState.offer?.versionName ?: ""
-                                    "Aggiornamento AutoDrive disponibile (v$ver)"
+                                    val ver = otaState.availableVersionName
+                                    if (!otaState.isPhoneUpToDate) {
+                                        "Aggiornamento v$ver bloccato (aggiorna prima il telefono)"
+                                    } else {
+                                        "Aggiornamento AutoDrive disponibile (v$ver)"
+                                    }
                                 }
 
                                 HeadunitOtaStatus.RECEIVING -> "Download aggiornamento dal telefono..."
@@ -99,7 +103,7 @@ fun CoolwalkOtaBannerOverlay(
                                 Text(
                                     text = otaState.statusMessage,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.78f),
+                                    color = if (!otaState.isPhoneUpToDate) Color(0xFFFBBF24) else Color.White.copy(alpha = 0.78f),
                                 )
                             }
                         }
@@ -112,8 +116,17 @@ fun CoolwalkOtaBannerOverlay(
                                     OutlinedButton(onClick = onDecline) {
                                         Text("Dopo")
                                     }
-                                    Button(onClick = onAcceptInstall) {
-                                        Text("Installa ora")
+                                    Button(
+                                        onClick = onAcceptInstall,
+                                        enabled = otaState.isPhoneUpToDate,
+                                    ) {
+                                        Text(
+                                            if (otaState.status == HeadunitOtaStatus.READY_TO_INSTALL) {
+                                                "Installa ora"
+                                            } else {
+                                                "Scarica e installa"
+                                            },
+                                        )
                                     }
                                 }
                             }

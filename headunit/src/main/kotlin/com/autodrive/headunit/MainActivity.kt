@@ -94,6 +94,8 @@ class MainActivity : ComponentActivity() {
                     weatherStateFlow = runtime.weatherState,
                     tripStatsFlow = runtime.tripStatsState,
                     phoneDeviceStatusFlow = runtime.phoneDeviceStatus,
+                    audioRouteStateFlow = runtime.audioRouteState,
+                    voiceKaraokeEventsFlow = runtime.voiceKaraokeEvents,
                     mapThemeMode = settings.mapThemeMode,
                     volumeControlTarget = settings.volumeControlTarget,
                     voiceMicSource = settings.voiceMicSource,
@@ -133,6 +135,13 @@ class MainActivity : ComponentActivity() {
                         runtime.btAudioManager.setUnlockMode(mode)
                     },
                     onUnlockMcuAudio = {
+                        lifecycleScope.launch {
+                            runtime.server.send(
+                                com.autodrive.protocol.AutoMessage.RequestAudioRecovery(
+                                    timestamp = System.currentTimeMillis(),
+                                ),
+                            )
+                        }
                         runtime.btAudioManager.unlockMcuAudioChannel(
                             returnToActivity = MainActivity::class.java,
                             force = true,

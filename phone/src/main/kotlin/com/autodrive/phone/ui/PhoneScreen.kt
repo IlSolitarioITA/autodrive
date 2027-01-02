@@ -141,6 +141,7 @@ fun PhonePhase1Screen(
     onSaveWork: (String) -> Unit,
     onSaveOtaRepo: (String) -> Unit,
     onSaveTomTomApiKey: (String) -> Unit = {},
+    onSaveGeminiApiKey: (String) -> Unit = {},
     onCheckOtaUpdates: (String) -> Unit,
     onInstallPhoneUpdate: () -> Unit,
     onRequestPermissions: () -> Unit,
@@ -192,6 +193,9 @@ fun PhonePhase1Screen(
     var tomtomKeyInput by remember { mutableStateOf("") }
     var tomtomKeyInitialized by remember { mutableStateOf(false) }
     var tomtomKeyVisible by remember { mutableStateOf(false) }
+    var geminiKeyInput by remember { mutableStateOf("") }
+    var geminiKeyInitialized by remember { mutableStateOf(false) }
+    var geminiKeyVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedSettings.otaRepoUrl) {
         if (!otaRepoInitialized && savedSettings.otaRepoUrl.isNotBlank()) {
@@ -204,6 +208,13 @@ fun PhonePhase1Screen(
         if (!tomtomKeyInitialized && savedSettings.tomtomApiKey.isNotBlank()) {
             tomtomKeyInput = savedSettings.tomtomApiKey
             tomtomKeyInitialized = true
+        }
+    }
+
+    LaunchedEffect(savedSettings.geminiApiKey) {
+        if (!geminiKeyInitialized && savedSettings.geminiApiKey.isNotBlank()) {
+            geminiKeyInput = savedSettings.geminiApiKey
+            geminiKeyInitialized = true
         }
     }
 
@@ -970,8 +981,12 @@ fun PhonePhase1Screen(
                                     color = PhoneAutomotivePalette.TextPrimary,
                                 )
                                 StatusPill(
-                                    label = "Offline",
-                                    color = PhoneAutomotivePalette.AccentCyan,
+                                    label = if (savedSettings.geminiApiKey.isNotBlank()) "AI Attiva" else "Offline",
+                                    color = if (savedSettings.geminiApiKey.isNotBlank()) {
+                                        PhoneAutomotivePalette.StatusOnline
+                                    } else {
+                                        PhoneAutomotivePalette.AccentCyan
+                                    },
                                 )
                             }
                             Row(
@@ -1072,6 +1087,41 @@ fun PhonePhase1Screen(
                                     PhoneAutomotivePalette.TextSecondary
                                 },
                             )
+                            HorizontalDivider(color = PhoneAutomotivePalette.GlassBorderColor)
+                            OutlinedTextField(
+                                value = geminiKeyInput,
+                                onValueChange = { geminiKeyInput = it },
+                                label = { Text("Gemini AI Key (opzionale, gratuita per linguaggio naturale)") },
+                                singleLine = true,
+                                visualTransformation = if (geminiKeyVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { geminiKeyVisible = !geminiKeyVisible }) {
+                                        Icon(
+                                            imageVector = if (geminiKeyVisible) PhoneIcons.EyeOff else PhoneIcons.Eye,
+                                            contentDescription = if (geminiKeyVisible) "Nascondi chiave" else "Mostra chiave",
+                                            tint = PhoneAutomotivePalette.TextSecondary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                },
+                                colors = textFieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(
+                                onClick = { onSaveGeminiApiKey(geminiKeyInput) },
+                                shape = PhoneAutomotivePalette.ButtonShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PhoneAutomotivePalette.AccentBlue,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Salva Gemini AI Key", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
 

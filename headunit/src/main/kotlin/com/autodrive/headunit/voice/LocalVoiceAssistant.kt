@@ -195,6 +195,8 @@ class LocalVoiceAssistant(
 
         var finalTranscript = ""
         var remoteError: String? = null
+        var handledByPhone = false
+        var phoneConfirmation: String? = null
 
         try {
             withTimeoutOrNull(PHONE_SPEECH_LISTEN_TIMEOUT_MS) {
@@ -204,6 +206,8 @@ class LocalVoiceAssistant(
                         if (transcript.isFinal) {
                             finalTranscript = transcript.text.trim()
                             remoteError = transcript.error
+                            handledByPhone = transcript.handledByPhone
+                            phoneConfirmation = transcript.confirmationText
                             if (finalTranscript.isNotBlank()) {
                                 _state.update { it.copy(liveTranscript = finalTranscript, amplitude = 0f) }
                             }
@@ -228,6 +232,20 @@ class LocalVoiceAssistant(
                     status = VoiceStatus.ERROR,
                     amplitude = 0f,
                     errorMessage = remoteError,
+                )
+            }
+            scheduleOverlayAutoHide()
+            return
+        }
+
+        if (handledByPhone) {
+            abandonAudioFocus()
+            _state.update {
+                it.copy(
+                    status = VoiceStatus.SPEAKING_CONFIRMATION,
+                    liveTranscript = finalTranscript,
+                    lastConfirmation = phoneConfirmation?.takeIf { c -> c.isNotBlank() } ?: finalTranscript,
+                    amplitude = 0f,
                 )
             }
             scheduleOverlayAutoHide()

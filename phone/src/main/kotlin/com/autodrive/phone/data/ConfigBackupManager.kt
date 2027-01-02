@@ -28,6 +28,7 @@ data class AutoDriveConfigBackup(
     val selectedBtDevices: List<BackupBtDevice> = emptyList(),
     val places: List<SavedPlace> = emptyList(),
     val tomtomApiKey: String? = null,
+    val geminiApiKey: String? = null,
 )
 
 /**
@@ -65,6 +66,7 @@ class ConfigBackupManager(
             selectedBtDevices = bt.selectedDevices.map { BackupBtDevice(it.address, it.name) },
             places = places,
             tomtomApiKey = if (includeApiKeys) settings.tomtomApiKey else null,
+            geminiApiKey = if (includeApiKeys) settings.geminiApiKey else null,
         )
         return prettyJson.encodeToString(AutoDriveConfigBackup.serializer(), backup)
     }
@@ -90,6 +92,9 @@ class ConfigBackupManager(
             preferences.saveAutoPlayMusicInCar(parsed.autoPlayMusicInCar)
             if (parsed.tomtomApiKey != null) {
                 preferences.saveTomTomApiKey(parsed.tomtomApiKey)
+            }
+            if (parsed.geminiApiKey != null) {
+                preferences.saveGeminiApiKey(parsed.geminiApiKey)
             }
 
             carBluetoothPrefs.restoreSettings(

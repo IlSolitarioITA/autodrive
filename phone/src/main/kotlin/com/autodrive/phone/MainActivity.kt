@@ -303,6 +303,16 @@ class MainActivity : ComponentActivity() {
                             ).show()
                         }
                     },
+                    onSaveGeminiApiKey = { key ->
+                        lifecycleScope.launch {
+                            runtime.preferences.saveGeminiApiKey(key)
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (key.isBlank()) "Gemini AI Key rimossa (solo comandi locali)" else "Gemini AI Key salvata",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
                     onCheckOtaUpdates = { repo ->
                         runtime.otaManager.checkForUpdates(repo, autoInstallPhoneUpdate = true)
                     },

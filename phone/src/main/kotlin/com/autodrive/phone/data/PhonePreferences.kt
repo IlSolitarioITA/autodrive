@@ -23,6 +23,7 @@ data class PhoneSettings(
     val useExistingWifi: Boolean = false,
     val otaRepoUrl: String = "",
     val tomtomApiKey: String = "",
+    val geminiApiKey: String = "",
     val jarvisWakeWordEnabled: Boolean = false,
     val jarvisWakeWordThreshold: Float = 0.48f,
     val autoPlayMusicInCar: Boolean = false,
@@ -53,6 +54,7 @@ class PhonePreferences(private val context: Context) {
         val USE_EXISTING_WIFI = booleanPreferencesKey("use_existing_wifi")
         val OTA_REPO_URL = stringPreferencesKey("ota_repo_url")
         val TOMTOM_API_KEY = stringPreferencesKey("tomtom_api_key")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val JARVIS_WAKE_WORD_ENABLED = booleanPreferencesKey("jarvis_wake_word_enabled")
         val JARVIS_WAKE_WORD_THRESHOLD = floatPreferencesKey("jarvis_wake_word_threshold")
         val AUTO_PLAY_MUSIC_IN_CAR = booleanPreferencesKey("auto_play_music_in_car")
@@ -67,6 +69,7 @@ class PhonePreferences(private val context: Context) {
             useExistingWifi = prefs[Keys.USE_EXISTING_WIFI] ?: false,
             otaRepoUrl = prefs[Keys.OTA_REPO_URL].orEmpty(),
             tomtomApiKey = prefs[Keys.TOMTOM_API_KEY].orEmpty(),
+            geminiApiKey = prefs[Keys.GEMINI_API_KEY].orEmpty(),
             jarvisWakeWordEnabled = prefs[Keys.JARVIS_WAKE_WORD_ENABLED] ?: false,
             jarvisWakeWordThreshold = prefs[Keys.JARVIS_WAKE_WORD_THRESHOLD] ?: 0.48f,
             autoPlayMusicInCar = prefs[Keys.AUTO_PLAY_MUSIC_IN_CAR] ?: false,
@@ -98,6 +101,12 @@ class PhonePreferences(private val context: Context) {
     suspend fun saveTomTomApiKey(apiKey: String) {
         context.phoneDataStore.edit { prefs ->
             prefs[Keys.TOMTOM_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun saveGeminiApiKey(apiKey: String) {
+        context.phoneDataStore.edit { prefs ->
+            prefs[Keys.GEMINI_API_KEY] = apiKey.trim()
         }
     }
 

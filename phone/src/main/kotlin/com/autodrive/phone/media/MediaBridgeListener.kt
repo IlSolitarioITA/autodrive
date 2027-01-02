@@ -14,6 +14,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.Rating
@@ -23,6 +27,8 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.service.notification.NotificationListenerService
@@ -31,6 +37,7 @@ import android.support.v4.media.MediaBrowserCompat
 import android.util.Base64
 import com.autodrive.phone.PhoneRuntime
 import com.autodrive.phone.data.PhoneSettings
+import com.autodrive.phone.diagnostics.DiagnosticLogger
 import com.autodrive.phone.network.WsClientStatus
 import com.autodrive.phone.service.CompanionForegroundService
 import com.autodrive.phone.voice.EmojiVoiceMapper
@@ -103,6 +110,15 @@ class MediaBridgeListener :
     private var activeController: MediaController? = null
     private var volumeReceiverRegistered: Boolean = false
     private var bluetoothReceiverRegistered: Boolean = false
+    private var audioDeviceCallbackRegistered: Boolean = false
+    private var recoveryFocusRequest: AudioFocusRequest? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var audioHijackedByOtherBt: Boolean = false
+
+    @Volatile
+    private var activeOtherBtDeviceName: String? = null
     private var mediaBrowser: MediaBrowserCompat? = null
     private var mediaBrowserPackage: String? = null
     private val indexedLibraryTracks = CopyOnWriteArrayList<IndexedTrack>()
@@ -193,6 +209,30 @@ class MediaBridgeListener :
     private val carBluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action ?: return
+            val btDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+
+            val carBtPrefs = runtime.carBluetoothPrefs
+            val isTargetCarDevice = carBtPrefs.matchesTargetDevice(btDevice)
+            val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+
+            // Handle Bluetooth A2DP active device switch (multi-device BT conflict during active car session)
+            if (action == ACTION_A2DP_ACTIVE_DEVICE_CHANGED) {
+                if (wsConnected && carBtPrefs.state.value.selectedDevices.isNotEmpty()) {
+                    if (btDevice != null && !isTargetCarDevice) {
+                        val otherName = runCatching { btDevice.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Altro BT"
+                        handleAudioHijackedByOtherBt(otherName)
+                    } else if (audioHijackedByOtherBt && (btDevice == null || isTargetCarDevice)) {
+                        scope.launch { performPhoneAudioRecovery(reason = "a2dp_returned_to_car") }
+                    }
+                }
+                return
+            }
+
             val isConnectedEvent = when (action) {
                 BluetoothDevice.ACTION_ACL_CONNECTED -> true
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
@@ -215,16 +255,21 @@ class MediaBridgeListener :
             }
             if (!isConnectedEvent && !isDisconnectedEvent) return
 
-            val btDevice: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            // Non-car Bluetooth device connected/disconnected during an active AutoDrive session:
+            // NEVER tear down WebSocket/GPS — pause cleanly on hijack and auto-recover on disconnect.
+            if (!isTargetCarDevice) {
+                if (wsConnected && btDevice != null && carBtPrefs.state.value.selectedDevices.isNotEmpty()) {
+                    val otherName = runCatching { btDevice.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Altro BT"
+                    if (isConnectedEvent && action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
+                        handleAudioHijackedByOtherBt(otherName)
+                    } else if (isDisconnectedEvent && audioHijackedByOtherBt) {
+                        scope.launch { performPhoneAudioRecovery(reason = "other_bt_disconnected") }
+                    }
+                }
+                return
             }
 
-            val carBtPrefs = runtime.carBluetoothPrefs
             if (!carBtPrefs.state.value.autoTriggerEnabled) return
-            if (!carBtPrefs.matchesTargetDevice(btDevice)) return
 
             if (isConnectedEvent) {
                 carBtPrefs.setLastKnownTargetConnected(true)
@@ -241,6 +286,88 @@ class MediaBridgeListener :
         }
     }
 
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            val wsConnected = runtime.connector.state.value.wsStatus == WsClientStatus.CONNECTED
+            val selectedCars = runtime.carBluetoothPrefs.state.value.selectedDevices
+            if (!wsConnected || selectedCars.isEmpty()) return
+
+            val addedA2dp = addedDevices.orEmpty().firstOrNull {
+                it.isSink && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            } ?: return
+            val devName = addedA2dp.productName?.toString()?.trim().orEmpty()
+            val matchesCar = selectedCars.any { car ->
+                car.name.isNotBlank() && devName.equals(car.name, ignoreCase = true)
+            }
+            if (devName.isNotBlank() && !matchesCar) {
+                handleAudioHijackedByOtherBt(devName)
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (!audioHijackedByOtherBt) return
+            val removedA2dp = removedDevices.orEmpty().any {
+                it.isSink && it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+            if (removedA2dp) {
+                scope.launch { performPhoneAudioRecovery(reason = "other_a2dp_removed") }
+            }
+        }
+    }
+
+    private fun handleAudioHijackedByOtherBt(deviceName: String) {
+        if (audioHijackedByOtherBt && activeOtherBtDeviceName == deviceName) return
+        audioHijackedByOtherBt = true
+        activeOtherBtDeviceName = deviceName
+        runCatching { activeController?.transportControls?.pause() }
+        scope.launch {
+            runtime.connector.send(
+                AutoMessage.AudioRouteState(
+                    isCarAudioActive = false,
+                    activeDeviceName = deviceName,
+                ),
+            )
+        }
+    }
+
+    private suspend fun performPhoneAudioRecovery(reason: String) {
+        try {
+            // 1. Abandon any stale AudioFocus and briefly acquire AUDIOFOCUS_GAIN on STREAM_MUSIC.
+            recoveryFocusRequest?.let { prev ->
+                runCatching { audioManager.abandonAudioFocusRequest(prev) }
+            }
+            val gainReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .build()
+            recoveryFocusRequest = gainReq
+            runCatching { audioManager.requestAudioFocus(gainReq) }
+            delay(250L)
+            runCatching { audioManager.abandonAudioFocusRequest(gainReq) }
+            recoveryFocusRequest = null
+
+            // 2. Cleanly refresh active media session state without blocking Main Thread.
+            audioHijackedByOtherBt = false
+            activeOtherBtDeviceName = null
+            val carName = runtime.carBluetoothPrefs.state.value.selectedDevices.firstOrNull()?.name
+            runtime.connector.send(
+                AutoMessage.AudioRouteState(
+                    isCarAudioActive = true,
+                    activeDeviceName = carName,
+                ),
+            )
+            // 3. Instruct :headunit to wake the MCU A2DP audio channel cleanly.
+            runtime.connector.send(AutoMessage.TriggerMcuAudioRecovery(reason = reason))
+            pushCurrentMediaState(forceIncludeArtwork = false)
+        } catch (t: Throwable) {
+            DiagnosticLogger.logError("AUDIO_RECOVERY", "Errore ripristino audio BT ($reason)", t)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
@@ -251,6 +378,7 @@ class MediaBridgeListener :
         lyricsRepository = LyricsRepository(applicationContext, runtime.connector)
 
         registerCarBluetoothReceiver()
+        registerAudioDeviceCallback()
         observeAllowedPackages()
         observeIncomingCommands()
         observeWebSocketReconnects()
@@ -278,6 +406,7 @@ class MediaBridgeListener :
         if (activeInstance === this) activeInstance = null
         _listenerConnected.value = false
         unregisterCarBluetoothReceiver()
+        unregisterAudioDeviceCallback()
         unregisterMediaSessionListener()
         unregisterVolumeReceiver()
         disconnectMediaBrowser()
@@ -432,6 +561,7 @@ class MediaBridgeListener :
                     is AutoMessage.RequestMediaLibrary -> launch { handleRequestMediaLibrary(message) }
                     is AutoMessage.PlayMediaItem -> handlePlayMediaItem(message)
                     is AutoMessage.SearchAndPlayMusic -> launch { handleSearchAndPlayMusic(message.query) }
+                    is AutoMessage.RequestAudioRecovery -> launch { performPhoneAudioRecovery(reason = "headunit_manual_tap") }
                     else -> Unit
                 }
             }
@@ -824,9 +954,24 @@ class MediaBridgeListener :
     private fun computeFuzzyScore(query: String, target: String): Double {
         if (query.isBlank() || target.isBlank()) return 0.0
         if (query == target) return 1.0
+
+        // Spaceless comparison: catches joined words ("kidyugi" == "kid yugi" -> 1.0) & phonetic typos ("kid yuri").
+        val qCompact = query.replace(" ", "")
+        val tCompact = target.replace(" ", "")
+        val compactScore = when {
+            qCompact.isEmpty() || tCompact.isEmpty() -> 0.0
+            qCompact == tCompact -> 1.0
+            qCompact.length >= 4 && (tCompact.contains(qCompact) || qCompact.contains(tCompact)) -> 0.92
+            else -> {
+                val ml = max(qCompact.length, tCompact.length)
+                (1.0 - levenshteinDistance(qCompact, tCompact).toDouble() / ml.toDouble()).coerceAtLeast(0.0)
+            }
+        }
+        if (compactScore >= 0.98) return compactScore
+
         if (target.contains(query)) {
             val ratio = query.length.toDouble() / target.length.toDouble()
-            return (0.82 + 0.16 * ratio).coerceAtMost(0.98)
+            return max(compactScore, (0.82 + 0.16 * ratio).coerceAtMost(0.98))
         }
 
         // Whole-string Levenshtein similarity
@@ -836,7 +981,7 @@ class MediaBridgeListener :
         // Token-level partial/fuzzy word matching (handles minor voice transcription typos)
         val qTokens = query.split(' ').filter { it.length >= 2 }
         val tTokens = target.split(' ').filter { it.length >= 2 }
-        if (qTokens.isEmpty() || tTokens.isEmpty()) return fullSim
+        if (qTokens.isEmpty() || tTokens.isEmpty()) return max(fullSim, compactScore)
 
         var matchedScoreSum = 0.0
         for (qt in qTokens) {
@@ -856,7 +1001,7 @@ class MediaBridgeListener :
             matchedScoreSum += bestTokenSim
         }
         val tokenAvg = matchedScoreSum / qTokens.size.toDouble()
-        return max(fullSim, tokenAvg)
+        return max(compactScore, max(fullSim, tokenAvg))
     }
 
     private fun levenshteinDistance(a: String, b: String): Int {
@@ -1622,6 +1767,7 @@ class MediaBridgeListener :
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(ACTION_A2DP_ACTIVE_DEVICE_CHANGED)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1632,6 +1778,20 @@ class MediaBridgeListener :
             }
             bluetoothReceiverRegistered = true
         }
+    }
+
+    private fun registerAudioDeviceCallback() {
+        if (audioDeviceCallbackRegistered) return
+        runCatching {
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            audioDeviceCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        if (!audioDeviceCallbackRegistered) return
+        runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        audioDeviceCallbackRegistered = false
     }
 
     private fun unregisterCarBluetoothReceiver() {
@@ -1850,11 +2010,13 @@ class MediaBridgeListener :
         private const val MAX_LIBRARY_ITEMS: Int = 80
         private const val MAX_INDEXED_TRACKS: Int = 400
         private const val MAX_INDEXED_PLAYLISTS: Int = 120
-        private const val FUZZY_MATCH_THRESHOLD: Double = 0.70
+        private const val FUZZY_MATCH_THRESHOLD: Double = 0.68
         private const val MEDIA_BROWSER_TIMEOUT_MS: Long = 3_500L
         private const val AUTO_PLAY_DELAY_MS: Long = 1_500L
         private const val POSITION_HEARTBEAT_INTERVAL_MS: Long = 3_000L
         private const val VOLUME_CHANGED_ACTION: String = "android.media.VOLUME_CHANGED_ACTION"
+        private const val ACTION_A2DP_ACTIVE_DEVICE_CHANGED: String =
+            "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED"
 
         private val _listenerConnected = MutableStateFlow(false)
         val listenerConnected: StateFlow<Boolean> = _listenerConnected.asStateFlow()
@@ -1922,6 +2084,17 @@ class MediaBridgeListener :
             instance.scope.launch {
                 instance.handleSearchAndPlayPlaylist(clean)
                 instance.scheduleTrackChangeMetadataRechecks()
+            }
+            return true
+        }
+
+        fun sendWhatsAppFromVoice(recipientName: String, messageText: String): Boolean {
+            val instance = activeInstance ?: return false
+            val cleanRecipient = recipientName.trim()
+            val cleanMessage = messageText.trim()
+            if (cleanRecipient.isEmpty() || cleanMessage.isEmpty()) return false
+            instance.scope.launch {
+                instance.handleVoiceSendWhatsApp(cleanRecipient, cleanMessage)
             }
             return true
         }

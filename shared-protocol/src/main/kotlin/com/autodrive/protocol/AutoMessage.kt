@@ -196,6 +196,11 @@ sealed interface AutoMessage {
         val versionName: String,
         val sha256: String,
         val totalBytes: Long,
+        val phoneVersionName: String = "",
+        val phoneVersionCode: Long = 0L,
+        val remoteVersionName: String = "",
+        val remoteVersionCode: Long = 0L,
+        val isPhoneUpToDate: Boolean = true,
     ) : AutoMessage
 
     @Serializable
@@ -220,6 +225,11 @@ sealed interface AutoMessage {
         val localUrl: String,
         val sizeBytes: Long,
         val sha256: String? = null,
+        val phoneVersionName: String = "",
+        val phoneVersionCode: Long = 0L,
+        val remoteVersionName: String = "",
+        val remoteVersionCode: Long = 0L,
+        val isPhoneUpToDate: Boolean = true,
     ) : AutoMessage
 
     @Serializable
@@ -258,6 +268,8 @@ sealed interface AutoMessage {
         val text: String,
         val isFinal: Boolean = true,
         val error: String? = null,
+        val handledByPhone: Boolean = false,
+        val confirmationText: String? = null,
     ) : AutoMessage
 
     @Serializable
@@ -533,7 +545,52 @@ sealed interface AutoMessage {
         val lines: List<LyricLine> = emptyList(),
         val plainText: String? = null,
     ) : AutoMessage
+
+    @Serializable
+    @SerialName("audio_route_state")
+    data class AudioRouteState(
+        val isCarAudioActive: Boolean,
+        val activeDeviceName: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("request_audio_recovery")
+    data class RequestAudioRecovery(
+        val timestamp: Long = 0L,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("trigger_mcu_audio_recovery")
+    data class TriggerMcuAudioRecovery(
+        val reason: String? = null,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("road_signs_update")
+    data class RoadSignsUpdate(
+        val signs: List<RoadSignPoint> = emptyList(),
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_stop_navigation")
+    data class VoiceStopNavigationCommand(
+        val timestamp: Long = 0L,
+    ) : AutoMessage
+
+    @Serializable
+    @SerialName("voice_karaoke_command")
+    data class VoiceKaraokeCommand(
+        val enable: Boolean,
+    ) : AutoMessage
 }
+
+@Serializable
+data class RoadSignPoint(
+    val id: Long,
+    val lat: Double,
+    val lon: Double,
+    val type: String, // "TRAFFIC_LIGHT" | "STOP" | "LEVEL_CROSSING"
+)
 
 @Serializable
 data class LyricLine(

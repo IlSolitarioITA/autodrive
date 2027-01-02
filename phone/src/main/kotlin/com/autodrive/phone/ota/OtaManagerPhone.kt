@@ -522,6 +522,13 @@ class OtaManagerPhone(
             return
         }
 
+        val localPhoneCode = BuildConfig.VERSION_CODE.toLong()
+        val localPhoneName = BuildConfig.VERSION_NAME
+        val phoneRemote = _state.value.phoneUpdateAvailable
+        val remoteCode = maxOf(manifest.versionCode, phoneRemote?.versionCode ?: 0L)
+        val remoteName = phoneRemote?.versionName?.takeIf { it.isNotBlank() } ?: manifest.versionName
+        val isPhoneUpToDate = localPhoneCode >= remoteCode
+
         val localUrl = "http://$phoneWifiIp:${NetworkConfig.OTA_HTTP_PORT}$OTA_APK_ENDPOINT"
         val sent = connector.send(
             AutoMessage.OtaUpdateReady(
@@ -530,25 +537,46 @@ class OtaManagerPhone(
                 localUrl = localUrl,
                 sizeBytes = cachedHeadunitApkFile.length(),
                 sha256 = manifest.sha256.takeIf { it.isNotBlank() },
+                phoneVersionName = localPhoneName,
+                phoneVersionCode = localPhoneCode,
+                remoteVersionName = remoteName,
+                remoteVersionCode = remoteCode,
+                isPhoneUpToDate = isPhoneUpToDate,
             ),
         )
         if (sent) {
             _state.update {
                 it.copy(
                     status = PhoneOtaStatus.OFFERED,
-                    statusMessage = "Aggiornamento v${manifest.versionName} notificato al tablet via Wi-Fi locale (:8767).",
+                    statusMessage = if (isPhoneUpToDate) {
+                        "Aggiornamento v${manifest.versionName} notificato al tablet via Wi-Fi locale (:8767)."
+                    } else {
+                        "Aggiornamento v${manifest.versionName} segnalato al tablet (bloccato finché il telefono non è aggiornato)."
+                    },
                 )
             }
         }
     }
 
     private suspend fun sendLegacyOfferIfConnected(manifest: RemoteOtaManifest) {
+        val localPhoneCode = BuildConfig.VERSION_CODE.toLong()
+        val localPhoneName = BuildConfig.VERSION_NAME
+        val phoneRemote = _state.value.phoneUpdateAvailable
+        val remoteCode = maxOf(manifest.versionCode, phoneRemote?.versionCode ?: 0L)
+        val remoteName = phoneRemote?.versionName?.takeIf { it.isNotBlank() } ?: manifest.versionName
+        val isPhoneUpToDate = localPhoneCode >= remoteCode
+
         val sent = connector.send(
             AutoMessage.OtaOffer(
                 versionCode = manifest.versionCode,
                 versionName = manifest.versionName,
                 sha256 = manifest.sha256,
                 totalBytes = cachedHeadunitApkFile.length(),
+                phoneVersionName = localPhoneName,
+                phoneVersionCode = localPhoneCode,
+                remoteVersionName = remoteName,
+                remoteVersionCode = remoteCode,
+                isPhoneUpToDate = isPhoneUpToDate,
             ),
         )
         if (sent) {

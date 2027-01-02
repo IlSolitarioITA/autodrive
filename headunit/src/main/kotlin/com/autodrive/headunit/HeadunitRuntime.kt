@@ -20,8 +20,11 @@ import com.autodrive.protocol.AutoMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
@@ -69,6 +72,12 @@ class HeadunitRuntime private constructor(context: Context) {
     private val _phoneDeviceStatus = MutableStateFlow<AutoMessage.PhoneDeviceStatus?>(null)
     val phoneDeviceStatus: StateFlow<AutoMessage.PhoneDeviceStatus?> = _phoneDeviceStatus.asStateFlow()
 
+    private val _audioRouteState = MutableStateFlow(AutoMessage.AudioRouteState(isCarAudioActive = true))
+    val audioRouteState: StateFlow<AutoMessage.AudioRouteState> = _audioRouteState.asStateFlow()
+
+    private val _voiceKaraokeEvents = MutableSharedFlow<Boolean>(extraBufferCapacity = 4)
+    val voiceKaraokeEvents: SharedFlow<Boolean> = _voiceKaraokeEvents.asSharedFlow()
+
     init {
         DiagnosticLogger.init(appContext)
         DiagnosticLogger.attachServer(server)
@@ -91,6 +100,37 @@ class HeadunitRuntime private constructor(context: Context) {
                 .filterIsInstance<AutoMessage.PhoneDeviceStatus>()
                 .collect { status ->
                     _phoneDeviceStatus.value = status
+                }
+        }
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.AudioRouteState>()
+                .collect { routeState ->
+                    _audioRouteState.value = routeState
+                }
+        }
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.TriggerMcuAudioRecovery>()
+                .collect {
+                    btAudioManager.unlockMcuAudioChannel(force = true)
+                }
+        }
+        scope.launch {
+            server.incomingMessages
+                .filterIsInstance<AutoMessage.VoiceKaraokeCommand>()
+                .collect { cmd ->
+                    _voiceKaraokeEvents.tryEmit(cmd.enable)
+                }
+        }
+        scope.launch {
+            server.connectionState
+                .map { it.status == ServerStatus.CONNECTED }
+                .distinctUntilChanged()
+                .collect { connected ->
+                    if (!connected) {
+                        _audioRouteState.value = AutoMessage.AudioRouteState(isCarAudioActive = true)
+                    }
                 }
         }
     }

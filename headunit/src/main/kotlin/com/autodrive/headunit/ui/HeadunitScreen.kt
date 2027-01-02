@@ -30,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.autodrive.headunit.BuildConfig
 import com.autodrive.headunit.audio.BluetoothAudioState
 import com.autodrive.headunit.audio.InstalledApp
 import com.autodrive.headunit.data.MapThemePreference
@@ -66,6 +68,8 @@ import com.autodrive.headunit.network.ServerStatus
 import com.autodrive.headunit.network.TabletProxyState
 import com.autodrive.headunit.network.WifiHostState
 import com.autodrive.headunit.network.WifiHostStatus
+import com.autodrive.headunit.ota.HeadunitOtaState
+import com.autodrive.headunit.ota.HeadunitOtaStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
@@ -116,6 +120,8 @@ fun HeadunitPhase1Screen(
     overlayPermissionGranted: Boolean = true,
     onRequestOverlayPermission: () -> Unit = {},
     onRequestPermissions: () -> Unit,
+    otaState: HeadunitOtaState = HeadunitOtaState(),
+    onAcceptOta: () -> Unit = {},
 ) {
     val wifiState by wifiStateFlow.collectAsState()
     val serverState by serverStateFlow.collectAsState()
@@ -304,9 +310,11 @@ fun HeadunitPhase1Screen(
                         serverState = serverState,
                         proxyState = proxyState,
                         btState = btState,
+                        otaState = otaState,
                         nowMs = nowMs,
                         onRequestOverlayPermission = onRequestOverlayPermission,
                         onRequestPermissions = onRequestPermissions,
+                        onAcceptOta = onAcceptOta,
                     )
                 }
             }
@@ -768,10 +776,88 @@ private fun SystemSettingsPane(
     serverState: ConnectionState,
     proxyState: TabletProxyState,
     btState: BluetoothAudioState,
+    otaState: HeadunitOtaState,
     nowMs: Long,
     onRequestOverlayPermission: () -> Unit,
     onRequestPermissions: () -> Unit,
+    onAcceptOta: () -> Unit,
 ) {
+    // Always-available OTA Updates section (persists even if the bottom popup banner is dismissed).
+    SettingsSectionCard(
+        title = "Aggiornamenti AutoDrive",
+        subtitle = "Versione tablet installata: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+    ) {
+        if (otaState.hasAvailableUpdate) {
+            val targetVer = otaState.availableVersionName
+            val phoneVerSuffix = otaState.phoneVersionName.takeIf { it.isNotBlank() }?.let { " • Telefono: v$it" }.orEmpty()
+            Text(
+                text = "Nuova versione disponibile: v$targetVer$phoneVerSuffix",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (otaState.isPhoneUpToDate) SettingsSuccess else SettingsWarn,
+            )
+            if (!otaState.isPhoneUpToDate) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF3A2408),
+                    border = BorderStroke(1.dp, SettingsWarn.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Aggiorna prima AutoDrive sullo smartphone (v${otaState.remoteVersionName.ifBlank { targetVer }}) per sbloccare l'aggiornamento sul tablet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFDE68A),
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            } else if (otaState.statusMessage.isNotBlank()) {
+                Text(
+                    text = otaState.statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CoolwalkPalette.TextSecondary,
+                )
+            }
+            if (otaState.status == HeadunitOtaStatus.RECEIVING || otaState.status == HeadunitOtaStatus.VERIFYING) {
+                LinearProgressIndicator(
+                    progress = { otaState.progress },
+                    color = SettingsSuccess,
+                    trackColor = Color.White.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+            }
+            val busy = otaState.status == HeadunitOtaStatus.RECEIVING ||
+                otaState.status == HeadunitOtaStatus.VERIFYING ||
+                otaState.status == HeadunitOtaStatus.INSTALLING
+            Button(
+                onClick = onAcceptOta,
+                enabled = otaState.isPhoneUpToDate && !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+            ) {
+                Text(
+                    text = when {
+                        !otaState.isPhoneUpToDate -> "Scarica e installa aggiornamento (Bloccato)"
+                        otaState.status == HeadunitOtaStatus.RECEIVING -> "Download in corso (${(otaState.progress * 100).toInt()}%)..."
+                        otaState.status == HeadunitOtaStatus.VERIFYING -> "Verifica APK..."
+                        otaState.status == HeadunitOtaStatus.READY_TO_INSTALL -> "Installa aggiornamento v$targetVer"
+                        else -> "Scarica e installa aggiornamento"
+                    },
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        } else {
+            Text(
+                text = "AutoDrive Tablet è aggiornato all'ultima versione disponibile.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = CoolwalkPalette.TextSecondary,
+            )
+        }
+    }
+
     SettingsSectionCard(
         title = "Permessi & Comportamento in Primo Piano",
         subtitle = "Necessari per microfono, posizione GPS e ritorno automatico ad AutoDrive dopo Musica Bluetooth.",
